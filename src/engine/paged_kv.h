@@ -330,10 +330,10 @@ class PagedKvManager {
         if (static_cast<int>(st.blocks.size()) > old_sz) upload_bt_fn(slot_id);
         return cur_bid;
       }
-      const int32_t new_bid = alloc_block();
-      if (new_bid < 0) throw std::runtime_error("PagedKvManager: out of physical blocks for COW");
       std::vector<uint64_t> prev_hashes(st.block_hashes.begin() + static_cast<std::ptrdiff_t>(lb),
                                         st.block_hashes.end());
+      const int32_t new_bid = alloc_block();
+      if (new_bid < 0) throw std::runtime_error("PagedKvManager: out of physical blocks for COW");
       try {
         copy_page_fn(new_bid, cur_bid);
         st.blocks[static_cast<size_t>(lb)] = new_bid;

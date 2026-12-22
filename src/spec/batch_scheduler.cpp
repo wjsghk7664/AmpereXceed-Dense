@@ -703,7 +703,11 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     if (allow_lcp) {
       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
       if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
-      if (lcp > 0 && dflash_drafter_ && !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
+      if (lcp > 0 && dflash_drafter_ &&
+          !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp),
+                                                     static_cast<int>(job.req.prompt_tokens.size()))) {
+        lcp = 0;
+      }
     }
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
@@ -909,10 +913,13 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
           int best_df_shared = 0;
           if (allow_cache && shareable_span.size() >= static_cast<size_t>(engine::kKvBlockSize)) {
             for (int j = 0; j < max_slots_; ++j) {
+              const bool j_active = (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle);
+              const bool j_has_mm = j_active ? !slots_[static_cast<size_t>(j)].req.cfg.mm_spans.empty()
+                                             : slot_last_had_mm_[static_cast<size_t>(j)];
+              if (j_has_mm) continue;
               const std::vector<int32_t>& donor_toks =
-                  (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle)
-                      ? slots_[static_cast<size_t>(j)].committed_tokens
-                      : slot_last_tokens_[static_cast<size_t>(j)];
+                  j_active ? slots_[static_cast<size_t>(j)].committed_tokens
+                           : slot_last_tokens_[static_cast<size_t>(j)];
               if (donor_toks.empty()) continue;
               const size_t raw_lcp = compute_lcp(donor_toks, shareable_span, shareable_span.size());
               const int aligned = static_cast<int>(raw_lcp / engine::kKvBlockSize) * engine::kKvBlockSize;

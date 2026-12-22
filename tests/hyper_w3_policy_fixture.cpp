@@ -440,6 +440,34 @@ void test_ple_host_worker() {
     const auto res_b = worker.wait_generation(0, gen_b);
     CHECK(res_a.ran && res_a.err != nullptr, "P1-14: Job A exception preserved despite queued Job B on same slot");
     CHECK(res_b.ran && res_b.err == nullptr, "P1-14: Job B completes cleanly after Job A");
+
+    // R3 P1-4 / R2 P1-9: 65-generation delayed-wait exception preservation (no 64-entry pruning drop!).
+    HostRamPleWorker::Job j_first_err;
+    j_first_err.ids.push_back(999);
+    j_first_err.dsts.push_back(dst1.data());
+    j_first_err.ple_tab = table.data();
+    j_first_err.ple_table_rows = kVocab;
+    j_first_err.ple_row_bytes = kRowBytes;
+    const uint64_t gen_first = worker.submit(0, std::move(j_first_err));
+    uint64_t gen_last = gen_first;
+    for (int i = 0; i < 64; ++i) {
+      HostRamPleWorker::Job jok;
+      jok.ids.push_back(3);
+      jok.dsts.push_back(dst1.data());
+      jok.ple_tab = table.data();
+      jok.ple_table_rows = kVocab;
+      jok.ple_row_bytes = kRowBytes;
+      gen_last = worker.submit(0, std::move(jok));
+    }
+    const auto res_last = worker.wait_generation(0, gen_last);
+    CHECK(res_last.ran && res_last.err == nullptr, "R3 P1-4: 65th generation completes cleanly");
+    const auto res_first = worker.wait_generation(0, gen_first);
+    CHECK(res_first.ran && res_first.err != nullptr,
+          "R3 P1-4: 1st generation exception preserved after 65th generation completes");
+    for (uint64_t g = gen_first + 1; g < gen_last; ++g) {
+      const auto rg = worker.wait_generation(0, g);
+      CHECK(rg.ran && rg.err == nullptr, "R3 P1-4: intermediate generation preserved until consumed");
+    }
   }
 
   worker.stop();
@@ -920,6 +948,86 @@ void test_r1_numerical_invariants() {
     std::memcpy(&bits1, &rank1, sizeof(float));
     CHECK(bits0 == bits1 && rank0 == 0.0f && buggy0 != buggy1,
           "R2 6A: symmetric `r + (a + b)` bit-identical on both TP2 ranks (eliminating `(r+a)+b` divergence)");
+  }
+
+  // R3 Item 6 (bxd P0-4): PagedAttention SWA tree ring safety guard rejects insufficient ring slack.
+  {
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              /*is_tree=*/true, /*has_cur_kv_slots=*/false, /*has_block_table=*/false,
+              /*is_sliding=*/true, /*sliding_window=*/2048, /*kv_ring_cap=*/2048, /*M=*/3, /*prefix_len=*/2048),
+          "R3 Item 6: direct SWA ring (2048) with tree M=3 rejected (would overwrite live root history)");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2050, 3, 2048),
+          "R3 Item 6: direct SWA ring (2050 >= 2048+3-1) accepted");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, /*has_cur_kv_slots=*/true, false, true, 2048, 2048, 3, 2048),
+          "R3 Item 6: explicit scratch d_cur_kv_slots accepted on 2048 SWA ring");
+  }
+
+  // R3 Item 7 (axd P0-2 / bxd P0-1): Heterogeneous SM consensus CTA count preserves bit-identical RMSNorm sum!
+  {
+    auto sim_rmsnorm_sq = [](int C) -> float {
+      constexpr int kD = 4096;
+      constexpr int kNb = kD / 128;
+      std::vector<float> x(static_cast<size_t>(kD), 0.0f);
+      x[280] = 4096.0f;
+      for (int i = 1024; i <= 1029; ++i) x[static_cast<size_t>(i)] = 1.0f;
+      float full = 0.0f;
+      for (int cta = 0; cta < C; ++cta) {
+        const int b0 = (cta * kNb) / C;
+        const int b1 = ((cta + 1) * kNb) / C;
+        float cta_sq = 0.0f;
+        for (int b = b0; b < b1; ++b) {
+          for (int k = 0; k < 128; ++k) {
+            const float v = x[static_cast<size_t>(b * 128 + k)];
+            cta_sq = cta_sq + v * v;
+          }
+        }
+        full = full + cta_sq;
+      }
+      return full;
+    };
+    CHECK(sim_rmsnorm_sq(3) != sim_rmsnorm_sq(4),
+          "R3 Item 7: confirms C=3 vs C=4 FP32 RMSNorm reduction order diverges on Codex counterexample");
+    axd::multi::ExecTopologyDesc r0{}, r1{};
+    r0.world = 2; r0.link_kind = axd::multi::CommLinkKind::NvLinkMesh; r0.sm_count = 48; r0.min_clique_sm_count = 48;
+    r1.world = 2; r1.link_kind = axd::multi::CommLinkKind::NvLinkMesh; r1.sm_count = 80; r1.min_clique_sm_count = 48;
+    const int c0 = axd::multi::compute_multi_cta_per_row(r0, 16, 4096);
+    const int c1 = axd::multi::compute_multi_cta_per_row(r1, 16, 4096);
+    CHECK(c0 == c1 && c0 == 3 && sim_rmsnorm_sq(c0) == sim_rmsnorm_sq(c1),
+          "R3 Item 7: consensus min_clique_sm_count=48 yields identical C=3 and bit-exact RMSNorm on both ranks");
+  }
+
+  // R3 Item 9 (bxd P1-6): Top-64 FP64 LSE merge in canonical global rank order is bit-identical across TP=3 ranks!
+  {
+    const double s_max[3] = {-32.0, -32.0, 0.0};
+    const double s_sum[3] = {1.0, 1.0, 128.0};
+    auto merge_canonical = [&](int my_rank) -> double {
+      double g_max = s_max[my_rank];
+      double sh_m[3], sh_s[3];
+      sh_m[my_rank] = s_max[my_rank];
+      sh_s[my_rank] = s_sum[my_rank];
+      int peer = 0;
+      for (int g = 0; g < 3; ++g) {
+        if (g == my_rank) continue;
+        const int g_rank = (peer < my_rank) ? peer : (peer + 1);
+        sh_m[g_rank] = s_max[g];
+        sh_s[g_rank] = s_sum[g];
+        if (s_max[g] > g_max) g_max = s_max[g];
+        ++peer;
+      }
+      double g_sum = 0.0;
+      for (int g = 0; g < 3; ++g) g_sum += sh_s[g] * std::exp(sh_m[g] - g_max);
+      return g_sum;
+    };
+    const double gs0 = merge_canonical(0);
+    const double gs1 = merge_canonical(1);
+    const double gs2 = merge_canonical(2);
+    uint64_t b0 = 0, b1 = 0, b2 = 0;
+    std::memcpy(&b0, &gs0, sizeof(double));
+    std::memcpy(&b1, &gs1, sizeof(double));
+    std::memcpy(&b2, &gs2, sizeof(double));
+    CHECK(b0 == b1 && b1 == b2, "R3 Item 9: Top-64 FP64 g_sum is bit-identical across all TP=3 ranks");
   }
 }
 
