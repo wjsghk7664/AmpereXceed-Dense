@@ -4787,6 +4787,23 @@ inline void launch_dense_linear_cuda(cudaStream_t stream, uint32_t type,
 }
 
 // Wave 3B (Pillar 2): Zero-Spill FITQ DirectPush LL16 Epilogue (`world in {2, 3, 4}`).
+// Publishes payload words with `st.relaxed.sys.global.u32` then sequence with `st.release.sys.global.u32`.
+__device__ __forceinline__ void fitq_ll16_st_rel(uint4* p, uint4 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 0), "r"(v.x) : "memory");
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#else
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 0), "r"(v.x) : "memory");
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  __threadfence_system();
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#endif
+}
+
 template <bool USE_F16, int N_PEERS>
 static __global__ void __launch_bounds__(128) k_fitq_direct_push_ll16_epilogue(
     const float* __restrict__ d_proj,
@@ -4828,8 +4845,7 @@ static __global__ void __launch_bounds__(128) k_fitq_direct_push_ll16_epilogue(
                                    *reinterpret_cast<const uint32_t*>(&h45), seq);
 #pragma unroll
       for (int k = 0; k < N_PEERS; ++k) {
-        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
-                     ::"l"(peers[k] + pkt_base + p), "r"(pkt.x), "r"(pkt.y), "r"(pkt.z), "r"(pkt.w) : "memory");
+        fitq_ll16_st_rel(peers[k] + pkt_base + p, pkt);
       }
     }
   } else {
@@ -4843,8 +4859,7 @@ static __global__ void __launch_bounds__(128) k_fitq_direct_push_ll16_epilogue(
                                    __float_as_uint((loc + 2 < 128) ? sb[loc + 2] : 0.0f), seq);
 #pragma unroll
       for (int k = 0; k < N_PEERS; ++k) {
-        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
-                     ::"l"(peers[k] + pkt_base + p), "r"(pkt.x), "r"(pkt.y), "r"(pkt.z), "r"(pkt.w) : "memory");
+        fitq_ll16_st_rel(peers[k] + pkt_base + p, pkt);
       }
     }
   }

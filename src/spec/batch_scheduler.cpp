@@ -916,7 +916,8 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               if (donor_toks.empty()) continue;
               const size_t raw_lcp = compute_lcp(donor_toks, shareable_span, shareable_span.size());
               const int aligned = static_cast<int>(raw_lcp / engine::kKvBlockSize) * engine::kKvBlockSize;
-              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned)) {
+              const int first_draft_pos = static_cast<int>(prompt_span.size());
+              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
                 best_df_shared = aligned;
                 best_donor = j;
               }
@@ -926,7 +927,8 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               static_cast<size_t>(best_df_shared) < prompt_span.size()) {
             shared = target_.prepare_slot_prefix(
                 chosen_sid, prompt_span.subspan(0, static_cast<size_t>(best_df_shared) + 1), true);
-            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared)) {
+            const int first_draft_pos = static_cast<int>(prompt_span.size());
+            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos)) {
               // Synchronized Target zero-copy Radix + DFlash D2D prefix reuse!
             } else {
               shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
@@ -941,8 +943,9 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
         // Contiguous multi-slot KV: same-slot LCP reuse
         if (allow_cache && best_lcp > 0) {
           const int cand_lcp = static_cast<int>(best_lcp);
+          const int first_draft_pos = static_cast<int>(prompt_span.size());
           const bool ok_t = target_.can_reuse_slot_kv_prefix(chosen_sid, cand_lcp);
-          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp));
+          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos));
           if (ok_t && ok_d) {
             target_.truncate_slot_kv(chosen_sid, cand_lcp);
             if (use_dflash_batched_) dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);

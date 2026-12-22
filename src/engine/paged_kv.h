@@ -140,7 +140,7 @@ class PagedKvManager {
     for (int i = 0; i < count; ++i) {
       h = mix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(toks[i])) ^ (static_cast<uint64_t>(i) << 32));
     }
-    return h;
+    return (h == 0ULL) ? 1ULL : h;
   }
 
   // Explicit Zero-Copy Radix Prefix refcount helpers & COW page mutation.
@@ -189,8 +189,9 @@ class PagedKvManager {
   //   - Acquires new references FIRST, then releases `slot_id`'s previous pages (self-reattach safe;
   //     never leaves an in-use page on `free_list_`).
   //   - Restores `st.tokens` and `st.block_hashes` so subsequent `commit_tokens()` seals exact blocks.
-  //   - Unsealed live trailing pages are accepted only when `prefix_tokens` supplies the exact token
-  //     prefix covering `((phys_pages.size() - 1) * kKvBlockSize, phys_pages.size() * kKvBlockSize]`.
+  //   - Unsealed live trailing pages are accepted ONLY as the final partial page (`prefix_tokens`
+  //     length strictly in `((n_pages - 1) * kKvBlockSize, n_pages * kKvBlockSize)`) so full pages
+  //     always carry a verified Radix parent hash chain (never sealing subsequent blocks with parent_h=0).
   bool attach_shared_prefix_pages(int slot_id,
                                   std::span<const int32_t> phys_pages,
                                   std::span<const int32_t> prefix_tokens = {}) {
@@ -211,7 +212,7 @@ class PagedKvManager {
       const auto& b = blocks_[static_cast<size_t>(bid)];
       if (!b.valid || (!b.sealed && b.ref_count <= 0)) return false;
       if (b.sealed) {
-        if (saw_unsealed || b.parent_hash != prev_h) return false;
+        if (saw_unsealed || b.parent_hash != prev_h || b.hash == 0ULL) return false;
         if (!prefix_tokens.empty()) {
           if (prefix_tokens.size() < (i + 1) * kKvBlockSize) return false;
           if (!std::equal(b.toks.begin(), b.toks.end(), prefix_tokens.data() + i * kKvBlockSize)) {
@@ -223,6 +224,7 @@ class PagedKvManager {
         prev_h = b.hash;
       } else {
         if (b.ref_count <= 0) return false;
+        if (i + 1 != n_pages) return false;  // Unsealed page allowed ONLY as final partial page!
         if (prefix_tokens.empty()) return false;
         saw_unsealed = true;
         new_hashes.push_back(0);
@@ -230,7 +232,7 @@ class PagedKvManager {
     }
     if (saw_unsealed) {
       const size_t min_toks = (n_pages > 0) ? ((n_pages - 1) * kKvBlockSize + 1) : 0;
-      const size_t max_toks = n_pages * kKvBlockSize;
+      const size_t max_toks = (n_pages > 0) ? (n_pages * kKvBlockSize - 1) : 0;
       if (prefix_tokens.size() < min_toks || prefix_tokens.size() > max_toks) return false;
       if (new_tokens.size() < prefix_tokens.size()) {
         new_tokens.insert(new_tokens.end(),
@@ -291,7 +293,9 @@ class PagedKvManager {
     if (new_bid < 0) return -1;
     dec_ref_block(cur_bid);
     st.blocks[static_cast<size_t>(lb)] = new_bid;
-    st.block_hashes[static_cast<size_t>(lb)] = 0;
+    for (size_t k = static_cast<size_t>(lb); k < st.block_hashes.size(); ++k) {
+      st.block_hashes[k] = 0;
+    }
     mark_dirty(slot_id, lb, lb + 1);
     if (cow_src_out) *cow_src_out = cur_bid;
     return new_bid;
@@ -328,11 +332,14 @@ class PagedKvManager {
       }
       const int32_t new_bid = alloc_block();
       if (new_bid < 0) throw std::runtime_error("PagedKvManager: out of physical blocks for COW");
-      const uint64_t prev_hash = st.block_hashes[static_cast<size_t>(lb)];
+      std::vector<uint64_t> prev_hashes(st.block_hashes.begin() + static_cast<std::ptrdiff_t>(lb),
+                                        st.block_hashes.end());
       try {
         copy_page_fn(new_bid, cur_bid);
         st.blocks[static_cast<size_t>(lb)] = new_bid;
-        st.block_hashes[static_cast<size_t>(lb)] = 0;
+        for (size_t k = static_cast<size_t>(lb); k < st.block_hashes.size(); ++k) {
+          st.block_hashes[k] = 0;
+        }
         if (b.ref_count > 0) --b.ref_count;
         b.last_used = ++tick_;
         mark_dirty(slot_id, lb, lb + 1);
@@ -341,7 +348,8 @@ class PagedKvManager {
       } catch (...) {
         if (st.blocks[static_cast<size_t>(lb)] == new_bid) {
           st.blocks[static_cast<size_t>(lb)] = cur_bid;
-          st.block_hashes[static_cast<size_t>(lb)] = prev_hash;
+          std::copy(prev_hashes.begin(), prev_hashes.end(),
+                    st.block_hashes.begin() + static_cast<std::ptrdiff_t>(lb));
           ++b.ref_count;
         }
         dec_ref_block(new_bid);
@@ -498,10 +506,11 @@ class PagedKvManager {
     for (int b_idx = first_unsealed_blk; b_idx < completed_blks; ++b_idx) {
       if (b_idx >= static_cast<int>(st.blocks.size())) break;
       const int bid = st.blocks[static_cast<size_t>(b_idx)];
-      if (bid < 0 || bid >= num_blocks_) continue;
+      if (bid < 0 || bid >= num_blocks_) break;
       auto& blk = blocks_[static_cast<size_t>(bid)];
       if (blk.sealed) continue;
       const uint64_t parent_h = (b_idx > 0) ? st.block_hashes[static_cast<size_t>(b_idx - 1)] : 0ULL;
+      if (b_idx > 0 && parent_h == 0ULL) break;  // Never seal downstream block with broken/unsealed parent!
       const int32_t* ptr = st.tokens.data() + static_cast<size_t>(b_idx) * kKvBlockSize;
       const uint64_t h = hash_block(parent_h, ptr, kKvBlockSize);
       blk.valid = true;

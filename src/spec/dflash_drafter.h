@@ -140,11 +140,11 @@ class DFlashDrafter {
 
   void reset_kv();
   void truncate_kv(int new_len);
-  bool can_reuse_kv_prefix(int prefix_len) const;
+  bool can_reuse_kv_prefix(int prefix_len, int first_draft_pos = -1) const;
   void reset_slot_kv(int slot_id);
   void truncate_slot_kv(int slot_id, int new_len);
-  bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const;
-  bool copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens);
+  bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len, int first_draft_pos = -1) const;
+  bool copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens, int first_draft_pos = -1);
 
   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
   void ingest_slot_contiguous_taps(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);

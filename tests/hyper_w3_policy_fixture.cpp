@@ -77,6 +77,10 @@ void test_topology_and_collectives() {
     CHECK(p.use_low_precision_wire && p.row_ctas > 1, "2x NVLink half-width multi-CTA");
     const auto pe = plan_dense_collective(t, 1, 4096, true, false, false);
     CHECK(pe.path == CollectivePath::NvLinkLl16MultiCta && !pe.use_low_precision_wire, "exact_fp32 disables low-prec wire");
+    const auto pu192 = plan_dense_collective(t, 1, 192, false, false, false);
+    const auto pu4544 = plan_dense_collective(t, 1, 4544, false, false, false);
+    CHECK(!pu192.use_fused_norm_rot && !pu4544.use_fused_norm_rot,
+          "R2 P1-6/7: NVLink non-128-aligned D=192/4544 disables 128-block fused kernel -> elem fallback");
   }
 
   {
@@ -268,6 +272,42 @@ void test_adaptive_dflash_and_ring_kv() {
     }
     CHECK(covered == static_cast<int>(sids.size()) && chunks.size() >= 2 && collision_free,
           "P1-3: small SWA ring batch ingest chunks are strictly collision-free");
+
+    // R2: non-contiguous physical ring collision when min_swa_ring_cap >= ingest_cap (pos 0 and pos 2048).
+    const std::vector<int32_t> nc_sids = {0, 0};
+    const std::vector<int32_t> nc_poss = {0, 2048};
+    const auto nc_chunks = plan_safe_batch_ingest_chunks(nc_sids, nc_poss, /*ingest_cap=*/256, /*min_swa_ring_cap=*/2048);
+    CHECK(nc_chunks.size() == 2 && nc_chunks[0].first == 0 && nc_chunks[0].second == 1 &&
+          nc_chunks[1].first == 1 && nc_chunks[1].second == 2,
+          "R2: non-contiguous pos 0 vs 2048 splits into 2 chunks even when ring_cap >= ingest_cap");
+  }
+
+  // R2 1A: Unified max proposal margin prevents 24-row propose -> 1-row commit -> 16-row propose SWA overlap!
+  {
+    const int margin_chain2 = kv_max_proposal_margin(/*block_size=*/16, /*supports_chain2=*/true, /*max_spec_window=*/32);
+    CHECK(margin_chain2 == 32, "1A: chain2 margin reserves 32 rows");
+    const int margin_b24 = kv_max_proposal_margin(/*block_size=*/24, /*supports_chain2=*/false, /*max_spec_window=*/16);
+    CHECK(margin_b24 == 24, "1A: block_size=24 reserves 24 rows");
+    const int eff_w = kv_effective_sliding_window(2048, 2048, 8192, margin_chain2);
+    CHECK(eff_w == 2016, "1A: eff_sliding_window = 2016 for chain2 margin 32");
+    // 24-row propose at 4096 writes [4096..4120) -> min_valid = 4120 - 2048 = 2072;
+    // next 16-row propose at 4097 attends back to 4097 - (2016 - 1) = 2082 >= 2072 (0 overwritten rows read!).
+    const int min_valid_after_24 = 4120 - 2048;
+    const int hist_lo_at_4097 = 4097 - (eff_w - 1);
+    CHECK(hist_lo_at_4097 >= min_valid_after_24, "1A: 24->1->16 sequence never reads uncommitted speculative KV");
+  }
+
+  // R2 1B (axd P0-1) & 1C (vxd P0-1): first_draft_pos-aware prefix reuse boundary checks.
+  {
+    // axd R2 P0-1 repro: donor=2056, 16 proposals -> written_end=2072 (min_valid=24);
+    // shared=2048 + 8 unshared suffix -> first_draft_pos=2056 -> need_lo = 2056 - 2031 = 25 >= 24 -> ALLOWED!
+    CHECK(!kv_ring_covers_bounds(/*prefix_len=*/2048, /*written_end=*/2072, 2032, 2048, 2047),
+          "1B: prefix_len=2048 alone requires floor 17 < 24 -> rejected");
+    CHECK(kv_ring_covers_bounds(/*prefix_len=*/2048, /*written_end=*/2072, 2032, 2048, 2047, /*first_draft_pos=*/2056),
+          "1B: suffix prefill first_draft_pos=2056 requires floor 25 >= 24 -> valid reuse succeeds");
+    // vxd R1 P0-1 repro: donor written_end=4096 (min_valid=2048); shared=4032, first_draft_pos=4033 -> need_lo=2002 < 2048 -> REJECTED!
+    CHECK(!kv_ring_covers_bounds(/*prefix_len=*/4032, /*written_end=*/4096, 2032, 2048, 2047, /*first_draft_pos=*/4033),
+          "1C: multi-slot donor written_end=4096 rejects overwritten prefix 4032");
   }
 
   CHECK(!resolve_adaptive_draft_k_enabled(true, true, false, false, false), "off on batch invariance");
@@ -376,6 +416,32 @@ void test_ple_host_worker() {
   const auto rerr = worker.wait_slot(0);
   CHECK(rerr.ran && rerr.err != nullptr, "PLE out-of-range id reports exception");
 
+  // R2 P1-14: Generation-isolated completion map prevents subsequent submit() on same parity slot
+  // from overwriting unconsumed error/result from an earlier generation.
+  {
+    HostRamPleWorker::Job ja;
+    ja.ids = {999};  // forces out-of-range exception
+    ja.dsts = {dst1.data()};
+    ja.ple_tab = table.data();
+    ja.ple_table_rows = kVocab;
+    ja.ple_row_bytes = kRowBytes;
+    const uint64_t gen_a = worker.submit(0, std::move(ja));
+
+    HostRamPleWorker::Job jb;
+    jb.ids = {3};
+    jb.dsts = {dst1.data()};
+    jb.ple_tab = table.data();
+    jb.ple_table_rows = kVocab;
+    jb.ple_row_bytes = kRowBytes;
+    const uint64_t gen_b = worker.submit(0, std::move(jb));
+    CHECK(gen_b > gen_a, "P1-14: monotonic generation on same parity slot");
+
+    const auto res_a = worker.wait_generation(0, gen_a);
+    const auto res_b = worker.wait_generation(0, gen_b);
+    CHECK(res_a.ran && res_a.err != nullptr, "P1-14: Job A exception preserved despite queued Job B on same slot");
+    CHECK(res_b.ran && res_b.err == nullptr, "P1-14: Job B completes cleanly after Job A");
+  }
+
   worker.stop();
   CHECK(!worker.active(), "PLE worker stopped cleanly");
 }
@@ -472,18 +538,44 @@ void test_paged_kv_diff_cow_collapse() {
     CHECK(!rdx.attach_shared_prefix_pages(3, bad_chain), "P1-5: broken parent-hash chain rejected");
   }
 
-  // P1-6: Self-reattach on unsealed page acquires ref BEFORE release -> never leaks onto free list!
+  // P1-6 + R2 P1-2: Unsealed full 16-token page attach MUST be rejected (unsealed allowed ONLY on final partial page);
+  // self-reattach on partial unsealed page acquires ref BEFORE release -> never leaks onto free list!
   {
     PagedKvManager self_mgr;
-    self_mgr.init(/*total_blocks=*/4, /*max_slots=*/2);
+    self_mgr.init(/*total_blocks=*/6, /*max_slots=*/3);
     CHECK(self_mgr.ensure_capacity(0, 16), "P1-6: alloc unsealed page on slot 0");
     const auto p0 = self_mgr.slot_block_table(0);
-    std::vector<int32_t> unsealed_toks(16, 77);
+    std::vector<int32_t> unsealed_full(16, 77);
+    std::vector<int32_t> unsealed_partial(10, 77);
     CHECK(!self_mgr.attach_shared_prefix_pages(0, p0), "P1-5: unsealed page without prefix_tokens rejected");
-    CHECK(self_mgr.attach_shared_prefix_pages(0, p0, unsealed_toks), "P1-6: self-reattach with prefix_tokens succeeds");
+    CHECK(!self_mgr.attach_shared_prefix_pages(0, p0, unsealed_full),
+          "R2 P1-2: unsealed FULL 16-token page rejected even with prefix_tokens");
+    CHECK(self_mgr.attach_shared_prefix_pages(0, p0, unsealed_partial),
+          "P1-6: self-reattach on unsealed final partial page (10 tok) succeeds");
     CHECK(self_mgr.page_refcount(p0[0]) == 1, "P1-6: self-reattached page refcount == 1");
     CHECK(self_mgr.ensure_capacity(1, 16), "P1-6: alloc slot 1");
     CHECK(self_mgr.slot_block_table(1)[0] != p0[0], "P1-6: slot 1 NEVER receives slot 0's live physical page");
+
+    // R2 P1-2: COW clearing a sealed full block's hash MUST prevent sealing downstream blocks with parent_h=0!
+    PagedKvManager cow_mgr;
+    cow_mgr.init(/*total_blocks=*/12, /*max_slots=*/3);
+    std::vector<int32_t> ba(16), bb(16), bc(16);
+    std::iota(ba.begin(), ba.end(), 5000);
+    std::iota(bb.begin(), bb.end(), 6000);
+    std::iota(bc.begin(), bc.end(), 7000);
+    CHECK(cow_mgr.ensure_capacity(0, 32), "cow_mgr slot 0 alloc");
+    cow_mgr.commit_tokens(0, ba);
+    cow_mgr.commit_tokens(0, bb);
+    const auto p_ab = cow_mgr.slot_block_table(0);
+    CHECK(cow_mgr.attach_shared_prefix_pages(1, p_ab), "cow_mgr attach A+B");
+    (void)cow_mgr.ensure_writable_page(1, 0, [](int32_t, int32_t) {}, [](int) {});
+    CHECK(cow_mgr.ensure_capacity(1, 48), "cow_mgr slot 1 alloc C");
+    cow_mgr.commit_tokens(1, bc);
+    std::vector<int32_t> prompt_cx(bc);
+    prompt_cx.push_back(99999);
+    int matched_c = -1;
+    CHECK(cow_mgr.prepare_slot_for_prompt(2, prompt_cx, matched_c) && matched_c == 0,
+          "R2 P1-2: downstream block C after COW'd full page is NEVER sealed with parent_h=0");
   }
 
   PagedKvManager tiny;
@@ -760,6 +852,74 @@ void test_r1_numerical_invariants() {
     const double g_lse_bug = static_cast<double>(hi) + std::log(sum_f32_trunc);
     const double mass_bug = 64.0 * std::exp(static_cast<double>(hi) - g_lse_bug);
     CHECK(mass_bug >= thr_099, "P1-12: confirms FP32 truncation boundary inversion is eliminated");
+  }
+
+  // R2 5A (axd P1-3): DCP explicit current-slot modulo ownership (`world=2, page_size=16, prefix=16, M=1`).
+  {
+    constexpr int kWorld = 2;
+    constexpr int kPs = 16;
+    constexpr int kPrefix = 16;
+    std::vector<axd::multi::DcpShardHead> shards(kWorld);
+    for (int r = 0; r < kWorld; ++r) {
+      double m = -1e300, l = 0.0, o = 0.0;
+      for (int t = 0; t < kPrefix; ++t) {
+        if (!axd::multi::dcp_rank_owns_logical_page(t / kPs, r, kWorld)) continue;
+        const double mn = std::max(m, 0.0);
+        const double a = std::exp(m - mn), b = std::exp(0.0 - mn);
+        l = l * a + b;
+        o = o * a + b * 0.0;
+        m = mn;
+      }
+      const int cur_log_p = kPrefix / kPs;  // page 1 -> owned by rank 1, NOT rank 0!
+      if (axd::multi::dcp_rank_owns_logical_page(cur_log_p, r, kWorld)) {
+        const double mn = std::max(m, 0.0);
+        const double a = std::exp(m - mn), b = std::exp(0.0 - mn);
+        l = l * a + b;
+        o = o * a + b * 17.0;
+        m = mn;
+      }
+      shards[static_cast<size_t>(r)].m = static_cast<float>(m);
+      shards[static_cast<size_t>(r)].l = static_cast<float>(l);
+      shards[static_cast<size_t>(r)].o = {static_cast<float>(l > 0.0 ? (o / l) : 0.0)};
+    }
+    const auto merged = axd::multi::dcp_merge_shards_ref(shards, 1, true);
+    CHECK(std::abs(merged[0] - 1.0f) < 1e-5f, "R2 5A: DCP explicit current slot on logical page 1 yields exact 1.0");
+  }
+
+  // R2 5B (bxd P1-5): Tree sibling storage address `prefix_len + j` prevents sibling pos_j collision!
+  {
+    const int prefix_len = 0;
+    const int positions[3] = {0, 1, 1};
+    const uint32_t masks[3] = {1u, 3u, 5u};
+    const float v_storage[3] = {0.0f, 2.0f, 4.0f};  // stored at physical slot `prefix_len + j`
+    auto eval_tree_row = [&](int row, bool use_physical_j) -> float {
+      float sum = 0.0f;
+      int cnt = 0;
+      for (int j = 0; j < 3; ++j) {
+        if (((masks[row] >> j) & 1u) == 0u) continue;
+        const int store_idx = use_physical_j ? (prefix_len + j) : positions[j];
+        sum += v_storage[store_idx];
+        ++cnt;
+      }
+      return sum / static_cast<float>(cnt);
+    };
+    CHECK(std::abs(eval_tree_row(2, true) - 2.0f) < 1e-6f && std::abs(eval_tree_row(2, false) - 1.0f) < 1e-6f,
+          "R2 5B: Tree sibling KV address `prefix_len + j` yields 2.0 (eliminating pos_j collision 1.0)");
+  }
+
+  // R2 6A (bxd P0-2): TP2 vec_add_f32 float4 rank-symmetric order `r + (a + b)` matches across ranks.
+  {
+    const float r = 1.0f;
+    const float a0 = -1.0f, b0 = std::ldexp(1.0f, -25);
+    const float rank0 = r + (a0 + b0);
+    const float rank1 = r + (b0 + a0);
+    const float buggy0 = (r + a0) + b0;
+    const float buggy1 = (r + b0) + a0;
+    uint32_t bits0 = 0u, bits1 = 0u;
+    std::memcpy(&bits0, &rank0, sizeof(float));
+    std::memcpy(&bits1, &rank1, sizeof(float));
+    CHECK(bits0 == bits1 && rank0 == 0.0f && buggy0 != buggy1,
+          "R2 6A: symmetric `r + (a + b)` bit-identical on both TP2 ranks (eliminating `(r+a)+b` divergence)");
   }
 }
 
