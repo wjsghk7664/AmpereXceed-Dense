@@ -28,6 +28,7 @@
 #include "quant/fitq_encoder_128.h"
 #include "quant/vtq.h"
 #include "quant/vtq_encoder_sm70.h"
+#include "spec/ple_host_worker.h"
 
 namespace axd::engine {
 
@@ -530,6 +531,8 @@ struct GgufEngineImpl {
   float* d_ple_tok = nullptr;
   float* d_ple_all = nullptr;
   float* d_ple_gate_buf = nullptr;
+  spec::HostRamPleWorker ple_worker;
+  uint32_t ple_epoch = 0;
 
   bool use_wmma_fp16 = false;
   int seq_len = 0;
@@ -887,6 +890,7 @@ struct GgufEngineImpl {
           ple_model_proj_type, rw.ple_model_proj.ptr(),
           spec.n_layer * spec.ple_dim, ple_model_proj_rb, spec.n_embd, ple_model_proj_is_sp);
       d_ple_proj_norm = upload_fp32_vec(rw.ple_proj_norm);
+      ple_worker.start(gpu_numa_node);
     }
 
     int uniform_swa_win = 0;
@@ -1727,6 +1731,7 @@ struct GgufEngineImpl {
     if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
     kern::gpu::sync_prefill_overlap_stream(cfg.device);
     clear_decode_graphs();
+    ple_worker.stop();
     if (cpu_pool) {
       cpu_pool->wait();
       cpu_pool.reset();
@@ -2231,23 +2236,34 @@ struct GgufEngineImpl {
   void upload_slot_block_table(int slot_id) {
     if (!use_paged_kv) return;
     AXD_CU_CK(cudaSetDevice(cfg.device));
-    {
-      const auto& bt = paged_glob.slot_block_table(slot_id);
-      std::fill(h_bt_stage.begin(), h_bt_stage.end(), -1);
-      const size_t n = std::min(bt.size(), h_bt_stage.size());
-      if (n > 0) std::memcpy(h_bt_stage.data(), bt.data(), n * sizeof(int32_t));
-      AXD_CU_CK(cudaMemcpyAsync(d_block_tables_glob + static_cast<size_t>(slot_id) * bt_stride,
-                                h_bt_stage.data(), static_cast<size_t>(bt_stride) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, compute_stream));
-    }
+    auto upload_mgr = [&](PagedKvManager& mgr, int32_t* d_tables) {
+      const auto dr = mgr.slot_dirty_range(slot_id);
+      const auto& bt = mgr.slot_block_table(slot_id);
+      if (dr.hi > dr.lo) {
+        const int lo = std::clamp(dr.lo, 0, bt_stride);
+        const int hi = std::clamp(dr.hi, lo, bt_stride);
+        if (hi > lo) {
+          for (int p = lo; p < hi; ++p) {
+            h_bt_stage[static_cast<size_t>(p)] = (static_cast<size_t>(p) < bt.size()) ? bt[static_cast<size_t>(p)] : -1;
+          }
+          const size_t off = static_cast<size_t>(slot_id) * static_cast<size_t>(bt_stride) + static_cast<size_t>(lo);
+          AXD_CU_CK(cudaMemcpyAsync(d_tables + off, h_bt_stage.data() + lo,
+                                    static_cast<size_t>(hi - lo) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, compute_stream));
+        }
+        mgr.clear_dirty_slot(slot_id);
+      } else {
+        std::fill(h_bt_stage.begin(), h_bt_stage.end(), -1);
+        const size_t n = std::min(bt.size(), h_bt_stage.size());
+        if (n > 0) std::memcpy(h_bt_stage.data(), bt.data(), n * sizeof(int32_t));
+        AXD_CU_CK(cudaMemcpyAsync(d_tables + static_cast<size_t>(slot_id) * bt_stride,
+                                  h_bt_stage.data(), static_cast<size_t>(bt_stride) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+    };
+    upload_mgr(paged_glob, d_block_tables_glob);
     if (has_swa_layers) {
-      const auto& bt = paged_swa.slot_block_table(slot_id);
-      std::fill(h_bt_stage.begin(), h_bt_stage.end(), -1);
-      const size_t n = std::min(bt.size(), h_bt_stage.size());
-      if (n > 0) std::memcpy(h_bt_stage.data(), bt.data(), n * sizeof(int32_t));
-      AXD_CU_CK(cudaMemcpyAsync(d_block_tables_swa + static_cast<size_t>(slot_id) * bt_stride,
-                                h_bt_stage.data(), static_cast<size_t>(bt_stride) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, compute_stream));
+      upload_mgr(paged_swa, d_block_tables_swa);
     }
   }
 
@@ -2278,15 +2294,41 @@ struct GgufEngineImpl {
     } else {
       stage_embeddings_h2d_only(tokens, M, gpu_vtq_deq);
     }
-    if (has_ple && tokens != nullptr) {
+    if (has_ple && tokens != nullptr && M > 0) {
       const int tot_ple = spec.n_layer * spec.ple_dim;
-      for (int m = 0; m < M; ++m) {
-        const int32_t tid = tokens[m];
-        vx::quant::dequant_row(ple_embd_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_embd_rb,
-                               tot_ple, h_ple_tok_stage.data() + static_cast<size_t>(m) * tot_ple);
+      const size_t row_bytes_out = static_cast<size_t>(tot_ple) * sizeof(float);
+      if (ple_worker.active() && M <= kMaxSpecWindow) {
+        const int slot = static_cast<int>((++ple_epoch) & 1u);
+        spec::HostRamPleWorker::Job job;
+        job.ids.resize(static_cast<size_t>(M));
+        job.dsts.resize(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+          job.ids[static_cast<size_t>(m)] = static_cast<int64_t>(tokens[m]);
+          job.dsts[static_cast<size_t>(m)] =
+              reinterpret_cast<uint8_t*>(h_ple_tok_stage.data() + static_cast<size_t>(m) * static_cast<size_t>(tot_ple));
+        }
+        job.ple_tab = h_ple_table.data();
+        job.ple_table_rows = static_cast<int64_t>(spec.n_vocab);
+        job.ple_row_bytes = ple_embd_rb;
+        job.epoch = ple_epoch;
+        const uint32_t pt = ple_embd_type;
+        job.row_transform = [pt, tot_ple](const uint8_t* src_row, uint8_t* dst_row, size_t) {
+          vx::quant::dequant_row(pt, src_row, tot_ple, reinterpret_cast<float*>(dst_row));
+        };
+        (void)ple_worker.submit(slot, std::move(job));
+        const auto res = ple_worker.wait_slot(slot);
+        if (res.err) std::rethrow_exception(res.err);
+      } else {
+        for (int m = 0; m < M; ++m) {
+          const int32_t tid = tokens[m];
+          vx::quant::dequant_row(ple_embd_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_embd_rb,
+                                 tot_ple, h_ple_tok_stage.data() + static_cast<size_t>(m) * tot_ple);
+        }
       }
-      AXD_CU_CK(cudaMemcpyAsync(d_ple_tok, h_ple_tok_stage.data(),
-                                static_cast<size_t>(M) * tot_ple * sizeof(float),
+      const size_t active_bytes = spec::ple_active_copy_bytes(
+          h_ple_tok_stage.size() * sizeof(float), 0u, /*ple_layer=*/0, /*has_vram_ple=*/false,
+          sizeof(int32_t), row_bytes_out, M);
+      AXD_CU_CK(cudaMemcpyAsync(d_ple_tok, h_ple_tok_stage.data(), active_bytes,
                                 cudaMemcpyHostToDevice, compute_stream));
     }
 

@@ -353,6 +353,29 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
     batch_prof_enabled_ = (e[0] == '1');
   }
+  {
+    dflash2::AdaptiveDraftKConfig ak{};
+    ak.enabled = dflash2::resolve_adaptive_draft_k_enabled(
+        /*preset_default_or_lossless=*/true,
+        /*require_batch_invariance=*/false,
+        /*verify_mode=*/false,
+        /*draft_explicitly_pinned=*/false,
+        /*block_env_explicit=*/false,
+        std::getenv("AXD_ADAPTIVE_DRAFT_K"));
+    ak.allow_b5 = true;
+    ak.max_block_size = dflash_drafter_ ? std::clamp(dflash_drafter_->block_size(), 2, 16) : 16;
+    ak.weight_vram_residency = std::clamp(target_.split_plan().ffn_vram_ratio, 0.0, 1.0);
+    adaptive_k_.configure(ak);
+    if (const char* mc = std::getenv("AXD_MIXED_K_COHORTS")) {
+      mixed_k_cohorts_enabled_ = (mc[0] != '0');
+    }
+    const uint64_t free_headroom =
+        (target_.split_plan().usable_vram_budget > target_.split_plan().total_vram_used_bytes)
+            ? (target_.split_plan().usable_vram_budget - target_.split_plan().total_vram_used_bytes)
+            : 0ull;
+    vram_graph_buckets_ = build_vram_aware_graph_buckets(
+        engine::kMaxBatchTokens, max_slots_, free_headroom, false, false, true);
+  }
 
   slots_.resize(static_cast<size_t>(max_slots_));
   slot_last_tokens_.resize(static_cast<size_t>(max_slots_));
@@ -1329,27 +1352,55 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     if (run_dflash) {
       const int df_block_cap = dflash_drafter_->block_size();
       df_reqs.reserve(static_cast<size_t>(eff_C));
+      std::vector<SlotDraftBudget> budgets;
+      budgets.reserve(static_cast<size_t>(eff_C));
       for (int i = 0; i < eff_C; ++i) {
         auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
         const int rem_gen = s.req.max_new_tokens - s.generated_count;
         const int rem_ctx = max_ctx - target_.slot_seq_len(s.slot_id) - 1;
+        const int adaptive_b = adaptive_k_.target_B(s.slot_id, /*prose_now=*/false, s.has_grammar);
         const int w_cap = std::min({s.req.cfg.window_size, df_block_cap, max_b_per_slot,
-                                    std::max(1, rem_gen), std::max(1, rem_ctx)});
+                                    adaptive_b, std::max(1, rem_gen), std::max(1, rem_ctx)});
         if (w_cap >= 2) {
-          slot_df_idx[static_cast<size_t>(i)] = static_cast<int>(df_reqs.size());
-          BatchDraftRequest dr{};
-          dr.slot_id = s.slot_id;
-          dr.root_token = s.pending_root;
-          dr.verify_size = w_cap;
-          dr.temperature = (s.req.cfg.temperature > 0.0f) ? s.req.cfg.temperature : 0.0f;
-          dr.rng_seed = s.rng();
-          dr.max_draft_out = w_cap - 1;
-          df_reqs.push_back(dr);
+          budgets.push_back(SlotDraftBudget{i, w_cap});
+        }
+      }
+      // Partition heterogeneous prose (low-B) and code/structured (high-B) slots into <= 2 micro-cohorts
+      // so prose slots never drag code slots down and code slots never waste verify rows on prose.
+      const auto cohorts = partition_mixed_k_cohorts(budgets, mixed_k_cohorts_enabled_, 4);
+      const auto td0 = std::chrono::steady_clock::now();
+      for (const auto& cohort : cohorts) {
+        std::vector<BatchDraftRequest> c_reqs;
+        std::vector<BatchDraftResult> c_outs;
+        c_reqs.reserve(cohort.slot_indices.size());
+        for (int idx_i : cohort.slot_indices) {
+          auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(idx_i)])];
+          const int rem_gen = s.req.max_new_tokens - s.generated_count;
+          const int rem_ctx = max_ctx - target_.slot_seq_len(s.slot_id) - 1;
+          const int w_cap = std::min({cohort.block_b, s.req.cfg.window_size, df_block_cap,
+                                      max_b_per_slot, std::max(1, rem_gen), std::max(1, rem_ctx)});
+          if (w_cap >= 2) {
+            slot_df_idx[static_cast<size_t>(idx_i)] = static_cast<int>(df_reqs.size());
+            BatchDraftRequest dr{};
+            dr.slot_id = s.slot_id;
+            dr.root_token = s.pending_root;
+            dr.verify_size = w_cap;
+            dr.temperature = (s.req.cfg.temperature > 0.0f) ? s.req.cfg.temperature : 0.0f;
+            dr.rng_seed = s.rng();
+            dr.max_draft_out = w_cap - 1;
+            adaptive_k_.note_draft_emitted(s.slot_id, dr.max_draft_out, w_cap);
+            df_reqs.push_back(dr);
+            c_reqs.push_back(dr);
+          }
+        }
+        if (!c_reqs.empty()) {
+          dflash_drafter_->propose_batch(c_reqs, c_outs, /*want_proposals=*/false);
+          df_outs.insert(df_outs.end(),
+                         std::make_move_iterator(c_outs.begin()),
+                         std::make_move_iterator(c_outs.end()));
         }
       }
       if (!df_reqs.empty()) {
-        const auto td0 = std::chrono::steady_clock::now();
-        dflash_drafter_->propose_batch(df_reqs, df_outs, /*want_proposals=*/false);
         dflash_ingest_pending_ = false;  // `propose_batch` runs in FIFO order after async tap ingest & syncs!
         const auto td1 = std::chrono::steady_clock::now();
         draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -1766,6 +1817,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       s.res.spec.total_accepted += static_cast<uint64_t>(em.accepted_count);
       s.res.spec.draft_ms += (eff_C > 0) ? (draft_ms / static_cast<double>(eff_C)) : 0.0;
       step_accepted_total += static_cast<uint64_t>(em.accepted_count);
+      if (run_dflash && slot_df_idx[static_cast<size_t>(i)] >= 0) {
+        (void)adaptive_k_.observe_commit(s.slot_id, em.accepted_count, std::nullopt, s.has_grammar);
+      }
 
       bool slot_done = false;
       bool slot_cancelled = false;
@@ -1872,6 +1926,7 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
 
   auto handle = std::move(slot.handle);
   auto result = std::move(slot.res);
+  adaptive_k_.reset_slot(sid);
   slot = ActiveSlot{};
   slot.slot_id = sid;
   slot.phase = SlotPhase::Idle;

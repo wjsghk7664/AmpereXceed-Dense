@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "engine/hybrid_engine.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/dflash_drafter.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
 
@@ -248,6 +250,9 @@ class ContinuousBatchScheduler {
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
   bool use_dflash_batched_ = false;
+  dflash2::AdaptiveDraftKController adaptive_k_{};
+  bool mixed_k_cohorts_enabled_ = true;
+  std::vector<int> vram_graph_buckets_;
 
   // Worker-owned per-slot state & persistent prefix history
   std::vector<ActiveSlot> slots_;
