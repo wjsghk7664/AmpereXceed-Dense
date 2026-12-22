@@ -982,7 +982,8 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
                                   const HardwareEnvelope& hw,
                                   const PlanOptions& base_opts,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx,
-                                  int preferred_cap) {
+                                  int preferred_cap,
+                                  const std::function<bool(int)>& extra_fit_check) {
   const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
   uint64_t eff_vram_total = hw.vram_total_bytes;
   if (base_opts.devices.size() > 1) {
@@ -1007,7 +1008,9 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
       const SplitPlan sp = build_split_plan(m, hw, po);
       if (po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) return false;
       if (require_full_vram && (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0)) return false;
-      return (sp.total_vram_used_bytes + safety_headroom) <= sp.usable_vram_budget;
+      if ((sp.total_vram_used_bytes + safety_headroom) > sp.usable_vram_budget) return false;
+      if (extra_fit_check && !extra_fit_check(cand)) return false;
+      return true;
     } catch (...) {
       return false;
     }
@@ -1022,6 +1025,13 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
   for (int c : {16384, 8192, 4096}) {
     if (c > upper) continue;
     if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+  }
+  // Pass 3: constrained multi-slot/large-KV fallback down to compact context tiers so `extra_fit_check` never OOMs.
+  if (extra_fit_check) {
+    for (int c : {2048, 1024, 512, 256, 128}) {
+      if (c > model_max) continue;
+      if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+    }
   }
   return std::min(4096, model_max);
 }
@@ -1041,7 +1051,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" AmpereXceed-Dense v0.8 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
+  out += std::format(" AmpereXceed-Dense v0.8.1 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),

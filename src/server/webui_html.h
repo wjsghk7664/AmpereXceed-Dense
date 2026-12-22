@@ -176,6 +176,10 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
     <footer>
       <div class="composer">
         <div class="img-strip" id="imgStrip"></div>
+        <div id="editBanner" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:8px;border:1px solid var(--accent);background:var(--bg3);font-size:12px;color:var(--fg)">
+          <span id="editBannerTxt"></span>
+          <button class="sec" id="cancelEditBtn" style="padding:3px 9px;font-size:11px">Cancel</button>
+        </div>
         <div class="comp-row">
           <input id="imgFile" type="file" accept="image/*" multiple style="display:none"/>
           <button class="sec" id="attachBtn" title="Attach image">Img</button>
@@ -197,6 +201,8 @@ const I18N = {
     emptyTitle: "AmpereXceed-Dense Local Playground",
     emptyDesc: "Zero-dependency Ampere inference UI with OpenAI / Anthropic / Ollama APIs, Paged KV prefix cache, Vision paste/drop, and live telemetry.",
     thinking: "Thinking", copy: "Copy", copied: "Copied", regen: "Regenerate", edit: "Edit",
+    editingMsg: "Editing message (sending will replace subsequent turns)", cancelEdit: "Cancel",
+    storageFull: "Browser storage is full — older chats were NOT deleted; export/delete old chats to save new ones.",
     loadingModel: "Loading model weights into GPU VRAM...", ready: "ready", offline: "offline"
   },
   ko: {
@@ -206,6 +212,8 @@ const I18N = {
     emptyTitle: "AmpereXceed-Dense 로컬 플레이그라운드",
     emptyDesc: "OpenAI / Anthropic / Ollama API, Paged KV 프리픽스 캐시, 비전 이미지 드래그·붙여넣기, 실시간 속도를 지원하는 오프라인 WebUI입니다.",
     thinking: "추론 과정", copy: "복사", copied: "복사됨", regen: "재생성", edit: "편집",
+    editingMsg: "메시지 편집 중 (전송 시 이후 대화가 새 응답으로 대체됩니다)", cancelEdit: "취소",
+    storageFull: "브라우저 저장 공간이 가득 찼습니다 — 기존 대화는 삭제하지 않았습니다. 오래된 대화를 내보내거나 정리하세요.",
     loadingModel: "GPU VRAM에 모델 가중치를 불러오는 중입니다...", ready: "준비됨", offline: "오프라인"
   }
 };
@@ -217,6 +225,7 @@ try { chats = JSON.parse(localStorage.getItem("axd_chats") || "[]"); } catch { c
 if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
 let activeChatId = chats[0].id;
 let pendingImages = [];
+let editingState = null; // { chatId, index }
 let abortCtrl = null;
 let serverInfo = { model: "default", vision: false, max_context: 4096 };
 
@@ -225,7 +234,32 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function saveChats(){ try { localStorage.setItem("axd_chats", JSON.stringify(chats.slice(0, 40))); } catch {} }
+function saveChats(){
+  try {
+    localStorage.setItem("axd_chats", JSON.stringify(chats));
+  } catch {
+    const b = $("loadBanner");
+    if (b) { b.textContent = t("storageFull"); b.classList.add("show"); }
+  }
+}
+
+function clearEditMode(resetDraft = false){
+  editingState = null;
+  const eb = $("editBanner");
+  if (eb) eb.style.display = "none";
+  if (resetDraft) {
+    promptEl.value = "";
+    promptEl.style.height = "auto";
+    pendingImages = [];
+    renderImageStrip();
+  }
+}
+function showEditMode(chatId, idx){
+  editingState = { chatId, index: idx };
+  $("editBannerTxt").textContent = t("editingMsg");
+  $("cancelEditBtn").textContent = t("cancelEdit");
+  $("editBanner").style.display = "flex";
+}
 
 function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
@@ -235,6 +269,10 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
+  if (editingState) {
+    $("editBannerTxt").textContent = t("editingMsg");
+    $("cancelEditBtn").textContent = t("cancelEdit");
+  }
   renderChat();
 }
 
@@ -353,12 +391,15 @@ function wireCopyButtons(container, blocks){
     del.innerHTML = "&times;";
     del.onclick = e => {
       e.stopPropagation();
+      const deletingEdited = editingState && editingState.chatId === c.id;
       chats = chats.filter(x => x.id !== c.id);
       if (!chats.length) chats.push({ id: "c_" + Date.now(), title: "", messages: [] });
       if (activeChatId === c.id) activeChatId = chats[0].id;
+      if (deletingEdited) clearEditMode(true);
       saveChats(); renderSidebar(); renderChat();
     };
     item.onclick = () => {
+      if (activeChatId !== c.id) clearEditMode(true);
       activeChatId = c.id;
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
@@ -396,8 +437,8 @@ function buildMsgNode(msg, idx){
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      activeChat().messages = activeChat().messages.slice(0, idx);
-      saveChats(); renderChat(); promptEl.focus();
+      showEditMode(activeChat().id, idx);
+      promptEl.focus();
     };
     acts.appendChild(edBtn);
   } else if (idx === activeChat().messages.length - 1){
@@ -406,6 +447,7 @@ function buildMsgNode(msg, idx){
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
       if (abortCtrl) return;
+      clearEditMode(false);
       activeChat().messages.pop();
       saveChats(); renderChat();
       runAssistantTurn();
@@ -715,6 +757,10 @@ function sendOrStop(){
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   const c = activeChat();
+  if (editingState && editingState.chatId === c.id) {
+    c.messages = c.messages.slice(0, editingState.index);
+  }
+  clearEditMode(false);
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
   c.messages.push({ role: "user", text, images: pendingImages.slice() });
   promptEl.value = "";
@@ -725,6 +771,7 @@ function sendOrStop(){
   runAssistantTurn();
 }
 
+$("cancelEditBtn").onclick = () => clearEditMode(true);
 sendBtn.onclick = sendOrStop;
 promptEl.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229){
@@ -752,6 +799,7 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
+  clearEditMode(true);
   const nc = { id: "c_" + Date.now(), title: "", messages: [] };
   chats.unshift(nc); activeChatId = nc.id;
   saveChats(); renderSidebar(); renderChat();

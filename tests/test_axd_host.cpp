@@ -5,6 +5,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <set>
 #include <vector>
 
 #include "cli/bundle_hub.h"
@@ -4128,7 +4129,7 @@ void test_v080_usability_hub_protocols_and_webui() {
                    show_s.find("\"context_length\":32768") != std::string::npos,
                "Ollama tags/ps/show default quant fallback is 'FITQ' (not 'NVFP4')");
 
-    // (d) Modern Zero-CDN WebUI sanity checks
+    // (d) Modern Zero-CDN WebUI sanity checks + R2/R12 non-destructive edit & quota-safe persistence
     const auto& html = axd::server::webui_playground_html();
     AXD_EXPECT(!html.empty() &&
                    html.find("AmpereXceed-Dense WebUI") != std::string::npos &&
@@ -4139,9 +4140,737 @@ void test_v080_usability_hub_protocols_and_webui() {
                    html.find("/v1/models/load") != std::string::npos &&
                    html.find("addEventListener(\"paste\"") != std::string::npos,
                "webui_playground_html is branded AmpereXceed-Dense WebUI with IME guard, AbortController, localStorage, Router switcher, and clipboard paste");
+    AXD_EXPECT(html.find("editingState") != std::string::npos &&
+                   html.find("editingState.chatId") != std::string::npos &&
+                   html.find("deletingEdited") != std::string::npos &&
+                   html.find("showEditMode") != std::string::npos &&
+                   html.find("clearEditMode") != std::string::npos &&
+                   html.find("slice(0, 40)") == std::string::npos &&
+                   html.find("Browser storage is full") != std::string::npos,
+               "WebUI edit mode binds state to {chatId,index}, clears on chat delete, and saveChats never silently truncates history");
+
+    // (e) R12 P1-13: ResponsesSseFormatter function_call item IDs match format_openai_response_object(out)
+    {
+      axd::server::CanonicalChatOutcome tc_out;
+      tc_out.id = "resp_tc_match"; tc_out.model = "muse-30b"; tc_out.created_unix = 1700000010;
+      tc_out.reasoning = "planning"; tc_out.content = "calling tools"; tc_out.stop_reason = "tool_calls";
+      tc_out.tool_calls = {
+          {"call_a", "get_weather", R"({"city":"Seoul"})"},
+          {"call_b", "get_time", R"({"tz":"KST"})"},
+      };
+      axd::server::ResponsesSseFormatter tc_sse("resp_tc_match", "muse-30b", 1700000010);
+      const std::string tc_hdr = tc_sse.emit_start() + tc_sse.emit_reasoning_delta("planning") +
+                                 tc_sse.emit_text_delta("calling tools");
+      const std::string tc_ev0 = tc_sse.emit_tool_call(tc_out.tool_calls[0]);
+      const std::string tc_ev1 = tc_sse.emit_tool_call(tc_out.tool_calls[1]);
+      const std::string tc_done = tc_sse.emit_completed(tc_out);
+      const std::string tc_obj = axd::server::format_openai_response_object(tc_out);
+      AXD_EXPECT(!tc_hdr.empty() &&
+                     tc_ev0.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
+                     tc_ev0.find("\"call_id\":\"call_a\"") != std::string::npos &&
+                     tc_ev1.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos &&
+                     tc_ev1.find("\"call_id\":\"call_b\"") != std::string::npos &&
+                     tc_done.find("event: response.completed") != std::string::npos &&
+                     tc_obj.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
+                     tc_obj.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos,
+                 "ResponsesSseFormatter emits matching per-call item_id/call_id pairs matching format_openai_response_object");
+    }
+
+    // (f) R12 P1-15: Ollama role:tool preserves tool_name / tool_call_id (and Gemma 4 renders response:<name>)
+    {
+      const auto o_tool_req = axd::server::JsonValue::parse(R"JSON({
+        "model": "gemma4",
+        "messages": [
+          {"role": "user", "content": "Weather in Seoul?"},
+          {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_w1", "function": {"name": "get_weather", "arguments": {"city": "Seoul"}}}
+          ]},
+          {"role": "tool", "tool_name": "get_weather", "tool_call_id": "call_w1", "content": "{\"temp\":22}"}
+        ]
+      })JSON");
+      axd::server::CanonicalChatInput ot_in;
+      std::string ot_err;
+      AXD_EXPECT(axd::server::parse_ollama_chat_request(o_tool_req, 4096, ot_in, ot_err) &&
+                     ot_in.messages.size() == 3 &&
+                     ot_in.messages[2].role == "tool" &&
+                     ot_in.messages[2].name == "get_weather" &&
+                     ot_in.messages[2].tool_call_id == "call_w1",
+                 "parse_ollama_chat_request preserves tool_name and tool_call_id on role:tool");
+      axd::server::ChatFormatOptions g4_opts;
+      g4_opts.template_hint = axd::model::ChatTemplateKind::Gemma4;
+      const std::string g4_prompt = axd::server::format_chat_messages(axd::model::Family::Gemma4, ot_in.messages, g4_opts);
+      AXD_EXPECT(g4_prompt.find("response:get_weather") != std::string::npos,
+                 "Ollama role:tool tool_name flows into Gemma 4 <|tool_response>response:get_weather");
+    }
   }
 
-  std::printf(" [PASS] v0.8.0 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI)\n");
+  // 7) Codex R1-R12 Hardening Regression Guards:
+  //    unified --ctx >= 128, extra_fit_check + Pass-3 compact tiers, mixed-dir companion compat,
+  //    strict :filter rejection, atomic pull & provenance, split-group expansion/coexistence,
+  //    and full R1-R12 `axd rm` disambiguation / conflict / OS-canonical symlink protection!
+  {
+    bool is_auto_128 = false;
+    AXD_EXPECT(axd::cli::parse_ctx_flag("128", "--ctx", is_auto_128) == 128 && !is_auto_128,
+               "parse_ctx_flag accepts --ctx 128 (unified lower bound)");
+    bool threw_64 = false;
+    try { (void)axd::cli::parse_ctx_flag("64", "--ctx", is_auto_128); } catch (const std::exception&) { threw_64 = true; }
+    AXD_EXPECT(threw_64, "parse_ctx_flag rejects --ctx 64 (< 128)");
+
+    // `recommend_auto_context_length` enforces `extra_fit_check` AND Pass-3 compact tiers (`2048..128`):
+    {
+      const auto g4 = axd::model::make_preset_spec("gemma4-31b");
+      const auto r3090 = axd::plan::make_preset_card("rtx3090-24g");
+      axd::plan::PlanOptions po;
+      po.kv_fp8_or_q8 = true;
+      po.spec_window_m = 1;
+      const int ctx_capped = axd::plan::recommend_auto_context_length(
+          g4, r3090, po, {}, 32768, [](int cand) { return cand <= 16384; });
+      AXD_EXPECT(ctx_capped <= 16384 && ctx_capped >= 4096,
+                 "recommend_auto_context_length honors extra_fit_check upper bound");
+      const int ctx_compact = axd::plan::recommend_auto_context_length(
+          g4, r3090, po, {}, 32768, [](int cand) { return cand <= 512; });
+      AXD_EXPECT(ctx_compact == 512,
+                 "recommend_auto_context_length falls back cleanly to Pass-3 compact tier (512)");
+    }
+
+    // Synthetic GGUF v3 writer supporting arch, block_count, embedding_length, text_hidden_size, target_layer_ids, tokens:
+    const fs::path reg_dir = fs::temp_directory_path() /
+                             vx::platform::utf8_path("axd_r12_reg_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::create_directories(reg_dir, ec);
+    auto write_meta_gguf = [](const fs::path& p, const std::string& arch, uint32_t n_layer, uint32_t n_embd,
+                              bool has_tokens, uint32_t text_hidden = 0, std::vector<int32_t> target_layers = {}) {
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      auto w32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto wi32 = [&](int32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto w64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto wstr = [&](std::string_view s) { w64(s.size()); out.write(s.data(), static_cast<std::streamsize>(s.size())); };
+
+      uint64_t kv_cnt = 1;
+      if (n_layer > 0) ++kv_cnt;
+      if (n_embd > 0) ++kv_cnt;
+      if (text_hidden > 0) ++kv_cnt;
+      if (!target_layers.empty()) ++kv_cnt;
+      if (has_tokens) ++kv_cnt;
+
+      out.write("GGUF", 4);
+      w32(3);
+      w64(1);
+      w64(kv_cnt);
+
+      wstr("general.architecture"); w32(8u); wstr(arch);
+      if (n_layer > 0) {
+        wstr(arch + ".block_count"); w32(4u); w32(n_layer);
+      }
+      if (n_embd > 0) {
+        wstr(arch + ".embedding_length"); w32(4u); w32(n_embd);
+      }
+      if (text_hidden > 0) {
+        wstr(arch + ".text_hidden_size"); w32(4u); w32(text_hidden);
+      }
+      if (!target_layers.empty()) {
+        wstr("dflash.target_layer_ids");
+        w32(9u); w32(5u); w64(target_layers.size());
+        for (int32_t lid : target_layers) wi32(lid);
+      }
+      if (has_tokens) {
+        wstr("tokenizer.ggml.tokens");
+        w32(9u); w32(8u); w64(3);
+        wstr("<pad>"); wstr("a"); wstr("b");
+      }
+      wstr("blk.0.w"); w32(1); w64(16); w32(0u); w64(0);
+      const uint64_t pos = static_cast<uint64_t>(out.tellp());
+      const uint64_t aligned = (pos + 31ull) & ~31ull;
+      if (aligned > pos) {
+        std::vector<char> pad(static_cast<size_t>(aligned - pos), 0);
+        out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      }
+      std::vector<char> zeros(64, 0);
+      out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    };
+
+    // Mixed directory never cross-wires Gemma 4 vs Muse vs Llama companions
+    const fs::path mix_dir = reg_dir / "mixed_out";
+    fs::create_directories(mix_dir, ec);
+    const fs::path g4_main = mix_dir / "gemma4-31b-win16g.gguf";
+    const fs::path mu_main = mix_dir / "muse-glimmer-30b-win12g.gguf";
+    const fs::path ll_main = mix_dir / "llama3-8b-q4.gguf";
+    const fs::path g4_vis  = mix_dir / "gemma4-vision-f16.gguf";
+    const fs::path mu_vis  = mix_dir / "muse-vision-fitq.gguf";
+    const fs::path g4_df   = mix_dir / "gemma4-dflash2-fitq.gguf";
+    write_meta_gguf(g4_main, "gemma4", 60, 5376, true);
+    write_meta_gguf(mu_main, "muse_glimmer", 48, 6656, true);
+    write_meta_gguf(ll_main, "llama", 32, 4096, true);
+    write_meta_gguf(g4_vis,  "gemma4_vision", 27, 0, false, 5376);
+    write_meta_gguf(mu_vis,  "muse_glimmer_vision", 24, 0, false, 6656);
+    write_meta_gguf(g4_df,   "dflash", 5, 5376, false, 0, {5, 15, 25, 35, 55});
+
+    const auto bg4 = axd::cli::discover_model_bundle(g4_main, 16ull << 30, "", true, true);
+    const auto bmu = axd::cli::discover_model_bundle(mu_main, 16ull << 30, "", true, true);
+    const auto bll = axd::cli::discover_model_bundle(ll_main, 16ull << 30, "", true, true);
+    AXD_EXPECT(bg4.drafter_path == g4_df && bg4.mmproj_path == g4_vis,
+               "Mixed dir attaches Gemma 4 DFlash + Gemma 4 Vision to Gemma 4");
+    AXD_EXPECT(bmu.drafter_path.empty() && bmu.mmproj_path == mu_vis,
+               "Mixed dir refuses Gemma 4 DFlash for Muse and picks Muse Vision (no cross-wiring)");
+    AXD_EXPECT(bll.drafter_path.empty() && bll.mmproj_path.empty(),
+               "Mixed dir refuses both Gemma 4 DFlash and Gemma/Muse Vision for Llama 3");
+
+    // Explicit non-matching filter throws instead of silently picking an unrelated MainModel
+    bool threw_filter = false;
+    try { (void)axd::cli::discover_model_bundle(mix_dir, 0, "NONEXISTENT_Q9_FILTER", true, true); }
+    catch (const std::exception&) { threw_filter = true; }
+    AXD_EXPECT(threw_filter, "discover_model_bundle rejects explicit non-matching :filter instead of silent fallback");
+
+    // Multi-model rm & same-name dir safety
+    const fs::path cache_root = reg_dir / "cache";
+    const fs::path repo_dir = cache_root / "myorg__multi-quant";
+    fs::create_directories(repo_dir, ec);
+    const fs::path q4_p = repo_dir / "demo-Q4_K_M.gguf";
+    const fs::path q8_p = repo_dir / "demo-Q8_0.gguf";
+    const fs::path sh_v = repo_dir / "gemma4-vision-f16.gguf";
+    write_meta_gguf(q4_p, "gemma4", 60, 5376, true);
+    write_meta_gguf(q8_p, "gemma4", 60, 5376, true);
+    write_meta_gguf(sh_v, "gemma4_vision", 27, 0, false, 5376);
+    AXD_EXPECT(axd::cli::remove_cached_bundle("demo-Q4_K_M", cache_root) &&
+                   !fs::exists(q4_p, ec) && fs::exists(q8_p, ec) && fs::exists(sh_v, ec),
+               "remove_cached_bundle(model_id) deletes ONLY target model in multi-model repo dir");
+    AXD_EXPECT(axd::cli::remove_cached_bundle("myorg/multi-quant", cache_root) && !fs::exists(repo_dir, ec),
+               "remove_cached_bundle(org/repo) deletes entire repo cache directory");
+
+    const fs::path same_name_dir = cache_root / "gemma4";
+    fs::create_directories(same_name_dir, ec);
+    const fs::path g4_a = same_name_dir / "gemma4.gguf";
+    const fs::path g4_b = same_name_dir / "gemma4-Q8.gguf";
+    write_meta_gguf(g4_a, "gemma4", 60, 5376, true);
+    write_meta_gguf(g4_b, "gemma4", 60, 5376, true);
+    AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", cache_root) &&
+                   !fs::exists(g4_a, ec) && fs::exists(g4_b, ec),
+               "R2 P0-1: remove_cached_bundle('gemma4') removes ONLY gemma4.gguf even when folder is named 'gemma4'");
+
+    // R3 P0-1: Exact case priority (`Gemma4` vs `gemma4`) AND repo-slug-vs-model-ID conflict guard (`org__demo`)
+    {
+      const fs::path case_a = cache_root / "a__demo";
+      const fs::path case_b = cache_root / "b__demo";
+      fs::create_directories(case_a, ec);
+      fs::create_directories(case_b, ec);
+      const fs::path up_g4 = case_a / "Gemma4.gguf";
+      const fs::path lo_g4 = case_b / "gemma4.gguf";
+      write_meta_gguf(up_g4, "gemma4", 60, 5376, true);
+      write_meta_gguf(lo_g4, "gemma4", 60, 5376, true);
+      AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", cache_root) &&
+                     fs::exists(up_g4, ec) && !fs::exists(lo_g4, ec),
+                 "R3 P0-1: remove_cached_bundle prefers exact case match ('gemma4' leaves 'Gemma4' intact)");
+
+      const fs::path slug_dir = cache_root / "org__demo";
+      fs::create_directories(slug_dir, ec);
+      const fs::path slug_m1 = slug_dir / "org__demo.gguf";
+      const fs::path slug_m2 = slug_dir / "demo-Q8.gguf";
+      write_meta_gguf(slug_m1, "gemma4", 60, 5376, true);
+      write_meta_gguf(slug_m2, "gemma4", 60, 5376, true);
+      bool threw_conflict = false;
+      try { (void)axd::cli::remove_cached_bundle("org__demo", cache_root); }
+      catch (const std::exception&) { threw_conflict = true; }
+      AXD_EXPECT(threw_conflict && fs::exists(slug_m1, ec) && fs::exists(slug_m2, ec),
+                 "R3 P0-1: remove_cached_bundle refuses ambiguous repo-slug vs model-ID conflict ('org__demo')");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", cache_root) && !fs::exists(slug_dir, ec),
+                 "R3 P0-1: explicit 'hf:org/demo' removes repository directory cleanly");
+    }
+
+    // R3/R4/R5: Split shard expansion, exact split-filename selection, incomplete local split rejection, and SHA conflict
+    {
+      const std::vector<std::string> all_shards = {
+          "m-Q4-00001-of-00002.gguf", "m-Q4-00002-of-00002.gguf", "mmproj-vision.gguf"};
+      const auto expanded = axd::cli::expand_and_validate_split_selection(
+          all_shards, {"m-Q4-00001-of-00002.gguf"});
+      AXD_EXPECT(expanded.size() == 2 && expanded[0] == "m-Q4-00001-of-00002.gguf" &&
+                     expanded[1] == "m-Q4-00002-of-00002.gguf",
+                 "R3 P0-2: selecting shard 1 expands to full split GGUF group");
+      bool threw_incomplete = false;
+      try {
+        (void)axd::cli::expand_and_validate_split_selection(
+            {"m-Q4-00001-of-00002.gguf"}, {"m-Q4-00001-of-00002.gguf"});
+      } catch (const std::exception&) {
+        threw_incomplete = true;
+      }
+      AXD_EXPECT(threw_incomplete, "R3 P0-2: incomplete split GGUF group is rejected before downloading");
+
+      const fs::path split_dir = reg_dir / "split_local_check";
+      fs::create_directories(split_dir, ec);
+      const fs::path sp1 = split_dir / "m-Q4-00001-of-00002.gguf";
+      const fs::path sp2 = split_dir / "m-Q4-00002-of-00002.gguf";
+      write_meta_gguf(sp1, "llama", 32, 4096, true);
+      bool threw_local_inc = false;
+      try { (void)axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00002-of-00002.gguf"); }
+      catch (const std::exception&) { threw_local_inc = true; }
+      AXD_EXPECT(threw_local_inc, "R4 P1-4: local/offline bundle discovery rejects incomplete split GGUF (missing shard 2)");
+
+      write_meta_gguf(sp2, "llama", 32, 4096, false);
+      const fs::path sp3_1 = split_dir / "m-Q4-00001-of-00003.gguf";
+      const fs::path sp3_2 = split_dir / "m-Q4-00002-of-00003.gguf";
+      const fs::path sp3_3 = split_dir / "m-Q4-00003-of-00003.gguf";
+      write_meta_gguf(sp3_1, "llama", 32, 4096, true);
+      write_meta_gguf(sp3_2, "llama", 32, 4096, false);
+      write_meta_gguf(sp3_3, "llama", 32, 4096, false);
+      const fs::path bigger_other = split_dir / "m-Q4_K_M.gguf";
+      write_meta_gguf(bigger_other, "llama", 32, 4096, true);
+      {
+        std::ofstream pad(bigger_other, std::ios::binary | std::ios::app);
+        std::string extra(65536, '\0');
+        pad.write(extra.data(), static_cast<std::streamsize>(extra.size()));
+      }
+      const auto picked_split = axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00001-of-00002.gguf");
+      const auto picked_split3 = axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00001-of-00003.gguf");
+      AXD_EXPECT(picked_split.main_path == sp1 && picked_split.num_shards == 2 &&
+                     picked_split3.main_path == sp3_1 && picked_split3.num_shards == 3,
+                 "R4/R5 P1-3: coexisting 2-shard & 3-shard groups with same stem remain distinct and match exact shard_total");
+
+      const std::string sha_v1(64, 'a');
+      const std::string sha_v2(64, 'b');
+      AXD_EXPECT(axd::cli::resolve_verified_expected_sha(sha_v2, sha_v2, true, "m.gguf") == sha_v2 &&
+                     axd::cli::resolve_verified_expected_sha("", sha_v2, true, "m.gguf") == sha_v2 &&
+                     axd::cli::resolve_verified_expected_sha(sha_v1, sha_v2, false, "m.gguf").empty(),
+                 "R5 P0-2: resolve_verified_expected_sha resolves matching SHA256SUMS / LFS OID cleanly");
+      bool threw_sha_conflict = false;
+      try { (void)axd::cli::resolve_verified_expected_sha(sha_v1, sha_v2, true, "m.gguf"); }
+      catch (const std::exception&) { threw_sha_conflict = true; }
+      AXD_EXPECT(threw_sha_conflict,
+                 "R5 P0-2: resolve_verified_expected_sha rejects mismatch between SHA256SUMS.txt and LFS OID");
+    }
+
+    // R4/R5/R6 P0-1: Disambiguated `/` model ID (`org/m`) vs repo dir (`org__m`) conflict guard with trailing slash/dot
+    {
+      const fs::path rm_cache = reg_dir / "rm_slash_cache";
+      const fs::path rm_cache_trailing = vx::platform::utf8_path(vx::platform::path_to_utf8(rm_cache) + "/");
+      const fs::path sub_org = rm_cache / "org";
+      const fs::path repo_org_m = rm_cache / "org__m";
+      fs::create_directories(sub_org, ec);
+      fs::create_directories(repo_org_m, ec);
+      const fs::path root_m = rm_cache / "m.gguf";
+      const fs::path org_m = sub_org / "m.gguf";
+      const fs::path repo_other = repo_org_m / "other.gguf";
+      write_meta_gguf(root_m, "llama", 32, 4096, true);
+      write_meta_gguf(org_m, "llama", 32, 4096, true);
+      write_meta_gguf(repo_other, "llama", 32, 4096, true);
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", rm_cache_trailing) &&
+                     !fs::exists(root_m, ec) && fs::exists(org_m, ec),
+                 "R5/R6 P0-1: removing root 'm' with trailing-slash cache_dir leaves 'org/m.gguf' intact");
+      bool threw_slash_conflict = false;
+      try { (void)axd::cli::remove_cached_bundle("org/m", rm_cache_trailing); }
+      catch (const std::exception&) { threw_slash_conflict = true; }
+      AXD_EXPECT(threw_slash_conflict && fs::exists(org_m, ec) && fs::exists(repo_other, ec),
+                 "R5/R6 P0-1: axd rm 'org/m' with trailing-slash cache_dir STILL refuses conflict with 'org__m'");
+
+      const fs::path rm_cache_dot = rm_cache / ".";
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/m", rm_cache_dot) &&
+                     !fs::exists(repo_org_m, ec) && fs::exists(org_m, ec),
+                 "R4/R6 P0-1: explicit 'hf:org/m' with trailing-dot cache_dir deletes ONLY 'org__m'");
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org/m", rm_cache_trailing) &&
+                     !fs::exists(org_m, ec) && !fs::exists(sub_org, ec),
+                 "R5/R6 P0-1: non-conflicting qualified path 'org/m' with trailing-slash cache_dir deletes model & empty parent dir");
+    }
+
+    // R6/R7/R8: Coexisting root single + 2-shard & 3-shard split groups with invariant shard-1 IDs
+    {
+      const fs::path split_rm_cache = reg_dir / "rm_split_coexist";
+      const fs::path repo_sub = split_rm_cache / "org__repo";
+      fs::create_directories(repo_sub, ec);
+      const fs::path root_single = split_rm_cache / "m-Q4.gguf";
+      const fs::path s2_1 = repo_sub / "m-Q4-00001-of-00002.gguf";
+      const fs::path s2_2 = repo_sub / "m-Q4-00002-of-00002.gguf";
+      const fs::path s3_1 = repo_sub / "m-Q4-00001-of-00003.gguf";
+      const fs::path s3_2 = repo_sub / "m-Q4-00002-of-00003.gguf";
+      const fs::path s3_3 = repo_sub / "m-Q4-00003-of-00003.gguf";
+      write_meta_gguf(root_single, "llama", 32, 4096, true);
+      write_meta_gguf(s2_1, "llama", 32, 4096, true);
+      write_meta_gguf(s2_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_1, "llama", 32, 4096, true);
+      write_meta_gguf(s3_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_3, "llama", 32, 4096, false);
+
+      const auto listed0 = axd::cli::list_cached_bundles(split_rm_cache);
+      AXD_EXPECT(listed0.size() == 3 && listed0[0].id == "m-Q4" && listed0[0].num_shards == 1 &&
+                     listed0[1].id == "m-Q4-00001-of-00002" && listed0[1].num_shards == 2 &&
+                     listed0[2].id == "m-Q4-00001-of-00003" && listed0[2].num_shards == 3,
+                 "R7 P0-1: coexisting root + 2-shard + 3-shard models get stable intrinsic IDs");
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4", split_rm_cache) && !fs::exists(root_single, ec),
+                 "R7 P0-1: removing root 'm-Q4' leaves split groups intact");
+      const auto listed1 = axd::cli::list_cached_bundles(split_rm_cache);
+      AXD_EXPECT(listed1.size() == 2 && listed1[0].id == "m-Q4-00001-of-00002" &&
+                     listed1[1].id == "m-Q4-00001-of-00003",
+                 "R7 P0-1: split group IDs do NOT shift after deleting root sibling");
+      AXD_EXPECT(!axd::cli::remove_cached_bundle("org__repo/m-Q4", split_rm_cache) &&
+                     fs::exists(s2_1, ec) && fs::exists(s3_1, ec),
+                 "R7 P0-1: coarse 'org__repo/m-Q4' never deletes the wrong split group when 2-shard & 3-shard coexist");
+
+      write_meta_gguf(root_single, "llama", 32, 4096, true);
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4-00001-of-00002", split_rm_cache) &&
+                     !fs::exists(s2_1, ec) && !fs::exists(s2_2, ec) &&
+                     fs::exists(root_single, ec) && fs::exists(s3_1, ec),
+                 "R8 P1-1: deleting 2-shard while root single exists leaves 3-shard & root single intact");
+      const auto listed_after_2 = axd::cli::list_cached_bundles(split_rm_cache);
+      AXD_EXPECT(listed_after_2.size() == 2 && listed_after_2[0].id == "m-Q4" &&
+                     listed_after_2[1].id == "m-Q4-00001-of-00003",
+                 "R8 P1-1: 3-shard keeps its exact intrinsic ID 'm-Q4-00001-of-00003' after 2-shard deletion");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4-00001-of-00003", split_rm_cache) &&
+                     !fs::exists(s3_1, ec) && !fs::exists(s3_2, ec) && !fs::exists(s3_3, ec) &&
+                     !fs::exists(repo_sub, ec) && fs::exists(root_single, ec),
+                 "R8 P1-1: deleting 3-shard by 'm-Q4-00001-of-00003' succeeds & prunes folder while keeping root single");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4", split_rm_cache) && !fs::exists(root_single, ec),
+                 "R8 P1-1: root single 'm-Q4' deletes cleanly afterward");
+    }
+
+    // R8 P0-1 + P1-1: Cross-directory split models never steal bare `m` from subdir model
+    {
+      const fs::path xdir_cache = reg_dir / "rm_crossdir_split";
+      const fs::path sub_repo = xdir_cache / "org__repo";
+      fs::create_directories(sub_repo, ec);
+      const fs::path r2_1 = xdir_cache / "m-00001-of-00002.gguf";
+      const fs::path r2_2 = xdir_cache / "m-00002-of-00002.gguf";
+      const fs::path r3_1 = xdir_cache / "m-00001-of-00003.gguf";
+      const fs::path r3_2 = xdir_cache / "m-00002-of-00003.gguf";
+      const fs::path r3_3 = xdir_cache / "m-00003-of-00003.gguf";
+      const fs::path sub_single = sub_repo / "m.gguf";
+      write_meta_gguf(r2_1, "llama", 32, 4096, true);
+      write_meta_gguf(r2_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_1, "llama", 32, 4096, true);
+      write_meta_gguf(r3_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_3, "llama", 32, 4096, false);
+      write_meta_gguf(sub_single, "llama", 32, 4096, true);
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00002", xdir_cache) &&
+                     !fs::exists(r2_1, ec) && fs::exists(r3_1, ec) && fs::exists(sub_single, ec),
+                 "R8 P0-1: deleting root 2-shard preserves root 3-shard and subdir 'm.gguf'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", xdir_cache) &&
+                     !fs::exists(sub_single, ec) && fs::exists(r3_1, ec),
+                 "R8 P0-1: 'axd rm m' deletes ONLY subdir 'm.gguf' (root 3-shard NEVER steals 'm')");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", xdir_cache) && !fs::exists(r3_1, ec),
+                 "R8 P0-1: globally unique short alias 'm' deletes sole remaining 3-shard model");
+
+      fs::create_directories(sub_repo, ec);
+      const fs::path s2_1 = sub_repo / "m-00001-of-00002.gguf";
+      const fs::path s2_2 = sub_repo / "m-00002-of-00002.gguf";
+      write_meta_gguf(r2_1, "llama", 32, 4096, true);
+      write_meta_gguf(r2_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_1, "llama", 32, 4096, true);
+      write_meta_gguf(r3_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_3, "llama", 32, 4096, false);
+      write_meta_gguf(s2_1, "llama", 32, 4096, true);
+      write_meta_gguf(s2_2, "llama", 32, 4096, false);
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00002", xdir_cache) &&
+                     !fs::exists(r2_1, ec) && fs::exists(s2_1, ec) && fs::exists(r3_1, ec),
+                 "R8 P1-1: listed ID 'm-00001-of-00002' deletes ONLY root 2-shard without colliding with subdir 2-shard");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m-00001-of-00002", xdir_cache) &&
+                     !fs::exists(s2_1, ec) && fs::exists(r3_1, ec),
+                 "R8 P1-1: qualified ID 'org__repo/m-00001-of-00002' deletes ONLY subdir 2-shard");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00003", xdir_cache) && !fs::exists(r3_1, ec),
+                 "R8 P1-1: remaining root 3-shard deletes cleanly");
+    }
+
+    // R7 P0-2: Root-level coexisting split models inside `org/` + `org/org__m/` repo conflict protection
+    {
+      const fs::path root_org = reg_dir / "org";
+      const fs::path root_org_trailing = vx::platform::utf8_path(vx::platform::path_to_utf8(root_org) + "/");
+      const fs::path repo_org_m = root_org / "org__m";
+      fs::create_directories(repo_org_m, ec);
+      const fs::path s2_1 = root_org / "m-00001-of-00002.gguf";
+      const fs::path s2_2 = root_org / "m-00002-of-00002.gguf";
+      const fs::path s3_1 = root_org / "m-00001-of-00003.gguf";
+      const fs::path s3_2 = root_org / "m-00002-of-00003.gguf";
+      const fs::path s3_3 = root_org / "m-00003-of-00003.gguf";
+      const fs::path repo_other = repo_org_m / "other.gguf";
+      write_meta_gguf(s2_1, "llama", 32, 4096, true);
+      write_meta_gguf(s2_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_1, "llama", 32, 4096, true);
+      write_meta_gguf(s3_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_3, "llama", 32, 4096, false);
+      write_meta_gguf(repo_other, "llama", 32, 4096, true);
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00002", root_org_trailing) &&
+                     !fs::exists(s2_1, ec) && fs::exists(s3_1, ec),
+                 "R7 P0-2: deleting root 2-shard 'm-00001-of-00002' preserves root 3-shard & org__m");
+      bool threw_root_conflict = false;
+      try { (void)axd::cli::remove_cached_bundle("org/m", root_org_trailing); }
+      catch (const std::exception&) { threw_root_conflict = true; }
+      AXD_EXPECT(threw_root_conflict && fs::exists(repo_other, ec) && fs::exists(s3_1, ec),
+                 "R7 P0-2: axd rm 'org/m' against cache root 'org/' refuses to silently delete 'org/org__m/'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/m", root_org_trailing) &&
+                     !fs::exists(repo_org_m, ec) && fs::exists(s3_1, ec),
+                 "R7 P0-2: explicit 'hf:org/m' deletes ONLY 'org/org__m/'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00003", root_org_trailing) &&
+                     !fs::exists(s3_1, ec) && fs::exists(root_org, ec),
+                 "R7 P0-2: removing last root model deletes model shards while keeping cache root 'org/' intact");
+    }
+
+    // R7 P0-3 + R8 P1-2: OS-canonical resolution (Windows-CI safe if symlink privilege is absent)
+    {
+      const fs::path sym_base = reg_dir / "sym_rm_test";
+      const fs::path srv_rel = sym_base / "srv" / "releases";
+      const fs::path srv_v1 = srv_rel / "v1";
+      const fs::path real_cache = srv_rel / "cache";
+      const fs::path real_repo = real_cache / "org__demo";
+      const fs::path app_dir = sym_base / "app";
+      const fs::path wrong_cache = app_dir / "cache";
+      const fs::path wrong_repo = wrong_cache / "org__demo";
+      fs::create_directories(srv_v1, ec);
+      fs::create_directories(real_repo, ec);
+      fs::create_directories(wrong_repo, ec);
+      write_meta_gguf(real_repo / "demo.gguf", "llama", 32, 4096, true);
+      write_meta_gguf(wrong_repo / "demo.gguf", "llama", 32, 4096, true);
+      const fs::path link_cur = app_dir / "current";
+      std::error_code sym_ec;
+      fs::create_directory_symlink(srv_v1, link_cur, sym_ec);
+      if (!sym_ec) {
+        const fs::path via_symlink = link_cur / ".." / "cache";
+        std::error_code eq_ec1, eq_ec2;
+        const bool os_is_real = fs::equivalent(via_symlink, real_cache, eq_ec1) && !eq_ec1;
+        const bool os_is_wrong = fs::equivalent(via_symlink, wrong_cache, eq_ec2) && !eq_ec2;
+        AXD_EXPECT(os_is_real != os_is_wrong,
+                   "R7 P0-3 / R8 P1-2: via_symlink must resolve to exactly one of real_cache (POSIX) or wrong_cache (Win32)");
+#if !defined(_WIN32)
+        AXD_EXPECT(os_is_real && !os_is_wrong,
+                   "R7 P0-3 / R8 P1-2 (POSIX): OS resolves symlink + '..' to real_cache");
+#endif
+        if (os_is_real) {
+          AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
+                         !fs::exists(real_repo, ec) && fs::exists(wrong_repo, ec),
+                     "R7 P0-3: remove_cached_bundle matches OS canonical symlink target (real_cache)");
+        } else {
+          AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
+                         !fs::exists(wrong_repo, ec) && fs::exists(real_repo, ec),
+                     "R8 P1-2: remove_cached_bundle matches OS Win32 path target (wrong_cache)");
+        }
+      }
+    }
+
+    // R9/R10/R11/R12: Duplicate split repo-slug guard, CI ambiguity across split+single, split-vs-filename, and POSIX case-ext
+    {
+      const fs::path dup_slug_cache = reg_dir / "rm_r9_dup_slug";
+      const fs::path dup_slug_repo = dup_slug_cache / "org__demo";
+      fs::create_directories(dup_slug_repo, ec);
+      const fs::path r2_1 = dup_slug_cache / "org__demo-00001-of-00002.gguf";
+      const fs::path r2_2 = dup_slug_cache / "org__demo-00002-of-00002.gguf";
+      const fs::path s3_1 = dup_slug_repo / "org__demo-00001-of-00003.gguf";
+      const fs::path s3_2 = dup_slug_repo / "org__demo-00002-of-00003.gguf";
+      const fs::path s3_3 = dup_slug_repo / "org__demo-00003-of-00003.gguf";
+      const fs::path sibling_q8 = dup_slug_repo / "demo-Q8.gguf";
+      write_meta_gguf(r2_1, "llama", 32, 4096, true);
+      write_meta_gguf(r2_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_1, "llama", 32, 4096, true);
+      write_meta_gguf(s3_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_3, "llama", 32, 4096, false);
+      write_meta_gguf(sibling_q8, "llama", 32, 4096, true);
+      bool threw_dup_slug = false;
+      try { (void)axd::cli::remove_cached_bundle("org__demo", dup_slug_cache); }
+      catch (const std::exception&) { threw_dup_slug = true; }
+      AXD_EXPECT(threw_dup_slug && fs::exists(sibling_q8, ec) && fs::exists(r2_1, ec) && fs::exists(s3_1, ec),
+                 "R9 P0-1: duplicate split models with base_name 'org__demo' block silent repo deletion of org__demo/");
+
+      const fs::path ci_ambig_cache = reg_dir / "rm_r9_ci_ambig";
+      const fs::path dir_a = ci_ambig_cache / "a__demo";
+      const fs::path dir_b = ci_ambig_cache / "b__demo";
+      fs::create_directories(dir_a, ec);
+      fs::create_directories(dir_b, ec);
+      const fs::path g_sp1 = dir_a / "Gemma4-00001-of-00002.gguf";
+      const fs::path g_sp2 = dir_a / "Gemma4-00002-of-00002.gguf";
+      const fs::path g_sng = dir_b / "gemma4.gguf";
+      write_meta_gguf(g_sp1, "gemma4", 32, 4096, true);
+      write_meta_gguf(g_sp2, "gemma4", 32, 4096, false);
+      write_meta_gguf(g_sng, "gemma4", 32, 4096, true);
+      bool threw_ci_ambig = false;
+      try { (void)axd::cli::remove_cached_bundle("GEMMA4", ci_ambig_cache); }
+      catch (const std::exception&) { threw_ci_ambig = true; }
+      AXD_EXPECT(threw_ci_ambig && fs::exists(g_sp1, ec) && fs::exists(g_sng, ec),
+                 "R9 P0-2: ambiguous CI query 'GEMMA4' refuses to delete when 'Gemma4' split & 'gemma4' single coexist");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("Gemma4", ci_ambig_cache) &&
+                     !fs::exists(g_sp1, ec) && fs::exists(g_sng, ec),
+                 "R9 P0-2: exact-case 'Gemma4' deletes ONLY the split model");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", ci_ambig_cache) && !fs::exists(g_sng, ec),
+                 "R9 P0-2: exact-case 'gemma4' deletes ONLY the single model");
+
+      const fs::path dup_sp_ci = reg_dir / "rm_r10_dup_split_ci";
+      const fs::path ds_a = dup_sp_ci / "a__demo";
+      const fs::path ds_b = dup_sp_ci / "b__demo";
+      const fs::path ds_c = dup_sp_ci / "c__demo";
+      fs::create_directories(ds_a, ec);
+      fs::create_directories(ds_b, ec);
+      fs::create_directories(ds_c, ec);
+      write_meta_gguf(ds_a / "Gemma4-00001-of-00002.gguf", "gemma4", 32, 4096, true);
+      write_meta_gguf(ds_a / "Gemma4-00002-of-00002.gguf", "gemma4", 32, 4096, false);
+      write_meta_gguf(ds_b / "Gemma4-00001-of-00003.gguf", "gemma4", 32, 4096, true);
+      write_meta_gguf(ds_b / "Gemma4-00002-of-00003.gguf", "gemma4", 32, 4096, false);
+      write_meta_gguf(ds_b / "Gemma4-00003-of-00003.gguf", "gemma4", 32, 4096, false);
+      const fs::path ds_single = ds_c / "gemma4.gguf";
+      write_meta_gguf(ds_single, "gemma4", 32, 4096, true);
+      bool threw_r10_cap = false, threw_r10_allcaps = false;
+      try { (void)axd::cli::remove_cached_bundle("Gemma4", dup_sp_ci); }
+      catch (const std::exception&) { threw_r10_cap = true; }
+      try { (void)axd::cli::remove_cached_bundle("GEMMA4", dup_sp_ci); }
+      catch (const std::exception&) { threw_r10_allcaps = true; }
+      AXD_EXPECT(threw_r10_cap && threw_r10_allcaps && fs::exists(ds_single, ec),
+                 "R10 P0-1: duplicate 'Gemma4' splits block CI deletion of 'gemma4.gguf' on 'Gemma4'/'GEMMA4'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", dup_sp_ci) && !fs::exists(ds_single, ec),
+                 "R10 P0-1: exact-case 'gemma4' still deletes ONLY 'gemma4.gguf'");
+
+      const fs::path r12_cache = reg_dir / "rm_r12_split_vs_fn";
+      const fs::path r12_sub = r12_cache / "org__repo";
+      fs::create_directories(r12_sub, ec);
+      const fs::path r12_sng = r12_sub / "m.gguf";
+      const fs::path r12_sp1 = r12_sub / "m.gguf-00001-of-00002.gguf";
+      const fs::path r12_sp2 = r12_sub / "m.gguf-00002-of-00002.gguf";
+      const fs::path r12_solo = r12_sub / "solo.gguf";
+      write_meta_gguf(r12_sng, "llama", 32, 4096, true);
+      write_meta_gguf(r12_sp1, "llama", 32, 4096, true);
+      write_meta_gguf(r12_sp2, "llama", 32, 4096, false);
+      write_meta_gguf(r12_solo, "llama", 32, 4096, true);
+      bool threw_r12_fn_split = false;
+      try { (void)axd::cli::remove_cached_bundle("m.gguf", r12_cache); }
+      catch (const std::exception&) { threw_r12_fn_split = true; }
+      AXD_EXPECT(threw_r12_fn_split && fs::exists(r12_sng, ec) && fs::exists(r12_sp1, ec) && fs::exists(r12_sp2, ec),
+                 "R12 P0-1: 'axd rm m.gguf' rejects ambiguity between single 'm.gguf' and split 'm.gguf-00001-of-00002.gguf'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("solo.gguf", r12_cache) && !fs::exists(r12_solo, ec),
+                 "R12 P0-1: non-colliding subdir single 'solo.gguf' remains deletable by full filename");
+
+#if !defined(_WIN32)
+      const fs::path ext_case_cache = reg_dir / "rm_r9_ext_case";
+      const fs::path ext_sub = ext_case_cache / "org__repo";
+      fs::create_directories(ext_sub, ec);
+      const fs::path m_up = ext_case_cache / "m.GGUF";
+      const fs::path m_lo = ext_case_cache / "m.gguf";
+      const fs::path m_sub_up = ext_sub / "m.GGUF";
+      const fs::path m_sub_lo = ext_sub / "m.gguf";
+      const fs::path g_up = ext_case_cache / "Gemma4.GGUF";
+      const fs::path g_lo = ext_case_cache / "Gemma4.gguf";
+      const fs::path g_sub = ext_sub / "gemma4.gguf";
+      write_meta_gguf(m_sub_up, "llama", 32, 4096, true);
+      write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
+      if (fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec) && !fs::equivalent(m_sub_up, m_sub_lo, ec)) {
+        const auto sub_only_list = axd::cli::list_cached_bundles(ext_case_cache);
+        const bool sub_only_ok = (sub_only_list.size() == 2 && sub_only_list[0].id == "org__repo/m.GGUF" &&
+                                  sub_only_list[1].id == "org__repo/m.gguf");
+        AXD_EXPECT(sub_only_ok,
+                   "R11 P0-1: subdir dup-ext singles immediately receive qualified '<dir>/<filename>' display IDs");
+        if (sub_only_ok) {
+          const std::string saved_sub_lo_id = sub_only_list[1].id;
+          write_meta_gguf(m_lo, "llama", 32, 4096, true);
+          AXD_EXPECT(axd::cli::remove_cached_bundle(saved_sub_lo_id, ext_case_cache) &&
+                         !fs::exists(m_sub_lo, ec) && fs::exists(m_lo, ec) && fs::exists(m_sub_up, ec),
+                     "R11 P0-1: adding root 'm.gguf' never redirects saved subdir ID to the new root file");
+        }
+
+        write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
+        write_meta_gguf(m_up, "llama", 32, 4096, true);
+        write_meta_gguf(g_up, "gemma4", 32, 4096, true);
+        write_meta_gguf(g_lo, "gemma4", 32, 4096, true);
+        write_meta_gguf(g_sub, "gemma4", 32, 4096, true);
+
+        const auto full_list = axd::cli::list_cached_bundles(ext_case_cache);
+        std::set<std::string> full_ids;
+        for (const auto& b : full_list) full_ids.insert(b.id);
+        AXD_EXPECT(full_ids.count("m.GGUF") == 1 && full_ids.count("m.gguf") == 1 &&
+                       full_ids.count("org__repo/m.GGUF") == 1 && full_ids.count("org__repo/m.gguf") == 1 &&
+                       full_ids.count("Gemma4.GGUF") == 1 && full_ids.count("Gemma4.gguf") == 1 &&
+                       full_ids.count("gemma4") == 1,
+                   "R11 P2: list_cached_bundles emits exact expected display IDs for root & subdir dup-ext files");
+
+        bool threw_g_cap = false, threw_g_all = false;
+        try { (void)axd::cli::remove_cached_bundle("Gemma4", ext_case_cache); }
+        catch (const std::exception&) { threw_g_cap = true; }
+        try { (void)axd::cli::remove_cached_bundle("GEMMA4", ext_case_cache); }
+        catch (const std::exception&) { threw_g_all = true; }
+        AXD_EXPECT(threw_g_cap && threw_g_all && fs::exists(g_sub, ec) && fs::exists(g_up, ec),
+                   "R10 P0-1 (Linux): reserved stems of Gemma4.GGUF/Gemma4.gguf block CI deletion of org__repo/gemma4.gguf");
+
+        AXD_EXPECT(axd::cli::remove_cached_bundle("m.GGUF", ext_case_cache) &&
+                       !fs::exists(m_up, ec) && fs::exists(m_lo, ec) &&
+                       fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
+                   "R9/R10 P0-2: 'axd rm m.GGUF' deletes ONLY root 'm.GGUF'");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("m.gguf", ext_case_cache) &&
+                       !fs::exists(m_lo, ec) && fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
+                   "R10 P0-2: subsequent 'axd rm m.gguf' deletes ONLY root 'm.gguf' (never steals org__repo/m.gguf!)");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m.GGUF", ext_case_cache) &&
+                       !fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
+                   "R10 P0-2: 'org__repo/m.GGUF' deletes ONLY subdir 'm.GGUF'");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m.gguf", ext_case_cache) &&
+                       !fs::exists(m_sub_lo, ec),
+                   "R10 P0-2: 'org__repo/m.gguf' deletes ONLY subdir 'm.gguf'");
+
+        const fs::path fn_repo_cache = reg_dir / "rm_r11_fn_repo_conflict";
+        const fs::path fn_repo_dir = fn_repo_cache / "org__demo.gguf";
+        const fs::path fn_sub_a = fn_repo_cache / "a";
+        fs::create_directories(fn_repo_dir, ec);
+        fs::create_directories(fn_sub_a, ec);
+        write_meta_gguf(fn_repo_cache / "Org__Demo.gguf", "llama", 32, 4096, true);
+        write_meta_gguf(fn_sub_a / "Org__Demo.GGUF", "llama", 32, 4096, true);
+        write_meta_gguf(fn_repo_dir / "Org__Demo.GGUF", "llama", 32, 4096, true);
+        write_meta_gguf(fn_repo_dir / "Org__Demo.gguf", "llama", 32, 4096, true);
+        const fs::path fn_repo_other = fn_repo_dir / "other.gguf";
+        write_meta_gguf(fn_repo_other, "llama", 32, 4096, true);
+        bool threw_fn_repo_ci = false;
+        try { (void)axd::cli::remove_cached_bundle("ORG__DEMO.GGUF", fn_repo_cache); }
+        catch (const std::exception&) { threw_fn_repo_ci = true; }
+        AXD_EXPECT(threw_fn_repo_ci && fs::exists(fn_repo_other, ec),
+                   "R11 P0-2: CI full-filename query 'ORG__DEMO.GGUF' refuses to wipe 'org__demo.gguf/' repo dir");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo.gguf", fn_repo_cache) && !fs::exists(fn_repo_dir, ec),
+                   "R11 P0-2: explicit 'hf:org/demo.gguf' still deletes repo dir cleanly");
+      }
+#endif
+    }
+
+    // R2 P1-5: Merged LoRA MainModel (even with `.axd_dl` staged suffix) classifies as MainModel via GGUF header
+    const fs::path merged_lora_p = reg_dir / "llama3-lora-merged-Q4_K_M.gguf.axd_dl";
+    write_meta_gguf(merged_lora_p, "llama", 32, 4096, true);
+    AXD_EXPECT(axd::cli::classify_gguf_role(merged_lora_p) == axd::cli::GgufRole::MainModel,
+               "R2 P1-5: classify_gguf_role classifies merged LoRA MainModel (.axd_dl staged) as MainModel");
+
+    // R2 P0-3 + R6 P0-2: Pull identity gate & atomic transactional commit/rollback + `.axd_rev` invalidation
+    {
+      bool threw_unverifiable = false;
+      try { axd::cli::require_verifiable_pull_identity("", "", "m.gguf"); }
+      catch (const std::exception&) { threw_unverifiable = true; }
+      AXD_EXPECT(threw_unverifiable, "R6 P0-2: require_verifiable_pull_identity rejects missing SHA-256 + missing revision");
+      axd::cli::require_verifiable_pull_identity(std::string(64, 'a'), "", "m.gguf");
+      axd::cli::require_verifiable_pull_identity("", "0123456789abcdef0123456789abcdef01234567|oid|123", "m.gguf");
+
+      const fs::path tx_dir = reg_dir / "atomic_tx";
+      fs::create_directories(tx_dir, ec);
+      const fs::path s1_live = tx_dir / "m-00001-of-00002.gguf";
+      const fs::path s2_live = tx_dir / "m-00002-of-00002.gguf";
+      const fs::path s1_rev  = tx_dir / "m-00001-of-00002.gguf.axd_rev";
+      const fs::path s1_new  = tx_dir / "m-00001-of-00002.gguf.axd_dl";
+      const fs::path s2_new  = tx_dir / "m-00002-of-00002.gguf.axd_dl";
+      const fs::path bad_dst = tx_dir / "nonexistent_parent_dir" / "m-00002-of-00002.gguf";
+      { std::ofstream o(s1_live, std::ios::binary); o << "OLD_SHARD_1"; }
+      { std::ofstream o(s2_live, std::ios::binary); o << "OLD_SHARD_2"; }
+      { std::ofstream o(s1_rev,  std::ios::binary); o << "revA|oidA|11\n"; }
+      { std::ofstream o(s1_new,  std::ios::binary); o << "NEW_SHARD_1"; }
+      { std::ofstream o(s2_new,  std::ios::binary); o << "NEW_SHARD_2"; }
+      bool rolled_back = false;
+      try {
+        axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, bad_dst}}, {s1_rev});
+      } catch (const std::exception&) {
+        rolled_back = true;
+      }
+      auto read_str = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      };
+      AXD_EXPECT(rolled_back && read_str(s1_live) == "OLD_SHARD_1" && read_str(s2_live) == "OLD_SHARD_2" &&
+                     read_str(s1_new) == "NEW_SHARD_1" && read_str(s1_rev) == "revA|oidA|11\n",
+                 "R2 P0-3 + R6 P0-2: commit_staged_files_atomic rolls back shards AND invalidated .axd_rev on failure");
+
+      axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, s2_live}}, {s1_rev});
+      AXD_EXPECT(read_str(s1_live) == "NEW_SHARD_1" && read_str(s2_live) == "NEW_SHARD_2" && !fs::exists(s1_rev, ec),
+                 "R2 P0-3 + R6 P0-2: commit_staged_files_atomic atomically commits shards and removes stale .axd_rev");
+    }
+
+    fs::remove_all(reg_dir, ec);
+  }
+
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 Regressions)\n");
 }
 
 }  // namespace

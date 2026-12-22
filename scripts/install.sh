@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/AmpereXceed-Dense/main/scripts/install.sh | bash
 # Optional env vars:
-#   AXD_VERSION=v0.8.0               Install a specific release tag (default: latest)
+#   AXD_VERSION=v0.8.1               Install a specific release tag (default: latest)
 #   AXD_INSTALL_DIR=/usr/local/bin   Destination directory (default: $HOME/.local/bin)
 set -euo pipefail
 

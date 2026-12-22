@@ -235,7 +235,8 @@ int recommend_auto_context_length(const model::DenseModelSpec& model,
                                   const HardwareEnvelope& hw,
                                   const PlanOptions& base_opts,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
-                                  int preferred_cap = 65536);
+                                  int preferred_cap = 65536,
+                                  const std::function<bool(int)>& extra_fit_check = {});
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

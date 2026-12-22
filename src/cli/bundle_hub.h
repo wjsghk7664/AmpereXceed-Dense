@@ -93,6 +93,32 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
 // Computes lowercase hex SHA-256 of a file (pure C++20 FIPS 180-4, zero external dependencies).
 std::string sha256_file_hex(const std::filesystem::path& path);
 
+// Transactionally commits staged temp files `{tmp_path, dst_path}` into place (and optionally
+// invalidates/removes obsolete sidecar paths in `removals`) with backup + rollback:
+// never deletes live targets before replacement, and restores all prior targets & sidecars if any step fails.
+void commit_staged_files_atomic(
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps,
+    const std::vector<std::filesystem::path>& removals = {});
+
+// Expands any selected split GGUF shard filename (`*-NNNNN-of-MMMMM.gguf`) to the full `1..MMMMM`
+// shard group from `all_repo_files`, validating shard completeness (`1..MMMMM` all present).
+std::vector<std::string> expand_and_validate_split_selection(
+    const std::vector<std::string>& all_repo_files,
+    const std::vector<std::string>& initial_selected);
+
+// Resolves the expected 64-hex SHA-256 from `SHA256SUMS.txt` and HuggingFace Git LFS `lfs.oid`.
+// Throws immediately if both sources are present and disagree (preventing mixed-revision reuse).
+std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
+                                          std::string_view lfs_oid_hex,
+                                          bool verify_enabled,
+                                          std::string_view filename);
+
+// Validates that a file to be downloaded/installed has EITHER a 64-hex cryptographic SHA-256
+// checksum OR an immutable provenance token (`rev|oid|size`), throwing if both are absent.
+void require_verifiable_pull_identity(std::string_view expected_sha_hex,
+                                      std::string_view provenance_token,
+                                      std::string_view filename);
+
 // Loads flat/sectioned `.json` or `.toml` config file into normalized lowercase snake_case keys
 // (e.g., `ctx`, `max_slots`, `kv_mode`, `host`, `port`, `api_key`, `model`, `drafter`, `mmproj`, ...).
 // Accepts `[serve]`, `[server]`, and `[axd]` sections.
@@ -103,7 +129,7 @@ int parse_int_flag(std::string_view raw, std::string_view flag_name, int min_v, 
 float parse_float_flag(std::string_view raw, std::string_view flag_name, float min_v, float max_v);
 uint64_t parse_u64_flag(std::string_view raw, std::string_view flag_name, uint64_t min_v, uint64_t max_v);
 
-// Parses `--ctx` value: `"auto"` sets `out_auto = true` (returning 32768 fallback), otherwise validates `[256, 4194304]`.
+// Parses `--ctx` value: `"auto"` sets `out_auto = true` (returning 32768 fallback), otherwise validates `[128, 4194304]`.
 int parse_ctx_flag(std::string_view raw, std::string_view flag_name, bool& out_auto);
 
 // Parses `--tensor-split` / `--gpu-share` value: `"auto"` returns empty vector (auto VRAM proportional),

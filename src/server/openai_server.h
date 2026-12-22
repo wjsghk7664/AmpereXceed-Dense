@@ -426,6 +426,7 @@ struct LoadedModelRuntime {
   std::string family_name;
   std::string quant_name;
   int max_context = 4096;
+  int default_spec_window = 0;  // 0 -> fall back to `ServerConfig::default_spec_window`
   uint64_t size_bytes = 0;
   uint64_t vram_bytes = 0;
   int64_t loaded_unix = 0;
@@ -466,6 +467,11 @@ class OpenAIServer {
   // Updates early startup loading status (`/health` returns `503 {"status":"loading"}` while `loading == true`).
   void set_loading_state(bool loading, std::string pending_model = "", std::string load_error = "");
 
+  // Runs initial startup model loading serialized under `swap_mu_` so Router Mode requests cannot race it and OOM VRAM.
+  bool load_initial_runtime(const std::string& model_id,
+                            std::function<LoadedModelRuntime()> loader,
+                            std::string& err_out);
+
   // Installs a newly loaded model runtime atomically (drains active requests & frees any previous runtime first).
   void install_runtime(LoadedModelRuntime rt);
 
@@ -481,6 +487,7 @@ class OpenAIServer {
 
  private:
   struct ActiveRuntime;
+  struct PreparedCanonicalPrompt;
   enum class CanonicalWire : uint8_t { Anthropic, Responses, OllamaChat, OllamaGenerate };
 
   void handle_client(uintptr_t sock_handle);
@@ -492,6 +499,10 @@ class OpenAIServer {
   bool ensure_model_loaded_locked_swap(const std::string& model_id, std::string& err_out);
   std::string resolve_catalog_model_id_unlocked(std::string_view requested) const;
   std::vector<ModelCatalogInfo> snapshot_catalog_unlocked() const;
+  bool prepare_canonical_prompt(ActiveRuntime& rt,
+                                const CanonicalChatInput& cin,
+                                PreparedCanonicalPrompt& out,
+                                std::string& err_out);
 
   bool run_canonical_chat(ActiveRuntime& rt,
                           uintptr_t sock_handle,
