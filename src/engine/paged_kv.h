@@ -180,26 +180,86 @@ class PagedKvManager {
     return std::vector<int32_t>(sb.begin(), sb.begin() + static_cast<std::ptrdiff_t>(n));
   }
 
-  // Zero-copy attach shared prefix pages directly to `slot_id`, bumping refcounts and marking `[0, hi)` dirty.
-  bool attach_shared_prefix_pages(int slot_id, std::span<const int32_t> phys_pages) {
+  bool is_valid_block_id(int32_t bid) const noexcept {
+    return bid >= 0 && bid < num_blocks_;
+  }
+
+  // Zero-copy attach shared prefix pages directly to `slot_id`:
+  //   - Validates all incoming pages and Radix parent-hash chain BEFORE mutating state.
+  //   - Acquires new references FIRST, then releases `slot_id`'s previous pages (self-reattach safe;
+  //     never leaves an in-use page on `free_list_`).
+  //   - Restores `st.tokens` and `st.block_hashes` so subsequent `commit_tokens()` seals exact blocks.
+  //   - Unsealed live trailing pages are accepted only when `prefix_tokens` supplies the exact token
+  //     prefix covering `((phys_pages.size() - 1) * kKvBlockSize, phys_pages.size() * kKvBlockSize]`.
+  bool attach_shared_prefix_pages(int slot_id,
+                                  std::span<const int32_t> phys_pages,
+                                  std::span<const int32_t> prefix_tokens = {}) {
     if (slot_id < 0 || slot_id >= max_slots_) return false;
-    for (int32_t bid : phys_pages) {
-      if (bid < 0 || bid >= num_blocks_) return false;
+    if (static_cast<int>(phys_pages.size()) > max_blocks_per_slot_) return false;
+
+    const size_t n_pages = phys_pages.size();
+    std::vector<int32_t> new_tokens;
+    std::vector<uint64_t> new_hashes;
+    new_hashes.reserve(n_pages);
+    new_tokens.reserve(prefix_tokens.empty() ? (n_pages * kKvBlockSize) : prefix_tokens.size());
+
+    uint64_t prev_h = 0;
+    bool saw_unsealed = false;
+    for (size_t i = 0; i < n_pages; ++i) {
+      const int32_t bid = phys_pages[i];
+      if (!is_valid_block_id(bid)) return false;
+      const auto& b = blocks_[static_cast<size_t>(bid)];
+      if (!b.valid || (!b.sealed && b.ref_count <= 0)) return false;
+      if (b.sealed) {
+        if (saw_unsealed || b.parent_hash != prev_h) return false;
+        if (!prefix_tokens.empty()) {
+          if (prefix_tokens.size() < (i + 1) * kKvBlockSize) return false;
+          if (!std::equal(b.toks.begin(), b.toks.end(), prefix_tokens.data() + i * kKvBlockSize)) {
+            return false;
+          }
+        }
+        new_tokens.insert(new_tokens.end(), b.toks.begin(), b.toks.end());
+        new_hashes.push_back(b.hash);
+        prev_h = b.hash;
+      } else {
+        if (b.ref_count <= 0) return false;
+        if (prefix_tokens.empty()) return false;
+        saw_unsealed = true;
+        new_hashes.push_back(0);
+      }
     }
-    const int prev_sz = static_cast<int>(slots_[static_cast<size_t>(slot_id)].blocks.size());
-    release_slot(slot_id);
-    auto& st = slots_[static_cast<size_t>(slot_id)];
-    st.blocks.reserve(phys_pages.size());
-    st.block_hashes.reserve(phys_pages.size());
+    if (saw_unsealed) {
+      const size_t min_toks = (n_pages > 0) ? ((n_pages - 1) * kKvBlockSize + 1) : 0;
+      const size_t max_toks = n_pages * kKvBlockSize;
+      if (prefix_tokens.size() < min_toks || prefix_tokens.size() > max_toks) return false;
+      if (new_tokens.size() < prefix_tokens.size()) {
+        new_tokens.insert(new_tokens.end(),
+                          prefix_tokens.begin() + static_cast<std::ptrdiff_t>(new_tokens.size()),
+                          prefix_tokens.end());
+      }
+    } else if (!prefix_tokens.empty() && prefix_tokens.size() != n_pages * kKvBlockSize) {
+      return false;
+    }
+
+    // Acquire new references BEFORE releasing `slot_id`'s old pages (P1-6: self-reattach safe!).
     for (int32_t bid : phys_pages) {
       auto& b = blocks_[static_cast<size_t>(bid)];
-      b.valid = true;
       ++b.ref_count;
       b.last_used = ++tick_;
-      st.blocks.push_back(bid);
-      st.block_hashes.push_back(b.hash);
     }
-    const int hi = std::max(prev_sz, static_cast<int>(phys_pages.size()));
+
+    auto& st = slots_[static_cast<size_t>(slot_id)];
+    const int prev_sz = static_cast<int>(st.blocks.size());
+    std::vector<int32_t> old_blocks = std::move(st.blocks);
+    for (int32_t old_bid : old_blocks) {
+      dec_ref_block(old_bid);
+    }
+
+    st.blocks.assign(phys_pages.begin(), phys_pages.end());
+    st.block_hashes = std::move(new_hashes);
+    st.tokens = std::move(new_tokens);
+    st.swa_active_start_block = 0;
+    const int hi = std::max(prev_sz, static_cast<int>(n_pages));
     if (hi > 0) mark_dirty(slot_id, 0, hi);
     return true;
   }
@@ -221,7 +281,7 @@ class PagedKvManager {
       mark_dirty(slot_id, old_sz, static_cast<int>(st.blocks.size()));
     }
     const int32_t cur_bid = st.blocks[static_cast<size_t>(lb)];
-    if (cur_bid < 0 || cur_bid >= num_blocks_) return -1;
+    if (!is_valid_block_id(cur_bid)) return -1;
     auto& b = blocks_[static_cast<size_t>(cur_bid)];
     if (b.ref_count == 1 && !b.sealed) {
       b.last_used = ++tick_;
@@ -240,7 +300,9 @@ class PagedKvManager {
   // Exception-safe Zero-Copy COW page mutation with rollback on callback failure.
   template <class CopyPageFn, class UploadBtFn>
   int32_t ensure_writable_page(int slot_id, int lb, CopyPageFn&& copy_page_fn, UploadBtFn&& upload_bt_fn) {
-    if (slot_id < 0 || slot_id >= max_slots_ || lb < 0) return -1;
+    if (slot_id < 0 || slot_id >= max_slots_ || lb < 0) {
+      throw std::runtime_error("PagedKvManager::ensure_writable_page: slot or logical block out of range");
+    }
     auto& st = slots_[static_cast<size_t>(slot_id)];
     const int old_sz = static_cast<int>(st.blocks.size());
     const SlotDirtyRange prev_dirty = st.dirty;
@@ -255,6 +317,9 @@ class PagedKvManager {
         mark_dirty(slot_id, old_sz, static_cast<int>(st.blocks.size()));
       }
       const int32_t cur_bid = st.blocks[static_cast<size_t>(lb)];
+      if (!is_valid_block_id(cur_bid)) {
+        throw std::runtime_error("PagedKvManager::ensure_writable_page: logical block trimmed or invalid");
+      }
       auto& b = blocks_[static_cast<size_t>(cur_bid)];
       if (b.ref_count == 1 && !b.sealed) {
         b.last_used = ++tick_;

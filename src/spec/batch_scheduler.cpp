@@ -1330,9 +1330,12 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     }
   }
 
-  const int total_row_budget = any_needs_logits
-                                   ? std::min(engine::kMaxBatchTokens, logit_cap)
-                                   : engine::kMaxBatchTokens;
+  const int vram_row_cap =
+      vram_graph_buckets_.empty() ? engine::kMaxBatchTokens : std::max(1, vram_graph_buckets_.back());
+  const int raw_row_budget = any_needs_logits
+                                 ? std::min(engine::kMaxBatchTokens, logit_cap)
+                                 : engine::kMaxBatchTokens;
+  const int total_row_budget = std::max(1, std::min(raw_row_budget, vram_row_cap));
 
   // If C exceeds total_row_budget (e.g., C > logit_cap when logits are needed), process a slice per step
   if (C > total_row_budget) {

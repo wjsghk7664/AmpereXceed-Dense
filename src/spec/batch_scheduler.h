@@ -181,6 +181,7 @@ class ContinuousBatchScheduler {
   // Live observability snapshots for `GET /slots` and `GET /metrics`.
   std::vector<SlotSnapshot> snapshot_slots() const;
   SchedulerMetrics snapshot_metrics() const;
+  const std::vector<int>& vram_graph_buckets() const noexcept { return vram_graph_buckets_; }
 
   // Stops the worker thread cleanly (called automatically by destructor).
   void stop();

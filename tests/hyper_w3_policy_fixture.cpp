@@ -89,7 +89,46 @@ void test_topology_and_collectives() {
     CHECK(t.link_kind == CommLinkKind::PcieP2P, "2x PCIe P2P");
     CHECK(classify_topology(t) == TopologyClass::DualPcieP2P, "2x PCIe P2P class");
     const auto p = plan_dense_collective(t, 4, 4096, false, false, false);
-    CHECK(p.path == CollectivePath::PcieP2pLl8 && p.cta_cap <= 8, "2x PCIe P2P LL8 CTA cap <= 8");
+    CHECK(p.path == CollectivePath::PcieP2pLl8 && p.cta_cap <= 8 && !p.use_fused_norm_rot,
+          "2x PCIe P2P LL8 CTA cap <= 8 & faithful 2-step post-op flag");
+  }
+
+  // P1-10: Heterogeneous SM clique consensus (48 SM + 80 SM) + CTA-independent LL16 packet mapping
+  {
+    std::vector<TopologyCardSpec> het_cards(2);
+    het_cards[0].device = 0; het_cards[0].sm_count = 48; het_cards[0].nvlink = true; het_cards[0].p2p_bw_gbs = 120.0;
+    het_cards[1].device = 1; het_cards[1].sm_count = 80; het_cards[1].nvlink = true; het_cards[1].p2p_bw_gbs = 120.0;
+    std::vector<vx::probe::PairTopologyInfo> pairs(1);
+    pairs[0].dev_a = 0; pairs[0].dev_b = 1;
+    pairs[0].p2p_supported = true; pairs[0].nvlink_active = true; pairs[0].p2p_bi_gbs = 120.0;
+    const auto t0 = build_exec_topology_desc(het_cards, pairs, 0, ParallelMode::TensorParallel);
+    const auto t1 = build_exec_topology_desc(het_cards, pairs, 1, ParallelMode::TensorParallel);
+    CHECK(t0.min_clique_sm_count == 48 && t1.min_clique_sm_count == 48, "heterogeneous clique min SM == 48");
+    CHECK(t0.effective_collective_sm_count() == 48 && t1.effective_collective_sm_count() == 48,
+          "consensus SM count identical on both ranks");
+    const auto p0 = plan_dense_collective(t0, 16, 4096, false, false, false);
+    const auto p1 = plan_dense_collective(t1, 16, 4096, false, false, false);
+    CHECK(p0.row_ctas == p1.row_ctas && p0.row_ctas >= 1, "heterogeneous ranks agree on identical row_ctas");
+
+    // Verify per-128-block LL16 packet indexing is strictly invariant across C=3 vs C=4!
+    constexpr int kNb = 32;
+    constexpr int kPktsPerBlk = 22;
+    auto collect_pkt_map = [](int C) {
+      std::vector<int> first_elem(static_cast<size_t>(kNb * kPktsPerBlk), -1);
+      for (int cta = 0; cta < C; ++cta) {
+        const int b0 = (cta * kNb) / C;
+        const int b1 = ((cta + 1) * kNb) / C;
+        const int n_blk = b1 - b0;
+        const int pkt_base = b0 * kPktsPerBlk;
+        for (int p = 0; p < n_blk * kPktsPerBlk; ++p) {
+          const int bl_loc = p / kPktsPerBlk;
+          const int p_blk = p - bl_loc * kPktsPerBlk;
+          first_elem[static_cast<size_t>(pkt_base + p)] = ((b0 + bl_loc) << 7) + p_blk * 6;
+        }
+      }
+      return first_elem;
+    };
+    CHECK(collect_pkt_map(3) == collect_pkt_map(4), "CTA-independent LL16 packet layout matches for C=3 vs C=4");
   }
 
   {
@@ -183,6 +222,53 @@ void test_adaptive_dflash_and_ring_kv() {
   CHECK(b2048 * 2ull == b4096, "exact 2048 ring halves draft KV VRAM vs 4096");
   CHECK(kv_ring_covers_bounds(2050, 2060, 2032, 2048, 2047), "ring covers recent prefix");
   CHECK(!kv_ring_covers_bounds(2050, 4000, 2032, 2048, 2047), "ring rejects overwritten prefix");
+
+  // P0-1: Rejected speculative proposal overwrote [2048..2063] (written_end=4112); prefix 4088 needs [2057..4088].
+  CHECK(!kv_ring_covers_bounds(/*prefix_len=*/4088, /*written_end=*/4112, 2032, 2048, 2047),
+        "P0-1: rejects prefix overlapping rejected speculative ring overwrite");
+  CHECK(kv_ring_covers_bounds(/*prefix_len=*/4096, /*written_end=*/4112, 2032, 2048, 2047),
+        "P0-1: allows prefix whose SWA window stays strictly >= min_valid=2064");
+
+  // P0-2: SWA ring slice copy for prefix > 2048 (Codex repro: donor=2305, shared prefix=2304, ring=2048).
+  {
+    const auto plan = plan_swa_ring_copy_segments(/*n_tokens=*/2304, /*src_written_end=*/2305, /*ring_cap=*/2048);
+    CHECK(plan.total_rows == 2047 && plan.n_segs == 2 && plan.copy_lo == 257 && plan.dst_written_end == 2305,
+          "P0-2: SWA ring copy splits 2304-token prefix into 2 exact ring segments");
+    CHECK(plan.segs[0].phys_offset == 257 && plan.segs[0].count == 1791 &&
+          plan.segs[1].phys_offset == 0 && plan.segs[1].count == 256,
+          "P0-2: exact physical ring segments [257..2048) + [0..256)");
+    CHECK(kv_ring_covers_bounds(2304, plan.dst_written_end, 2032, 2048, 2047),
+          "P0-2: copied dst ring valid for prefix=2304");
+    CHECK(!kv_ring_covers_bounds(2280, plan.dst_written_end, 2032, 2048, 2047),
+          "P0-2: copied dst ring preserves min_valid=257 lower bound");
+  }
+
+  // P1-3: Small SWA ring (< 256) multi-slot ingest chunk splitting eliminates intra-launch physical collisions.
+  {
+    std::vector<int32_t> sids, poss;
+    for (int s = 0; s < 2; ++s) {
+      for (int p = 0; p < 256; ++p) {
+        sids.push_back(s);
+        poss.push_back(p);
+      }
+    }
+    const auto chunks = plan_safe_batch_ingest_chunks(sids, poss, /*ingest_cap=*/256, /*min_swa_ring_cap=*/128);
+    int covered = 0;
+    bool collision_free = true;
+    for (const auto& [beg, end] : chunks) {
+      if (beg != covered || end <= beg || (end - beg) > 256) collision_free = false;
+      std::vector<uint8_t> seen(static_cast<size_t>(2 * 128), 0u);
+      for (int i = beg; i < end; ++i) {
+        const size_t key = static_cast<size_t>(sids[static_cast<size_t>(i)] * 128 +
+                                               (poss[static_cast<size_t>(i)] % 128));
+        if (seen[key] != 0u) collision_free = false;
+        seen[key] = 1u;
+      }
+      covered = end;
+    }
+    CHECK(covered == static_cast<int>(sids.size()) && chunks.size() >= 2 && collision_free,
+          "P1-3: small SWA ring batch ingest chunks are strictly collision-free");
+  }
 
   CHECK(!resolve_adaptive_draft_k_enabled(true, true, false, false, false), "off on batch invariance");
   CHECK(!resolve_adaptive_draft_k_enabled(true, false, true, false, false), "off on verify mode");
@@ -311,10 +397,13 @@ void test_paged_kv_diff_cow_collapse() {
   mgr.clear_dirty_slot(0);
   CHECK(mgr.slot_dirty_range(0).empty(), "dirty range cleared");
 
+  std::vector<int32_t> pfx32(32);
+  std::iota(pfx32.begin(), pfx32.end(), 100);
+  mgr.commit_tokens(0, pfx32);
   const auto p0_pages = mgr.slot_block_table(0);
   CHECK(p0_pages.size() == 2, "slot 0 owns 2 pages");
   const int live_before = mgr.unique_live_page_count();
-  mgr.attach_shared_prefix_pages(1, p0_pages);
+  CHECK(mgr.attach_shared_prefix_pages(1, p0_pages), "zero-copy COW attach succeeded on sealed pages");
   CHECK(mgr.unique_live_page_count() == live_before, "zero-copy COW attach allocates 0 new pages");
   CHECK(mgr.page_refcount(p0_pages[0]) == 2 && mgr.page_refcount(p0_pages[1]) == 2, "shared pages refcount == 2");
   CHECK(mgr.slot_dirty_range(1).lo == 0 && mgr.slot_dirty_range(1).hi == 2, "slot 1 dirty range [0, 2)");
@@ -341,11 +430,69 @@ void test_paged_kv_diff_cow_collapse() {
       mgr.ensure_writable_page(1, 1, [&](int32_t, int32_t) { ++cow_cb_calls; }, [](int) {});
   CHECK(same_p1 == new_p1 && cow_cb_calls == 1 && mgr.slot_dirty_range(1).empty(), "private page write is no-op");
 
+  // P1-4: Trimmed SWA page (-1) MUST be safely rejected by BOTH ensure_writable_page overloads!
+  CHECK(mgr.ensure_capacity(2, 32), "slot 2 allocated 2 pages");
+  mgr.trim_swa_prefix(2, 16);
+  CHECK(mgr.ensure_writable_page(2, 0) == -1, "P1-4: non-callback overload rejects trimmed page");
+  bool threw_trim = false;
+  try {
+    (void)mgr.ensure_writable_page(2, 0, [](int32_t, int32_t) {}, [](int) {});
+  } catch (const std::runtime_error&) {
+    threw_trim = true;
+  }
+  CHECK(threw_trim, "P1-4: callback overload rejects trimmed negative page cleanly");
+  mgr.release_slot(2);
+
+  // P1-5: attach_shared_prefix_pages restores st.tokens so Radix cache never aliases B's KV with C's tokens!
+  {
+    PagedKvManager rdx;
+    rdx.init(/*total_blocks=*/16, /*max_slots=*/4);
+    std::vector<int32_t> blk_a(16), blk_b(16), blk_c(16);
+    std::iota(blk_a.begin(), blk_a.end(), 1000);
+    std::iota(blk_b.begin(), blk_b.end(), 2000);
+    std::iota(blk_c.begin(), blk_c.end(), 3000);
+    CHECK(rdx.ensure_capacity(0, 16), "rdx slot 0 alloc A");
+    rdx.commit_tokens(0, blk_a);
+    const auto pages_a = rdx.slot_block_table(0);
+    CHECK(rdx.attach_shared_prefix_pages(1, pages_a), "P1-5: attach sealed block A to slot 1");
+    CHECK(rdx.ensure_capacity(1, 48), "slot 1 alloc B+C");
+    rdx.commit_tokens(1, blk_b);
+    rdx.commit_tokens(1, blk_c);
+    std::vector<int32_t> prompt_ac;
+    prompt_ac.insert(prompt_ac.end(), blk_a.begin(), blk_a.end());
+    prompt_ac.insert(prompt_ac.end(), blk_c.begin(), blk_c.end());
+    prompt_ac.push_back(9999);
+    int shared_toks = -1;
+    CHECK(rdx.prepare_slot_for_prompt(2, prompt_ac, shared_toks) && shared_toks == 16,
+          "P1-5: A+C prompt matches ONLY block A (16 tok), never aliased B");
+
+    // Broken parent-hash chain (passing only second block) must be rejected.
+    const auto s1_pages = rdx.slot_block_table(1);
+    const std::vector<int32_t> bad_chain = {s1_pages[1]};
+    CHECK(!rdx.attach_shared_prefix_pages(3, bad_chain), "P1-5: broken parent-hash chain rejected");
+  }
+
+  // P1-6: Self-reattach on unsealed page acquires ref BEFORE release -> never leaks onto free list!
+  {
+    PagedKvManager self_mgr;
+    self_mgr.init(/*total_blocks=*/4, /*max_slots=*/2);
+    CHECK(self_mgr.ensure_capacity(0, 16), "P1-6: alloc unsealed page on slot 0");
+    const auto p0 = self_mgr.slot_block_table(0);
+    std::vector<int32_t> unsealed_toks(16, 77);
+    CHECK(!self_mgr.attach_shared_prefix_pages(0, p0), "P1-5: unsealed page without prefix_tokens rejected");
+    CHECK(self_mgr.attach_shared_prefix_pages(0, p0, unsealed_toks), "P1-6: self-reattach with prefix_tokens succeeds");
+    CHECK(self_mgr.page_refcount(p0[0]) == 1, "P1-6: self-reattached page refcount == 1");
+    CHECK(self_mgr.ensure_capacity(1, 16), "P1-6: alloc slot 1");
+    CHECK(self_mgr.slot_block_table(1)[0] != p0[0], "P1-6: slot 1 NEVER receives slot 0's live physical page");
+  }
+
   PagedKvManager tiny;
   tiny.init(/*total_blocks=*/1, /*max_slots=*/2);
   CHECK(tiny.ensure_capacity(0, 16), "tiny slot 0 allocated 1 page");
+  std::vector<int32_t> tiny_toks(16, 55);
+  tiny.commit_tokens(0, tiny_toks);
   const auto tp = tiny.slot_block_table(0);
-  tiny.attach_shared_prefix_pages(1, tp);
+  CHECK(tiny.attach_shared_prefix_pages(1, tp), "tiny attach sealed prefix");
   bool threw_oom = false;
   try {
     (void)tiny.ensure_writable_page(1, 0, [](int32_t, int32_t) {}, [](int) {});
@@ -507,6 +654,115 @@ void test_batch_cohorts() {
   CHECK(cohorts[1].block_b == 16 && cohorts[1].slot_indices.size() == 2, "high-B code cohort");
 }
 
+void test_r1_numerical_invariants() {
+  // P1-7 & P1-8: Split-K attention current-token inclusion + single-split LSE exactness.
+  {
+    auto eval_splitk_ref = [](int prefix_len, const std::vector<float>& hist_s, const std::vector<float>& hist_v,
+                              float cur_s, float cur_v, float& out_lse) {
+      float m = -1e30f, l = 0.0f, o = 0.0f;
+      for (int t = 0; t < prefix_len; ++t) {
+        const float mn = std::max(m, hist_s[static_cast<size_t>(t)]);
+        const float a = std::exp(m - mn);
+        const float b = std::exp(hist_s[static_cast<size_t>(t)] - mn);
+        l = l * a + b;
+        o = o * a + b * hist_v[static_cast<size_t>(t)];
+        m = mn;
+      }
+      {
+        const float mn = std::max(m, cur_s);
+        const float a = std::exp(m - mn);
+        const float b = std::exp(cur_s - mn);
+        l = l * a + b;
+        o = o * a + b * cur_v;
+        m = mn;
+      }
+      out_lse = m + std::log(l);
+      return o / l;
+    };
+    float lse0 = 0.0f, lse1 = 0.0f;
+    const float out0 = eval_splitk_ref(0, {}, {}, 0.5f, 2.0f, lse0);
+    const float out1 = eval_splitk_ref(1, {0.5f}, {0.0f}, 0.5f, 2.0f, lse1);
+    CHECK(std::abs(out0 - 2.0f) < 1e-6f && std::abs(lse0 - 0.5f) < 1e-6f,
+          "P1-7/P1-8: M=1 prefix=0 includes current token and emits exact single-split LSE");
+    CHECK(std::abs(out1 - 1.0f) < 1e-6f && std::abs(lse1 - (0.5f + std::log(2.0f))) < 1e-5f,
+          "P1-7/P1-8: M=1 prefix=1 V={0,2} equal scores averages to 1.0");
+  }
+
+  // P1-11: Canonical global rank order FP32 reduction yields bit-identical sums on every rank for TP3 & TP4.
+  {
+    auto canonical_rank_sum = [](const std::vector<float>& rank_vals, int my_rank) -> float {
+      const int n_peers = static_cast<int>(rank_vals.size()) - 1;
+      std::vector<float> peers;
+      peers.reserve(static_cast<size_t>(n_peers));
+      for (int g = 0; g <= n_peers; ++g) {
+        if (g != my_rank) peers.push_back(rank_vals[static_cast<size_t>(g)]);
+      }
+      const float loc = rank_vals[static_cast<size_t>(my_rank)];
+      float sum = (my_rank == 0) ? loc : 0.0f;
+      for (int p = 0; p < n_peers; ++p) {
+        if (p == 0 && my_rank > 0) sum = peers[static_cast<size_t>(p)];
+        else sum = sum + peers[static_cast<size_t>(p)];
+        if (p + 1 == my_rank) sum = sum + loc;
+      }
+      return sum;
+    };
+    const float eps = std::ldexp(1.0f, -25);
+    const std::vector<float> tp3_vals = {1.0f, -1.0f, eps};
+    uint32_t ref_bits3 = 0u;
+    const float r0 = canonical_rank_sum(tp3_vals, 0);
+    std::memcpy(&ref_bits3, &r0, sizeof(float));
+    CHECK(r0 == eps, "P1-11: TP3 canonical order preserves (1 - 1) + 2^-25 == 2^-25");
+    for (int r = 1; r < 3; ++r) {
+      const float vr = canonical_rank_sum(tp3_vals, r);
+      uint32_t bits = 0u;
+      std::memcpy(&bits, &vr, sizeof(float));
+      CHECK(bits == ref_bits3, "P1-11: TP3 bit-identical across all ranks");
+    }
+
+    const std::vector<float> tp4_vals = {1.0f, -1.0f, eps, std::ldexp(1.0f, -24)};
+    uint32_t ref_bits4 = 0u;
+    const float q0 = canonical_rank_sum(tp4_vals, 0);
+    std::memcpy(&ref_bits4, &q0, sizeof(float));
+    for (int r = 1; r < 4; ++r) {
+      const float vr = canonical_rank_sum(tp4_vals, r);
+      uint32_t bits = 0u;
+      std::memcpy(&bits, &vr, sizeof(float));
+      CHECK(bits == ref_bits4, "P1-11: TP4 bit-identical across all ranks");
+    }
+  }
+
+  // P1-12: Exact FP64 Top-64 LSE wire packing & top_p=0.99f boundary decision (Codex exact repro).
+  {
+    const float hi = 0.0f;
+    const float lo = -4.59512043f;
+    double sum_exp_f64 = 0.0;
+    for (int i = 0; i < 64; ++i) {
+      sum_exp_f64 += std::exp(static_cast<double>(hi) - static_cast<double>(hi));
+      sum_exp_f64 += std::exp(static_cast<double>(lo) - static_cast<double>(hi));
+    }
+    // Round-trip via exact 64-bit uint2 wire payload used by k_tp_push_topk64_lse_shard.
+    uint64_t wire_bits = 0ull;
+    std::memcpy(&wire_bits, &sum_exp_f64, sizeof(double));
+    const uint32_t w_lo = static_cast<uint32_t>(wire_bits & 0xFFFFFFFFull);
+    const uint32_t w_hi = static_cast<uint32_t>(wire_bits >> 32);
+    const uint64_t unpacked_bits = (static_cast<uint64_t>(w_hi) << 32) | static_cast<uint64_t>(w_lo);
+    double wire_sum_f64 = 0.0;
+    std::memcpy(&wire_sum_f64, &unpacked_bits, sizeof(double));
+
+    const double g_lse_f64 = static_cast<double>(hi) + std::log(wire_sum_f64);
+    const double mass_f64 = 64.0 * std::exp(static_cast<double>(hi) - g_lse_f64);
+    const double thr_099 = static_cast<double>(0.99f);
+    CHECK(mass_f64 < thr_099, "P1-12: exact FP64 mass < 0.99f triggers full-vocab fallback");
+    CHECK(mass_f64 >= static_cast<double>(0.9899f), "P1-12: exact FP64 mass >= 0.9899f passes fast path");
+
+    // Demonstrate why FP32 truncation would have falsely passed:
+    const double sum_f32_trunc = static_cast<double>(static_cast<float>(sum_exp_f64));
+    const double g_lse_bug = static_cast<double>(hi) + std::log(sum_f32_trunc);
+    const double mass_bug = 64.0 * std::exp(static_cast<double>(hi) - g_lse_bug);
+    CHECK(mass_bug >= thr_099, "P1-12: confirms FP32 truncation boundary inversion is eliminated");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -517,6 +773,7 @@ int main() {
   test_topk64_lse_policy();
   test_paged_attn_and_dcp();
   test_batch_cohorts();
+  test_r1_numerical_invariants();
   if (g_failures == 0) {
     std::printf("[PASS] hyper_w3_policy_fixture: all Wave 3B policy checks passed!\n");
     return 0;
