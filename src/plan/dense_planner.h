@@ -170,6 +170,9 @@ struct SplitPlan {
 
   std::vector<LayerSlicePlan> layers;
   std::vector<int> layer_device;         // Pipeline-parallel CUDA device ordinal per layer (size == n_layer)
+  std::vector<uint64_t> per_gpu_vram_used_bytes;       // Actual planned VRAM usage per GPU (size == max(1, devices))
+  std::vector<uint64_t> per_gpu_vram_budget_bytes;     // Usable VRAM budget per GPU (size == max(1, devices))
+  std::vector<uint64_t> per_gpu_mandatory_vram_bytes;  // KV + workspace + drafter + pinned head/attn per GPU
   int tp_world = 1;                      // 1 = single GPU or PP, 2 = 2-GPU Tensor Parallelism (`TP=2`)
   bool tp_nvlink = false;
   std::string tp_link_label = "single-gpu";

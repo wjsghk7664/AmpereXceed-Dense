@@ -220,27 +220,184 @@ const I18N = {
 
 let lang = localStorage.getItem("axd_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("axd_theme") || "dark";
-let chats = [];
-try { chats = JSON.parse(localStorage.getItem("axd_chats") || "[]"); } catch { chats = []; }
-if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
+const CHAT_PREFIX = "axd_chat_";
+const CHAT_INDEX_KEY = "axd_chat_index";
+
+function newChatId(){
+  return "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+}
+function makeEmptyChat(){
+  return { id: newChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() };
+}
+function readChatIndex(){
+  try {
+    const raw = JSON.parse(localStorage.getItem(CHAT_INDEX_KEY) || "null");
+    if (raw && typeof raw === "object") {
+      return {
+        order: Array.isArray(raw.order) ? raw.order.filter(x => typeof x === "string") : [],
+        deleted: (raw.deleted && typeof raw.deleted === "object") ? raw.deleted : {}
+      };
+    }
+  } catch {}
+  return { order: [], deleted: {} };
+}
+function writeChatIndex(idx){
+  localStorage.setItem(CHAT_INDEX_KEY, JSON.stringify(idx));
+}
+function readChatItem(id){
+  try {
+    const c = JSON.parse(localStorage.getItem(CHAT_PREFIX + id) || "null");
+    if (c && typeof c === "object" && typeof c.id === "string" && Array.isArray(c.messages)) {
+      if (typeof c.rev !== "number") c.rev = 1;
+      if (typeof c.updatedAt !== "number") c.updatedAt = 0;
+      return c;
+    }
+  } catch {}
+  return null;
+}
+function migrateLegacyChats(){
+  try {
+    if (localStorage.getItem(CHAT_INDEX_KEY)) return;
+    const legacyRaw = localStorage.getItem("axd_chats");
+    if (!legacyRaw) return;
+    const arr = JSON.parse(legacyRaw);
+    if (!Array.isArray(arr) || !arr.length) return;
+    const idx = { order: [], deleted: {} };
+    for (const item of arr) {
+      if (!item || typeof item !== "object" || !Array.isArray(item.messages)) continue;
+      const cid = (typeof item.id === "string" && item.id) ? item.id : newChatId();
+      const normalized = {
+        id: cid,
+        title: item.title || "",
+        messages: item.messages,
+        rev: typeof item.rev === "number" ? item.rev : 1,
+        updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now()
+      };
+      localStorage.setItem(CHAT_PREFIX + cid, JSON.stringify(normalized));
+      if (!idx.order.includes(cid)) idx.order.push(cid);
+    }
+    writeChatIndex(idx);
+    localStorage.removeItem("axd_chats");
+  } catch {}
+}
+function loadAllChatsFromStorage(){
+  const idx = readChatIndex();
+  const seen = new Set();
+  const list = [];
+  for (const id of idx.order) {
+    if (idx.deleted[id] || seen.has(id)) continue;
+    const c = readChatItem(id);
+    if (c) { seen.add(id); list.push(c); }
+  }
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(CHAT_PREFIX)) continue;
+      const id = k.slice(CHAT_PREFIX.length);
+      if (idx.deleted[id] || seen.has(id)) continue;
+      const c = readChatItem(id);
+      if (c) { seen.add(id); list.push(c); }
+    }
+  } catch {}
+  return list;
+}
+
+migrateLegacyChats();
+let chats = loadAllChatsFromStorage();
+if (!chats.length) {
+  const first = makeEmptyChat();
+  chats = [first];
+}
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null; // { chatId, index }
 let abortCtrl = null;
-let serverInfo = { model: "default", vision: false, max_context: 4096 };
+let serverInfo = { model: "default", loaded: false, loadedModel: "", vision: false, max_context: 4096 };
 
 const $ = id => document.getElementById(id);
 const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function saveChats(){
+function showStorageFullBanner(){
+  const b = $("loadBanner");
+  if (b) { b.textContent = t("storageFull"); b.classList.add("show"); }
+}
+// Per-chat storage write with fresh index merge (P1-15): saving one chat or creating a new chat
+// NEVER clobbers another tab's updates to a different chat!
+function saveChat(chat, moveToFront = false){
+  if (!chat || !chat.id) return;
   try {
-    localStorage.setItem("axd_chats", JSON.stringify(chats));
+    const existing = readChatItem(chat.id);
+    const baseRev = Math.max(chat.rev || 0, existing ? (existing.rev || 0) : 0);
+    chat.rev = baseRev + 1;
+    chat.updatedAt = Date.now();
+    localStorage.setItem(CHAT_PREFIX + chat.id, JSON.stringify(chat));
+    const idx = readChatIndex();
+    delete idx.deleted[chat.id];
+    if (moveToFront) {
+      idx.order = [chat.id, ...idx.order.filter(x => x !== chat.id)];
+    } else if (!idx.order.includes(chat.id)) {
+      idx.order.unshift(chat.id);
+    }
+    writeChatIndex(idx);
   } catch {
-    const b = $("loadBanner");
-    if (b) { b.textContent = t("storageFull"); b.classList.add("show"); }
+    showStorageFullBanner();
   }
+}
+function deleteChatFromStorage(chatId){
+  try {
+    const idx = readChatIndex();
+    idx.order = idx.order.filter(x => x !== chatId);
+    idx.deleted[chatId] = Date.now();
+    writeChatIndex(idx);
+    localStorage.removeItem(CHAT_PREFIX + chatId);
+  } catch {
+    showStorageFullBanner();
+  }
+}
+function syncChatsFromStorage(){
+  const idx = readChatIndex();
+  const remoteList = loadAllChatsFromStorage();
+  const remoteMap = new Map(remoteList.map(c => [c.id, c]));
+  const localMap = new Map(chats.map(c => [c.id, c]));
+  const merged = [];
+  const added = new Set();
+  const orderIds = [...idx.order];
+  for (const c of remoteList) if (!orderIds.includes(c.id)) orderIds.push(c.id);
+  for (const c of chats) if (!orderIds.includes(c.id)) orderIds.push(c.id);
+
+  for (const id of orderIds) {
+    if (added.has(id) || idx.deleted[id]) continue;
+    const rc = remoteMap.get(id);
+    const lc = localMap.get(id);
+    if (rc && lc) {
+      // Keep actively streaming local chat in-place; otherwise pick highest rev / updatedAt.
+      if (abortCtrl && id === activeChatId) {
+        merged.push(lc);
+      } else if ((rc.rev || 0) > (lc.rev || 0) ||
+                 ((rc.rev || 0) === (lc.rev || 0) && (rc.updatedAt || 0) > (lc.updatedAt || 0))) {
+        merged.push(rc);
+      } else {
+        merged.push(lc);
+      }
+      added.add(id);
+    } else if (rc) {
+      merged.push(rc);
+      added.add(id);
+    } else if (lc && (lc.messages.length === 0 || (abortCtrl && id === activeChatId))) {
+      merged.push(lc);
+      added.add(id);
+    }
+  }
+  if (!merged.length) merged.push(makeEmptyChat());
+  chats = merged;
+  if (!chats.some(c => c.id === activeChatId)) {
+    if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
+    activeChatId = chats[0].id;
+  }
+  renderSidebar();
+  if (!abortCtrl) renderChat();
 }
 
 function clearEditMode(resetDraft = false){
@@ -392,11 +549,15 @@ function wireCopyButtons(container, blocks){
     del.onclick = e => {
       e.stopPropagation();
       const deletingEdited = editingState && editingState.chatId === c.id;
+      deleteChatFromStorage(c.id);
       chats = chats.filter(x => x.id !== c.id);
-      if (!chats.length) chats.push({ id: "c_" + Date.now(), title: "", messages: [] });
+      if (!chats.length) {
+        const fresh = makeEmptyChat();
+        chats.push(fresh);
+      }
       if (activeChatId === c.id) activeChatId = chats[0].id;
       if (deletingEdited) clearEditMode(true);
-      saveChats(); renderSidebar(); renderChat();
+      renderSidebar(); renderChat();
     };
     item.onclick = () => {
       if (activeChatId !== c.id) clearEditMode(true);
@@ -449,7 +610,7 @@ function buildMsgNode(msg, idx){
       if (abortCtrl) return;
       clearEditMode(false);
       activeChat().messages.pop();
-      saveChats(); renderChat();
+      saveChat(activeChat()); renderChat();
       runAssistantTurn();
     };
     acts.appendChild(rgBtn);
@@ -566,6 +727,13 @@ function authHeaders(){
     const r = await fetch("/health");
     const d = await r.json();
     const pill = $("statusPill"), txt = $("statusTxt"), banner = $("loadBanner");
+    if (d.status === "unhealthy" || d.status === "error"){
+      pill.className = "pill err";
+      txt.textContent = d.status;
+      banner.textContent = d.error || d.status;
+      banner.classList.add("show");
+      return;
+    }
     if (r.status === 503 || d.status === "loading"){
       pill.className = "pill warn";
       txt.textContent = "loading...";
@@ -574,7 +742,10 @@ function authHeaders(){
       return;
     }
     banner.classList.remove("show");
-    serverInfo = d;
+    serverInfo = Object.assign({}, d, {
+      loaded: Boolean(d.loaded),
+      loadedModel: d.loaded ? (d.model || "") : ""
+    });
     pill.className = "pill ok";
     txt.textContent = (d.dflash ? "DFlash " : "") + (d.kv_mode || t("ready"));
     if (d.max_context) $("maxTok").max = String(d.max_context);
@@ -590,6 +761,10 @@ function authHeaders(){
       const curVal = ms.value || d.model;
       ms.innerHTML = "";
       for (const m of (md.data || [])){
+        if (m.loaded) {
+          serverInfo.loaded = true;
+          serverInfo.loadedModel = m.id;
+        }
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = (m.loaded ? "* " : "") + m.id;
@@ -616,6 +791,27 @@ function authHeaders(){
     $("statusPill").className = "pill err";
     $("statusTxt").textContent = t("offline");
   }
+}
+
+async function ensureModelLoaded(modelId){
+  if (!modelId || modelId === "default") return true;
+  if (serverInfo.loaded && serverInfo.loadedModel === modelId) return true;
+  const banner = $("loadBanner");
+  if (banner) {
+    banner.textContent = t("loadingModel") + " (" + modelId + ")";
+    banner.classList.add("show");
+  }
+  const lr = await fetch("/v1/models/load", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ model: modelId }),
+    signal: abortCtrl ? abortCtrl.signal : undefined
+  });
+  if (!lr.ok){
+    throw new Error("Failed to load model '" + modelId + "' (HTTP " + lr.status + "): " + await lr.text());
+  }
+  await pollStatus();
+  return true;
 }
 
 async function runAssistantTurn(){
@@ -651,6 +847,9 @@ async function runAssistantTurn(){
   sendBtn.className = "danger";
 
   try {
+    // CX P1 #10: In single-model Router Mode (`--models-dir` with no initial model), auto-load before chatting!
+    await ensureModelLoaded(chosenModel);
+
     const reqBody = {
       model: chosenModel,
       messages: apiMessages,
@@ -747,7 +946,7 @@ async function runAssistantTurn(){
     abortCtrl = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    saveChats(); renderSidebar(); renderChat(); pollStatus();
+    saveChat(c); renderSidebar(); renderChat(); pollStatus();
     promptEl.focus();
   }
 }
@@ -767,7 +966,7 @@ function sendOrStop(){
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  saveChats(); renderSidebar(); renderChat();
+  saveChat(c, true); renderSidebar(); renderChat();
   runAssistantTurn();
 }
 
@@ -800,9 +999,9 @@ $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.val
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
   clearEditMode(true);
-  const nc = { id: "c_" + Date.now(), title: "", messages: [] };
+  const nc = makeEmptyChat();
   chats.unshift(nc); activeChatId = nc.id;
-  saveChats(); renderSidebar(); renderChat();
+  saveChat(nc, true); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
 $("exportMdBtn").onclick = () => {
@@ -828,14 +1027,17 @@ $("menuBtn").onclick = () => $("sidebar").classList.add("open");
 $("closeSideBtn").onclick = () => $("sidebar").classList.remove("open");
 $("modelSelect").onchange = async () => {
   const id = $("modelSelect").value;
-  if (!id || id === serverInfo.model) return;
+  if (!id || (serverInfo.loaded && id === serverInfo.loadedModel)) return;
   try {
-    $("loadBanner").textContent = t("loadingModel") + " (" + id + ")";
-    $("loadBanner").classList.add("show");
-    await fetch("/v1/models/load", { method: "POST", headers: authHeaders(), body: JSON.stringify({ model: id }) });
-    await pollStatus();
+    await ensureModelLoaded(id);
   } catch {}
 };
+
+window.addEventListener("storage", e => {
+  if (!e || !e.key || e.key === CHAT_INDEX_KEY || e.key.startsWith(CHAT_PREFIX)) {
+    syncChatsFromStorage();
+  }
+});
 
 applyTheme();
 applyI18n();

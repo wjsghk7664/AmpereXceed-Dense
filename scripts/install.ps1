@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  AmpereXceed-Dense (`axd`) Windows x64 Installer (sm_86 / sm_80 Ampere)
+  AmpereXceed-Dense (`axd`) Windows x64 Installer (sm_80 / sm_86 Ampere)
 .EXAMPLE
   irm https://raw.githubusercontent.com/wjsghk7664/AmpereXceed-Dense/main/scripts/install.ps1 | iex
 #>
@@ -18,7 +18,13 @@ if (-not [Environment]::Is64BitOperatingSystem) {
   throw "AmpereXceed-Dense requires 64-bit Windows (x64)."
 }
 
-$Asset = "axd-win64-sm86.exe"
+$Candidates = @(
+  "axd-win64-sm80-sm86.exe",
+  "axd-win64-sm80-sm86.zip",
+  "axd-win64-sm86.exe",
+  "axd-win64-sm86.zip"
+)
+
 if ($Version -eq "latest") {
   $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 } else {
@@ -29,26 +35,34 @@ $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("axd-install-" + [Guid]::
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
 try {
-  $BinPath = Join-Path $TmpDir $Asset
   $SumPath = Join-Path $TmpDir "SHA256SUMS.txt"
-
-  Write-Host "[axd] Downloading $Asset ($Version) from $Repo..."
-  Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $BinPath -UseBasicParsing
+  Write-Host "[axd] Fetching SHA256SUMS.txt ($Version) from $Repo..."
   Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumPath -UseBasicParsing
 
-  $Expected = $null
+  $Sums = @{}
   foreach ($line in Get-Content -Path $SumPath) {
     $trim = $line.Trim()
-    if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-      if ($Matches[2].Trim() -eq $Asset) {
-        $Expected = $Matches[1].ToLowerInvariant()
-        break
-      }
+    if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(?:\./)?(.+)$') {
+      $Sums[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
     }
   }
-  if (-not $Expected) {
-    throw "Could not find $Asset checksum in SHA256SUMS.txt"
+
+  $Asset = $null
+  $Expected = $null
+  foreach ($cand in $Candidates) {
+    if ($Sums.ContainsKey($cand)) {
+      $Asset = $cand
+      $Expected = $Sums[$cand]
+      break
+    }
   }
+  if (-not $Asset -or -not $Expected) {
+    throw "Could not find a matching Windows x64 asset in SHA256SUMS.txt (checked: $($Candidates -join ', '))"
+  }
+
+  $BinPath = Join-Path $TmpDir $Asset
+  Write-Host "[axd] Downloading $Asset ($Version) from $Repo..."
+  Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $BinPath -UseBasicParsing
 
   $Actual = (Get-FileHash -Path $BinPath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($Actual -ne $Expected) {
@@ -56,9 +70,22 @@ try {
   }
   Write-Host "[axd] SHA-256 verified ($($Actual.Substring(0, 16))...)"
 
+  $SrcExe = $BinPath
+  if ($Asset.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $ExtractDir = Join-Path $TmpDir "extract"
+    Expand-Archive -Path $BinPath -DestinationPath $ExtractDir -Force
+    $Found = Get-ChildItem -Path $ExtractDir -Recurse -File -Filter "*.exe" |
+      Where-Object { $_.Name -ieq "axd.exe" -or $_.Name -like "axd-win64-*.exe" } |
+      Select-Object -First 1
+    if (-not $Found) {
+      throw "Archive $Asset did not contain axd.exe"
+    }
+    $SrcExe = $Found.FullName
+  }
+
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $DestExe = Join-Path $InstallDir "axd.exe"
-  Copy-Item -Path $BinPath -Destination $DestExe -Force
+  Copy-Item -Path $SrcExe -Destination $DestExe -Force
   Write-Host "[axd] Installed to $DestExe"
 
   if (-not $NoPath) {

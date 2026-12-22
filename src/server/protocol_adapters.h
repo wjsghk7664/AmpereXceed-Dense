@@ -47,6 +47,14 @@ struct CanonicalChatInput {
   std::string previous_response_id;
 };
 
+struct ResponseOutputItem {
+  enum class Kind : uint8_t { Reasoning = 0, Message = 1, FunctionCall = 2 };
+  Kind kind = Kind::Message;
+  std::string id;
+  std::string text;
+  ToolCall tool_call;
+};
+
 struct CanonicalChatOutcome {
   std::string id;
   std::string model;
@@ -54,6 +62,8 @@ struct CanonicalChatOutcome {
   std::string content;
   std::string reasoning;
   std::vector<ToolCall> tool_calls;
+  std::vector<ResponseOutputItem> response_items;  // Optional ordered Responses API output items (`Text A -> Tool -> Text B`)
+  bool parallel_tool_calls = true;                 // When false, emit at most 1 tool call across all protocol formatters
   std::string stop_reason;  // "stop", "length", "stop_sequence", "tool_calls"
   std::string matched_stop_seq;
   int prompt_tokens = 0;
@@ -62,6 +72,9 @@ struct CanonicalChatOutcome {
   double prefill_ms = 0.0;
   double gen_ms = 0.0;
 };
+
+// Enforces `parallel_tool_calls` policy on a list of parsed tool calls (at most 1 when false).
+std::vector<ToolCall> apply_parallel_tool_call_limit(const std::vector<ToolCall>& calls, bool parallel_tool_calls);
 
 // Bounded thread-safe LRU store for OpenAI Responses API `previous_response_id` chaining + `GET/DELETE`.
 struct StoredResponseRecord {
@@ -95,7 +108,11 @@ std::string format_anthropic_message_response(const CanonicalChatOutcome& o);
 
 class AnthropicSseFormatter {
  public:
-  AnthropicSseFormatter(std::string msg_id, std::string model, int input_tokens, int cached_input_tokens);
+  AnthropicSseFormatter(std::string msg_id,
+                        std::string model,
+                        int input_tokens,
+                        int cached_input_tokens,
+                        bool parallel_tool_calls = true);
 
   std::string emit_start();
   std::string emit_thinking_delta(std::string_view delta);
@@ -110,6 +127,8 @@ class AnthropicSseFormatter {
   std::string model_;
   int input_tokens_ = 0;
   int cached_input_tokens_ = 0;
+  bool parallel_tool_calls_ = true;
+  int emitted_tool_calls_ = 0;
   int next_block_idx_ = 0;
   int active_block_idx_ = -1;
   enum class BlockKind : uint8_t { None, Thinking, Text } active_kind_ = BlockKind::None;
@@ -129,13 +148,18 @@ std::string format_openai_response_object(const CanonicalChatOutcome& o);
 
 class ResponsesSseFormatter {
  public:
-  ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_unix);
+  ResponsesSseFormatter(std::string resp_id,
+                        std::string model,
+                        int64_t created_unix,
+                        bool parallel_tool_calls = true);
 
   std::string emit_start();
   std::string emit_reasoning_delta(std::string_view delta);
   std::string emit_text_delta(std::string_view delta);
   std::string emit_tool_call(const ToolCall& tc);
   std::string emit_completed(const CanonicalChatOutcome& final_outcome);
+
+  const std::vector<ResponseOutputItem>& items() const { return items_; }
 
  private:
   std::string close_reasoning_if_open();
@@ -144,15 +168,14 @@ class ResponsesSseFormatter {
   std::string resp_id_;
   std::string model_;
   int64_t created_unix_ = 0;
+  bool parallel_tool_calls_ = true;
   int seq_ = 0;
-  int next_output_idx_ = 0;
+  int next_reasoning_seq_ = 0;
+  int next_message_seq_ = 0;
   int next_tool_call_idx_ = 0;
-  int reasoning_out_idx_ = -1;
-  int message_out_idx_ = -1;
-  std::string reasoning_item_id_;
-  std::string message_item_id_;
-  std::string full_reasoning_;
-  std::string full_text_;
+  int active_reasoning_idx_ = -1;
+  int active_message_idx_ = -1;
+  std::vector<ResponseOutputItem> items_;
   bool started_ = false;
 };
 

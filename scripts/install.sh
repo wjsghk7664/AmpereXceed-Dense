@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AmpereXceed-Dense (`axd`) Linux Installer (x86_64 sm_86 / sm_80 Ampere)
+# AmpereXceed-Dense (`axd`) Linux Installer (x86_64 sm_80 / sm_86 Ampere)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/AmpereXceed-Dense/main/scripts/install.sh | bash
 # Optional env vars:
@@ -20,7 +20,12 @@ fi
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64)
-    ASSET="axd-linux-x86_64-sm86"
+    CANDIDATES=(
+      "axd-linux-x86_64-sm80-sm86"
+      "axd-linux-x86_64-sm80-sm86.tar.gz"
+      "axd-linux-x86_64-sm86"
+      "axd-linux-x86_64-sm86.tar.gz"
+    )
     ;;
   *)
     echo "Error: unsupported CPU architecture '$ARCH' (expected x86_64)." >&2
@@ -37,15 +42,28 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[axd] Downloading ${ASSET} (${VERSION}) from ${REPO}..."
-curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+echo "[axd] Fetching SHA256SUMS.txt (${VERSION}) from ${REPO}..."
 curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
-EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [[ -z "$EXPECTED_SHA" ]]; then
-  echo "Error: could not find ${ASSET} entry in SHA256SUMS.txt" >&2
+ASSET=""
+EXPECTED_SHA=""
+for cand in "${CANDIDATES[@]}"; do
+  sha="$(awk -v f="$cand" '$2 == f || $2 == ("*" f) || $2 == ("./" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+  if [[ -n "$sha" ]]; then
+    ASSET="$cand"
+    EXPECTED_SHA="$sha"
+    break
+  fi
+done
+
+if [[ -z "$ASSET" || -z "$EXPECTED_SHA" ]]; then
+  echo "Error: could not find a matching Linux x86_64 release asset in SHA256SUMS.txt" >&2
+  echo "  checked: ${CANDIDATES[*]}" >&2
   exit 1
 fi
+
+echo "[axd] Downloading ${ASSET} (${VERSION}) from ${REPO}..."
+curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
 
 if command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
@@ -64,8 +82,20 @@ if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
 fi
 echo "[axd] SHA-256 verified (${ACTUAL_SHA:0:16}...)"
 
+BIN_SRC="${TMP_DIR}/${ASSET}"
+if [[ "$ASSET" == *.tar.gz ]]; then
+  EXTRACT_DIR="${TMP_DIR}/extract"
+  mkdir -p "$EXTRACT_DIR"
+  tar -xzf "${TMP_DIR}/${ASSET}" -C "$EXTRACT_DIR"
+  BIN_SRC="$(find "$EXTRACT_DIR" -type f \( -name "axd" -o -name "axd-linux-*" \) | head -n 1)"
+  if [[ -z "$BIN_SRC" ]]; then
+    echo "Error: archive ${ASSET} did not contain an axd binary." >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/axd"
+install -m 0755 "$BIN_SRC" "${INSTALL_DIR}/axd"
 
 echo "[axd] Installed to ${INSTALL_DIR}/axd"
 "${INSTALL_DIR}/axd" --version || true

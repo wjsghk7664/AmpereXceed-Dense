@@ -180,6 +180,10 @@ class ContinuousBatchScheduler {
   std::vector<SlotSnapshot> snapshot_slots() const;
   SchedulerMetrics snapshot_metrics() const;
 
+  // Health state: returns false if the worker thread caught an unrecoverable fatal exception.
+  bool is_healthy() const { return !fatal_error_.load(std::memory_order_acquire); }
+  std::string fatal_error() const;
+
   // Stops the worker thread cleanly (called automatically by destructor).
   void stop();
 
@@ -224,6 +228,7 @@ class ContinuousBatchScheduler {
   };
 
   void worker_loop();
+  void handle_fatal_exception(const std::string& msg);
   void run_single_slot_fast(PendingJob& job);
   void admit_pending_jobs(bool hold_slot0_for_embedding);
   void process_embeddings_if_ready();
@@ -281,6 +286,8 @@ class ContinuousBatchScheduler {
   mutable std::mutex snap_mu_;
   std::vector<SlotSnapshot> cached_slots_;
   SchedulerMetrics metrics_;
+  std::atomic<bool> fatal_error_{false};
+  std::string fatal_error_msg_;
 
   std::thread worker_;
 };

@@ -22,6 +22,7 @@ struct DiscoveredBundle {
   std::string id;                   // Clean model ID (alias / stem / repo name)
   std::string display_name;         // Human-friendly label
   std::filesystem::path main_path;  // Primary GGUF (shard 1 for split GGUF) or official FITQ 1.0 `.fitq`
+  std::vector<std::filesystem::path> shard_paths;  // Exact verified shard paths (`1..num_shards`), or `{main_path}`
   std::filesystem::path drafter_path;
   std::filesystem::path mmproj_path;
   uint64_t main_bytes = 0;
@@ -37,7 +38,8 @@ struct HfRepoSpec {
   bool valid = false;
   std::string org;
   std::string repo;
-  std::string filter;  // Optional `:tag` / quant / filename filter (e.g. `FITQ` or `Q4_K_M`)
+  std::string revision;  // Optional `@revision` / `@tag` / `@sha` (empty -> default branch)
+  std::string filter;    // Optional `:tag` / quant / filename filter (e.g. `FITQ` or `Q4_K_M`)
 
   std::string repo_id() const { return org + "/" + repo; }
   std::string cache_slug() const { return org + "__" + repo; }
@@ -101,10 +103,51 @@ void commit_staged_files_atomic(
     const std::vector<std::filesystem::path>& removals = {});
 
 // Expands any selected split GGUF shard filename (`*-NNNNN-of-MMMMM.gguf`) to the full `1..MMMMM`
-// shard group from `all_repo_files`, validating shard completeness (`1..MMMMM` all present).
+// shard group from `all_repo_files`, validating shard completeness (`1..MMMMM` all present) and
+// rejecting duplicate shard indices (e.g. `.gguf` + `.GGUF`).
 std::vector<std::string> expand_and_validate_split_selection(
     const std::vector<std::string>& all_repo_files,
     const std::vector<std::string>& initial_selected);
+
+struct SplitAuditResult {
+  bool has_duplicate_shard = false;
+  bool has_incomplete_group = false;
+  std::vector<std::string> duplicate_groups;
+  std::vector<std::string> incomplete_groups;
+};
+
+// Audits split GGUF filenames for duplicate shard indices (e.g. `m-00002-of-00002.gguf` + `.GGUF`)
+// and missing/out-of-range shard indices.
+SplitAuditResult audit_split_filenames(const std::vector<std::string>& filenames);
+
+// For HuggingFace repos where a `.fitq` weight file is selected, ensures `tokenizer.json` exists in
+// the same pinned revision tree and returns all companion metadata filenames to download atomically.
+// Throws if `has_selected_fitq` is true and `tokenizer.json` is absent.
+std::vector<std::string> select_fitq_required_companions(
+    const std::vector<std::string>& all_repo_files,
+    bool has_selected_fitq,
+    std::string_view repo_id,
+    std::string_view revision = "");
+
+// Builds the HuggingFace model metadata API URL honoring an optional `@revision` / `@tag` / `@sha`.
+std::string build_hf_metadata_url(const HfRepoSpec& spec);
+
+// Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`.
+// When `requested_rev` is empty, succeeds unconditionally. When non-empty, requires every weight shard
+// (and `tokenizer.json` for FITQ bundles) to have a `.axd_rev` (or `.vx_rev`) sidecar matching `requested_rev`.
+void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
+                                      const DiscoveredBundle& bundle,
+                                      std::string_view requested_rev);
+
+// Resolves the startup default model's catalog ID in Router Mode (`--models-dir`):
+// 1) Matches `primary_bundle.main_path` against `catalog` by OS canonical path FIRST, reusing its
+//    existing catalog ID (unless `explicit_alias` is provided and does not collide with another file).
+// 2) If outside `catalog`, rejects collisions against a different canonical file in `catalog` instead
+//    of silently overwriting that catalog entry.
+std::string resolve_router_primary_model_id(const std::vector<DiscoveredBundle>& catalog,
+                                            const DiscoveredBundle& primary_bundle,
+                                            std::string_view explicit_alias,
+                                            bool* out_already_in_catalog = nullptr);
 
 // Resolves the expected 64-hex SHA-256 from `SHA256SUMS.txt` and HuggingFace Git LFS `lfs.oid`.
 // Throws immediately if both sources are present and disagree (preventing mixed-revision reuse).

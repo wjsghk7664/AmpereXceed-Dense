@@ -69,6 +69,30 @@ bool is_safe_hf_component(std::string_view s) {
   return true;
 }
 
+bool is_safe_hf_revision(std::string_view s) {
+  if (s.empty() || s.size() > 128) return false;
+  if (s == "." || s == ".." || s.front() == '-' || s.front() == '.' || s.front() == '/' || s.back() == '/') {
+    return false;
+  }
+  if (s.find("..") != std::string_view::npos || s.find("//") != std::string_view::npos) return false;
+  for (char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+std::string url_encode_hf_revision(std::string_view rev) {
+  std::string out;
+  out.reserve(rev.size() + 8);
+  for (char c : rev) {
+    if (c == '/') out += "%2F";
+    else out.push_back(c);
+  }
+  return out;
+}
+
 bool is_safe_remote_filename(std::string_view s) {
   if (s.empty() || s.size() > 260) return false;
   if (s.front() == '/' || s.front() == '\\' || s.front() == '-') return false;
@@ -417,16 +441,133 @@ std::string dir_label_for_model_id(const fs::path& dir) {
   return fn;
 }
 
+bool is_symlink_or_reparse(const fs::path& p) {
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(p, ec);
+  if (!ec && st.type() == fs::file_type::symlink) {
+    return true;
+  }
+#if defined(_WIN32)
+  const DWORD attr = GetFileAttributesW(p.c_str());
+  if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+std::string norm_path_component(const fs::path& comp) {
+  std::string s = vx::platform::path_to_utf8(comp);
+#if defined(_WIN32)
+  return to_lower_ascii(s);
+#else
+  return s;
+#endif
+}
+
+bool is_canonical_path_inside_root(const fs::path& raw_canon_path,
+                                   const fs::path& raw_canon_root,
+                                   bool allow_equal) {
+  const fs::path cp = strip_trailing_separators(raw_canon_path);
+  const fs::path cr = strip_trailing_separators(raw_canon_root);
+  if (cp.empty() || cr.empty()) return false;
+  auto it_p = cp.begin();
+  auto it_r = cr.begin();
+  for (; it_r != cr.end(); ++it_r, ++it_p) {
+    if (it_p == cp.end()) return false;
+    if (norm_path_component(*it_p) != norm_path_component(*it_r)) return false;
+  }
+  if (it_p == cp.end()) return allow_equal;
+  return true;
+}
+
+bool is_safe_inside_canonical_root(const fs::path& raw_target,
+                                   const fs::path& raw_canon_root,
+                                   bool check_self_symlink,
+                                   bool allow_equal_to_root) {
+  const fs::path target = strip_trailing_separators(raw_target);
+  const fs::path canon_root = strip_trailing_separators(raw_canon_root);
+  if (target.empty() || canon_root.empty()) return false;
+
+  // Walk every ancestor component from `target` (or `target.parent_path()`) up to `canon_root`,
+  // rejecting ANY symlink or Windows directory junction along the path!
+  fs::path walk = check_self_symlink ? target : target.parent_path();
+  walk = strip_trailing_separators(walk);
+  if (walk.empty()) return false;
+
+  bool reached_root = false;
+  fs::path cur = walk;
+  for (int depth = 0; depth < 256; ++depth) {
+    if (norm_path_component(cur) == norm_path_component(canon_root) && cur == canon_root) {
+      reached_root = true;
+      break;
+    }
+    if (is_symlink_or_reparse(cur)) return false;
+    if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+    cur = strip_trailing_separators(cur.parent_path());
+  }
+  if (!reached_root) {
+    // Also allow case-equivalent canonical root match when every intermediate component was non-symlink.
+    std::error_code eec;
+    cur = walk;
+    for (int depth = 0; depth < 256; ++depth) {
+      if (!is_symlink_or_reparse(cur) && fs::equivalent(cur, canon_root, eec) && !eec) {
+        reached_root = true;
+        break;
+      }
+      if (is_symlink_or_reparse(cur)) return false;
+      if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+      cur = strip_trailing_separators(cur.parent_path());
+    }
+  }
+  if (!reached_root) return false;
+
+  // Canonicalize the parent directory (or target itself when checking a directory) and verify
+  // strict path-component containment inside `canon_root` (NEVER naive string prefix matching!).
+  std::error_code ec;
+  fs::path dir_to_check = target.parent_path();
+  if (check_self_symlink) {
+    const fs::file_status st = fs::symlink_status(target, ec);
+    if (!ec && st.type() == fs::file_type::directory) {
+      dir_to_check = target;
+    }
+  }
+  const fs::path canon_dir = fs::canonical(dir_to_check, ec);
+  if (ec || canon_dir.empty()) return false;
+  return is_canonical_path_inside_root(canon_dir, canon_root, allow_equal_to_root);
+}
+
+bool dir_tree_contains_symlink_or_reparse(const fs::path& dir, int max_depth = 16) {
+  if (max_depth < 0 || is_symlink_or_reparse(dir)) return true;
+  std::error_code ec;
+  for (const auto& ent : fs::directory_iterator(dir, ec)) {
+    if (ec) return true;
+    const fs::path p = ent.path();
+    if (is_symlink_or_reparse(p)) return true;
+    std::error_code st_ec;
+    const fs::file_status st = fs::symlink_status(p, st_ec);
+    if (st_ec) return true;
+    if (st.type() == fs::file_type::directory) {
+      if (dir_tree_contains_symlink_or_reparse(p, max_depth - 1)) return true;
+    }
+  }
+  return false;
+}
+
 bool is_direct_child_of_canonical_root(const fs::path& child, const fs::path& canon_root) {
   const fs::path c = strip_trailing_separators(child);
   const fs::path r = strip_trailing_separators(canon_root);
   if (c.empty() || r.empty()) return false;
+  if (is_symlink_or_reparse(c)) return false;
   std::error_code ec;
   if (fs::equivalent(c, r, ec) && !ec) return false;
   if (!c.has_parent_path()) return false;
   ec.clear();
-  if (fs::equivalent(c.parent_path(), r, ec) && !ec) return true;
-  return c.parent_path() == r;
+  if (fs::equivalent(c.parent_path(), r, ec) && !ec) {
+    const fs::path canon_c = fs::canonical(c, ec);
+    return !ec && is_canonical_path_inside_root(canon_c, r, /*allow_equal=*/false);
+  }
+  return false;
 }
 
 std::string fitq_display_id(const fs::path& p) {
@@ -441,6 +582,7 @@ std::string fitq_display_id(const fs::path& p) {
 
 struct ScannedModelEntry {
   fs::path path;  // Primary shard path (shard 1 for split GGUF) or `.fitq` path
+  std::vector<fs::path> shard_paths;  // Exact verified shard paths `1..num_shards` (or `{path}`)
   std::string base_name;
   GgufRole role = GgufRole::Unknown;
   std::string arch;
@@ -539,9 +681,8 @@ std::vector<ScannedModelEntry> scan_model_entries_from_paths(const std::vector<f
   std::error_code ec;
 
   struct SplitGroup {
-    fs::path shard1_path;
-    uint64_t total_bytes = 0;
-    std::set<int> seen_shards;
+    std::map<int, std::vector<fs::path>> shards_by_index;
+    bool has_duplicate_shard = false;
     bool inconsistent = false;
   };
   // Key split groups by `(base_stem, shard_total)` so coexisting V1 (e.g. 2 shards) and V2 (e.g. 3 shards)
@@ -560,16 +701,18 @@ std::vector<ScannedModelEntry> scan_model_entries_from_paths(const std::vector<f
     }
     if (low.size() < 6 || !low.ends_with(".gguf")) continue;
     const SplitNameInfo si = parse_split_gguf_name(fn);
-    const uint64_t fsz = fs::file_size(p, ec);
     if (si.is_split) {
       auto& g = split_groups[{si.base_stem, si.shard_total}];
       if (si.shard_no < 1 || si.shard_no > si.shard_total) {
         g.inconsistent = true;
       } else {
-        g.seen_shards.insert(si.shard_no);
+        auto& vec = g.shards_by_index[si.shard_no];
+        vec.push_back(p);
+        if (vec.size() > 1) {
+          g.has_duplicate_shard = true;
+          g.inconsistent = true;
+        }
       }
-      g.total_bytes += fsz;
-      if (si.shard_no == 1) g.shard1_path = p;
     } else {
       single_ggufs.push_back(p);
     }
@@ -579,6 +722,7 @@ std::vector<ScannedModelEntry> scan_model_entries_from_paths(const std::vector<f
   for (const auto& p : fitq_files) {
     ScannedModelEntry e;
     e.path = p;
+    e.shard_paths = {p};
     e.base_name = fitq_display_id(p);
     e.total_bytes = fs::file_size(p, ec);
     e.num_shards = 1;
@@ -593,6 +737,7 @@ std::vector<ScannedModelEntry> scan_model_entries_from_paths(const std::vector<f
   for (const auto& p : single_ggufs) {
     ScannedModelEntry e;
     e.path = p;
+    e.shard_paths = {p};
     e.base_name = vx::platform::path_to_utf8(p.stem());
     e.total_bytes = fs::file_size(p, ec);
     e.num_shards = 1;
@@ -605,20 +750,28 @@ std::vector<ScannedModelEntry> scan_model_entries_from_paths(const std::vector<f
 
   for (const auto& [key, g] : split_groups) {
     const auto& [stem, shard_total] = key;
-    // Reject incomplete or inconsistent split GGUF groups (must have exact shards `1..shard_total` on disk!).
-    if (g.inconsistent || shard_total < 1 || g.shard1_path.empty()) continue;
-    if (static_cast<int>(g.seen_shards.size()) != shard_total ||
-        *g.seen_shards.begin() != 1 || *g.seen_shards.rbegin() != shard_total) {
+    // Reject incomplete, inconsistent, or duplicate-shard split GGUF groups
+    // (must have EXACTLY 1 file per index `1..shard_total` on disk!).
+    if (g.inconsistent || g.has_duplicate_shard || shard_total < 1) continue;
+    if (static_cast<int>(g.shards_by_index.size()) != shard_total ||
+        g.shards_by_index.begin()->first != 1 || g.shards_by_index.rbegin()->first != shard_total) {
       continue;
     }
     ScannedModelEntry e;
-    e.path = g.shard1_path;
+    e.shard_paths.reserve(static_cast<size_t>(shard_total));
+    uint64_t sum_bytes = 0;
+    for (int s = 1; s <= shard_total; ++s) {
+      const fs::path& sp = g.shards_by_index.at(s).front();
+      e.shard_paths.push_back(sp);
+      sum_bytes += fs::file_size(sp, ec);
+    }
+    e.path = e.shard_paths.front();
     e.base_name = stem;
-    e.total_bytes = g.total_bytes;
+    e.total_bytes = sum_bytes;
     e.num_shards = shard_total;
     e.is_split = true;
     e.is_fitq = false;
-    e.role = classify_gguf_role(g.shard1_path, &e.arch, &e.quant_hint);
+    e.role = classify_gguf_role(e.path, &e.arch, &e.quant_hint);
     populate_model_compat_metadata(e);
     out.push_back(std::move(e));
   }
@@ -656,10 +809,17 @@ bool is_companion_compatible(const ScannedModelEntry& comp,
     score += 50;
   }
   if (comp.role == GgufRole::VisionMmproj) {
-    // Only Gemma 4 and Muse-Glimmer vision encoders are supported in axd; never cross-attach to Llama/Qwen/etc.
-    if (!main_e.norm_family.empty() && main_e.norm_family != "gemma4" && main_e.norm_family != "muse_glimmer") {
+    // Strictly align with VisionEncoder supported architectures (`gemma4_vision` and `muse_glimmer_vision`).
+    // Never auto-attach generic `clip` or other unsupported vision projectors (would fail at load time).
+    const std::string comp_arch = to_lower_ascii(comp.arch);
+    if (comp_arch != "gemma4_vision" && comp_arch != "muse_glimmer_vision") {
       return false;
     }
+    const std::string expected_main = (comp_arch == "gemma4_vision") ? "gemma4" : "muse_glimmer";
+    if (!main_e.norm_family.empty() && main_e.norm_family != expected_main) {
+      return false;
+    }
+    score += 50;
     if (comp.text_hidden_size > 0 && main_e.n_embd > 0) {
       if (comp.text_hidden_size != main_e.n_embd) return false;
       score += 100;
@@ -876,15 +1036,28 @@ HfRepoSpec parse_hf_spec(std::string_view raw, bool allow_bare) {
     if (fs::exists(vx::platform::utf8_path(s), ec)) return out;
   }
 
-  // Strip trailing slash / query / `/tree/main` if pasted from browser URL.
+  // Strip trailing slash / query; capture `/tree/<revision>` if pasted from browser URL.
   while (!s.empty() && s.back() == '/') s.pop_back();
   if (const size_t q = s.find('?'); q != std::string::npos) s.resize(q);
-  if (const size_t t = s.find("/tree/"); t != std::string::npos) s.resize(t);
+  std::string url_revision;
+  if (const size_t t = s.find("/tree/"); t != std::string::npos) {
+    url_revision = s.substr(t + 6);
+    while (!url_revision.empty() && url_revision.back() == '/') url_revision.pop_back();
+    s.resize(t);
+    if (!url_revision.empty() && !is_safe_hf_revision(url_revision)) return out;
+  }
 
   std::string filter;
   if (const size_t colon = s.find(':'); colon != std::string::npos) {
     filter = s.substr(colon + 1);
     s.resize(colon);
+  }
+  std::string revision = url_revision;
+  if (const size_t at = s.find('@'); at != std::string::npos) {
+    if (!revision.empty()) return out;  // Ambiguous `/tree/<rev>` + `@<rev>`
+    revision = s.substr(at + 1);
+    s.resize(at);
+    if (!is_safe_hf_revision(revision)) return out;
   }
   const size_t slash = s.find('/');
   if (slash == std::string::npos || s.find('/', slash + 1) != std::string::npos) {
@@ -898,6 +1071,7 @@ HfRepoSpec parse_hf_spec(std::string_view raw, bool allow_bare) {
   out.valid = true;
   out.org = org;
   out.repo = repo;
+  out.revision = revision;
   out.filter = filter;
   return out;
 }
@@ -1004,6 +1178,7 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     const bool is_fitq = to_lower_ascii(fn).ends_with(".fitq");
     const SplitNameInfo si = is_fitq ? SplitNameInfo{} : parse_split_gguf_name(fn);
     b.main_path = path_or_dir;
+    b.shard_paths = {path_or_dir};
     b.id = is_fitq ? fitq_display_id(path_or_dir)
                    : (si.is_split ? si.base_stem : vx::platform::path_to_utf8(path_or_dir.stem()));
     b.display_name = b.id;
@@ -1013,6 +1188,7 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     (void)classify_gguf_role(path_or_dir, &b.family, &b.quant_hint);
     ScannedModelEntry self_entry{};
     self_entry.path = path_or_dir;
+    self_entry.shard_paths = {path_or_dir};
     self_entry.base_name = b.id;
     self_entry.role = GgufRole::MainModel;
     self_entry.arch = b.family;
@@ -1023,9 +1199,11 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     self_entry.is_fitq = is_fitq;
     populate_model_compat_metadata(self_entry);
     for (const auto& s : siblings) {
-      if (s.base_name == b.id && s.role == GgufRole::MainModel) {
+      if (s.base_name == b.id && s.role == GgufRole::MainModel &&
+          (!si.is_split || (s.is_split && s.num_shards == si.shard_total))) {
         b.main_bytes = s.total_bytes;
         b.num_shards = s.num_shards;
+        if (!s.shard_paths.empty()) b.shard_paths = s.shard_paths;
         self_entry = s;
         break;
       }
@@ -1073,6 +1251,7 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
                vx::platform::path_to_utf8(path_or_dir));
     }
     b.main_path = main_ent->path;
+    b.shard_paths = main_ent->shard_paths.empty() ? std::vector<fs::path>{main_ent->path} : main_ent->shard_paths;
     b.id = main_ent->base_name;
     b.display_name = main_ent->base_name;
     b.main_bytes = main_ent->total_bytes;
@@ -1135,6 +1314,7 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
 
       DiscoveredBundle b{};
       b.main_path = e.path;
+      b.shard_paths = e.shard_paths.empty() ? std::vector<fs::path>{e.path} : e.shard_paths;
       b.main_bytes = e.total_bytes;
       b.num_shards = e.num_shards;
       b.family = e.arch;
@@ -1145,11 +1325,15 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
       const std::string raw_stem = vx::platform::path_to_utf8(e.path.stem());
       const std::string raw_filename = vx::platform::path_to_utf8(e.path.filename());
       const bool dup_ext_single = (!e.is_split && single_stem_counts[raw_stem] > 1);
-      std::string intrinsic_name = raw_stem;
-      if (e.is_fitq && to_lower_ascii(raw_filename) == "model.fitq" && !is_root_dir && !parent_name.empty()) {
-        intrinsic_name = (parent_name.find("__") != std::string::npos) ? (parent_name + "/" + raw_stem) : parent_name;
-      } else if (dup_ext_single) {
-        intrinsic_name = (!is_root_dir && !parent_name.empty()) ? (parent_name + "/" + raw_filename) : raw_filename;
+      // Stable canonical ID invariant (P0-2):
+      // - Root-level models keep bare `<stem>` (or `<filename>` when dup-ext in root).
+      // - Subdirectory models ALWAYS get a stable `<subdir>/<stem>` (or `<subdir>/<filename>` when dup-ext)
+      //   even when only 1 subdir model exists, so adding `a__repo/m.gguf` or root `m.gguf` NEVER shifts
+      //   or hijacks `b__repo/m`'s canonical ID!
+      const std::string base_token = dup_ext_single ? raw_filename : raw_stem;
+      std::string intrinsic_name = base_token;
+      if (!is_root_dir && !parent_name.empty()) {
+        intrinsic_name = parent_name + "/" + base_token;
       }
 
       std::string id = intrinsic_name;
@@ -1173,7 +1357,11 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
           used_ids.insert(parent_name + "/" + raw_filename);
         }
         if (dup_ext_single) {
-          used_ids.insert(raw_stem);
+          if (is_root_dir) {
+            used_ids.insert(raw_stem);
+          } else if (!parent_name.empty()) {
+            used_ids.insert(parent_name + "/" + raw_stem);
+          }
         }
       }
       b.id = id;
@@ -1385,6 +1573,57 @@ void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>
   }
 }
 
+SplitAuditResult audit_split_filenames(const std::vector<std::string>& filenames) {
+  SplitAuditResult res{};
+  std::map<std::pair<std::string, int>, std::map<int, std::vector<std::string>>> groups;
+  std::set<std::pair<std::string, int>> out_of_range_groups;
+  for (const auto& fn : filenames) {
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (!si.is_split) continue;
+    const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+    if (si.shard_no < 1 || si.shard_no > si.shard_total) {
+      out_of_range_groups.insert(gk);
+      continue;
+    }
+    groups[gk][si.shard_no].push_back(fn);
+  }
+  for (const auto& [gk, by_idx] : groups) {
+    const auto& [stem, total] = gk;
+    bool dup = false;
+    for (const auto& [idx, vec] : by_idx) {
+      (void)idx;
+      if (vec.size() > 1) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      res.has_duplicate_shard = true;
+      res.duplicate_groups.push_back(stem);
+    }
+    bool inc = (out_of_range_groups.count(gk) > 0) || (static_cast<int>(by_idx.size()) != total);
+    if (!inc) {
+      for (int s = 1; s <= total; ++s) {
+        if (by_idx.count(s) == 0) {
+          inc = true;
+          break;
+        }
+      }
+    }
+    if (inc) {
+      res.has_incomplete_group = true;
+      res.incomplete_groups.push_back(stem);
+    }
+  }
+  for (const auto& gk : out_of_range_groups) {
+    if (groups.count(gk) == 0) {
+      res.has_incomplete_group = true;
+      res.incomplete_groups.push_back(gk.first);
+    }
+  }
+  return res;
+}
+
 std::vector<std::string> expand_and_validate_split_selection(
     const std::vector<std::string>& all_repo_files,
     const std::vector<std::string>& initial_selected) {
@@ -1395,13 +1634,17 @@ std::vector<std::string> expand_and_validate_split_selection(
     if (si.is_split) wanted_groups.insert({si.base_stem, si.shard_total});
   }
   if (!wanted_groups.empty()) {
-    std::map<std::pair<std::string, int>, std::set<int>> groups;
+    std::map<std::pair<std::string, int>, std::map<int, std::vector<std::string>>> groups;
     for (const auto& fn : all_repo_files) {
       const SplitNameInfo si = parse_split_gguf_name(fn);
       const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
       if (!si.is_split || wanted_groups.count(gk) == 0) continue;
+      if (si.shard_no < 1 || si.shard_no > si.shard_total) {
+        vx::fail("axd pull: split GGUF '{}' has invalid shard index {:05d}-of-{:05d}",
+                 si.base_stem, si.shard_no, si.shard_total);
+      }
       result_set.insert(fn);
-      groups[gk].insert(si.shard_no);
+      groups[gk][si.shard_no].push_back(fn);
     }
     for (const auto& gk : wanted_groups) {
       const auto& [stem, shard_total] = gk;
@@ -1410,9 +1653,14 @@ std::vector<std::string> expand_and_validate_split_selection(
         vx::fail("axd pull: split GGUF group '{}' ({} shards) has no valid shards", stem, shard_total);
       }
       for (int s = 1; s <= shard_total; ++s) {
-        if (it->second.count(s) == 0) {
+        const auto sit = it->second.find(s);
+        if (sit == it->second.end() || sit->second.empty()) {
           vx::fail("axd pull: split GGUF '{}' is incomplete in repository (missing shard {:05d}-of-{:05d})",
                    stem, s, shard_total);
+        }
+        if (sit->second.size() > 1) {
+          vx::fail("axd pull: split GGUF '{}' has duplicate shard index {:05d}-of-{:05d} ({} files); refusing ambiguous split group",
+                   stem, s, shard_total, sit->second.size());
         }
       }
     }
@@ -1423,6 +1671,174 @@ std::vector<std::string> expand_and_validate_split_selection(
     if (result_set.count(fn) > 0) out.push_back(fn);
   }
   return out;
+}
+
+std::vector<std::string> select_fitq_required_companions(
+    const std::vector<std::string>& all_repo_files,
+    bool has_selected_fitq,
+    std::string_view repo_id,
+    std::string_view revision) {
+  if (!has_selected_fitq) return {};
+  std::vector<std::string> comps;
+  bool has_tokenizer_json = false;
+  for (const auto& fn : all_repo_files) {
+    const std::string low = to_lower_ascii(fn);
+    if (!is_fitq_companion_filename(low)) continue;
+    if (low == "tokenizer.json") has_tokenizer_json = true;
+    comps.push_back(fn);
+  }
+  if (!has_tokenizer_json) {
+    vx::fail("axd pull: FITQ repository '{}' (revision '{}') is missing required 'tokenizer.json'",
+             repo_id, revision.empty() ? "main" : revision);
+  }
+  return comps;
+}
+
+std::string build_hf_metadata_url(const HfRepoSpec& spec) {
+  if (!spec.valid) vx::fail("build_hf_metadata_url: invalid HuggingFace repo spec");
+  std::string url = "https://huggingface.co/api/models/" + spec.repo_id();
+  if (!spec.revision.empty()) {
+    url += "/revision/" + url_encode_hf_revision(spec.revision);
+  }
+  return url;
+}
+
+namespace {
+
+bool sidecar_matches_requested_rev(std::string_view sidecar_line,
+                                   uint64_t actual_file_size,
+                                   std::string_view requested_rev) {
+  const std::string s = trim_ws(sidecar_line);
+  if (s.empty() || requested_rev.empty()) return false;
+  std::vector<std::string> parts;
+  size_t pos = 0;
+  while (pos <= s.size()) {
+    const size_t sep = s.find('|', pos);
+    if (sep == std::string::npos) {
+      parts.push_back(s.substr(pos));
+      break;
+    }
+    parts.push_back(s.substr(pos, sep - pos));
+    pos = sep + 1;
+  }
+  if (parts.empty() || parts[0].empty()) return false;
+  // Verify stored size when field 2 is present and non-zero.
+  if (parts.size() >= 3 && !parts[2].empty()) {
+    try {
+      const uint64_t expected_sz = std::stoull(parts[2]);
+      if (expected_sz > 0 && actual_file_size != expected_sz) return false;
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+  const std::string req_low = to_lower_ascii(requested_rev);
+  const std::string sha_low = to_lower_ascii(parts[0]);
+  if (sha_low == req_low) return true;
+  if (parts.size() >= 4 && !parts[3].empty()) {
+    size_t tpos = 0;
+    const std::string& tags = parts[3];
+    while (tpos <= tags.size()) {
+      const size_t c = tags.find(',', tpos);
+      const std::string tok = (c == std::string::npos) ? tags.substr(tpos) : tags.substr(tpos, c - tpos);
+      if (tok == requested_rev) return true;
+      if (c == std::string::npos) break;
+      tpos = c + 1;
+    }
+  }
+  return false;
+}
+
+bool same_canonical_file_path(const fs::path& a, const fs::path& b) {
+  std::error_code ec;
+  if (fs::equivalent(a, b, ec) && !ec) return true;
+  const fs::path ca = fs::weakly_canonical(a, ec);
+  std::error_code ec2;
+  const fs::path cb = fs::weakly_canonical(b, ec2);
+  if (!ec && !ec2) return norm_path_component(ca) == norm_path_component(cb);
+  return norm_path_component(a) == norm_path_component(b);
+}
+
+}  // namespace
+
+void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
+                                      const DiscoveredBundle& bundle,
+                                      std::string_view requested_rev) {
+  std::error_code ec;
+  const bool is_fitq = to_lower_ascii(vx::platform::path_to_utf8(bundle.main_path.filename())).ends_with(".fitq");
+  if (is_fitq) {
+    const fs::path tok_p = repo_dir / "tokenizer.json";
+    if (!fs::is_regular_file(tok_p, ec) || fs::file_size(tok_p, ec) == 0) {
+      vx::fail("axd pull: offline cached FITQ bundle in '{}' is missing 'tokenizer.json'",
+               vx::platform::path_to_utf8(repo_dir));
+    }
+  }
+  if (requested_rev.empty()) return;
+
+  std::vector<fs::path> required_files = bundle.shard_paths;
+  if (required_files.empty() && !bundle.main_path.empty()) {
+    required_files.push_back(bundle.main_path);
+  }
+  if (is_fitq) {
+    required_files.push_back(repo_dir / "tokenizer.json");
+  }
+  for (const auto& fp : required_files) {
+    if (!fs::is_regular_file(fp, ec)) {
+      vx::fail("axd pull: offline cached file '{}' is missing for requested revision '@{}'",
+               vx::platform::path_to_utf8(fp), requested_rev);
+    }
+    const uint64_t fsz = fs::file_size(fp, ec);
+    auto read_rev_file = [&](const char* suffix) -> std::string {
+      fs::path mp = fp;
+      mp += suffix;
+      std::error_code rec;
+      if (!fs::is_regular_file(mp, rec)) return {};
+      std::ifstream f(mp);
+      std::string line;
+      std::getline(f, line);
+      return trim_ws(line);
+    };
+    const std::string axd_tok = read_rev_file(".axd_rev");
+    const std::string vx_tok = axd_tok.empty() ? read_rev_file(".vx_rev") : std::string();
+    const std::string& tok = !axd_tok.empty() ? axd_tok : vx_tok;
+    if (!sidecar_matches_requested_rev(tok, fsz, requested_rev)) {
+      vx::fail("axd pull: offline cache in '{}' does not match requested revision '@{}' (file '{}' provenance mismatch or missing)",
+               vx::platform::path_to_utf8(repo_dir), requested_rev, vx::platform::path_to_utf8(fp.filename()));
+    }
+  }
+}
+
+std::string resolve_router_primary_model_id(const std::vector<DiscoveredBundle>& catalog,
+                                            const DiscoveredBundle& primary_bundle,
+                                            std::string_view explicit_alias,
+                                            bool* out_already_in_catalog) {
+  if (out_already_in_catalog) *out_already_in_catalog = false;
+  // Step 1: Match by OS canonical file path FIRST so `--models-dir` entries keep their catalog ID (e.g. `b/m`).
+  for (size_t i = 0; i < catalog.size(); ++i) {
+    if (same_canonical_file_path(catalog[i].main_path, primary_bundle.main_path)) {
+      if (out_already_in_catalog) *out_already_in_catalog = true;
+      if (explicit_alias.empty()) {
+        return catalog[i].id;
+      }
+      for (size_t j = 0; j < catalog.size(); ++j) {
+        if (j != i && catalog[j].id == explicit_alias) {
+          vx::fail("axd serve: --alias '{}' conflicts with catalog model '{}' ('{}')",
+                   explicit_alias, catalog[j].id, vx::platform::path_to_utf8(catalog[j].main_path));
+        }
+      }
+      return std::string(explicit_alias);
+    }
+  }
+  // Step 2: Primary model is outside `--models-dir` — NEVER silently overwrite a different catalog model's ID!
+  const std::string desired_id = !explicit_alias.empty() ? std::string(explicit_alias) : primary_bundle.id;
+  for (const auto& c : catalog) {
+    if (c.id == desired_id) {
+      vx::fail("axd serve: default model ID '{}' ('{}') conflicts with catalog model '{}' ('{}'); "
+               "pass --alias <unique-name> to disambiguate",
+               desired_id, vx::platform::path_to_utf8(primary_bundle.main_path),
+               c.id, vx::platform::path_to_utf8(c.main_path));
+    }
+  }
+  return desired_id;
 }
 
 namespace {
@@ -1456,6 +1872,7 @@ DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
   b.id = main_e->base_name;
   b.display_name = main_e->base_name;
   b.main_path = main_e->path;
+  b.shard_paths = main_e->shard_paths.empty() ? std::vector<fs::path>{main_e->path} : main_e->shard_paths;
   b.main_bytes = main_e->total_bytes;
   b.num_shards = main_e->num_shards;
   b.family = main_e->arch;
@@ -1515,12 +1932,28 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     return run_curl_process(args, auth_cfg, &out_body, /*inherit_stderr=*/false);
   };
 
+  auto try_offline_fallback = [&]() -> std::pair<bool, DiscoveredBundle> {
+    if (!fs::is_directory(repo_dir, ec)) return {false, {}};
+    const auto existing = scan_model_entries_in_dir(repo_dir);
+    if (existing.empty()) return {false, {}};
+    DiscoveredBundle cached = discover_model_bundle(repo_dir, 0, spec.filter);
+    validate_offline_cached_revision(repo_dir, cached, spec.revision);
+    if (!opts.quiet) {
+      std::fprintf(stderr, "[HUB] Offline fallback: using cached bundle in '%s'%s%s\n",
+                   vx::platform::path_to_utf8(repo_dir).c_str(),
+                   spec.revision.empty() ? "" : " @",
+                   spec.revision.c_str());
+    }
+    return {true, std::move(cached)};
+  };
+
   // Pin an immutable Git commit SHA (`revision`) before listing or fetching ANY shard so all shards of a
   // split model come from the EXACT same immutable revision and cannot mix across concurrent upstream pushes!
+  // Honor explicit `@revision` / `@tag` via `/api/models/<repo>/revision/<rev>` and NEVER silently fall back to `main`.
   std::string pinned_rev = "main";
   bool has_immutable_rev = false;
   {
-    const std::string meta_url = "https://huggingface.co/api/models/" + spec.repo_id();
+    const std::string meta_url = build_hf_metadata_url(spec);
     std::string meta_json;
     const int mrc = run_hf_get(meta_url, meta_json);
     if (mrc == 0 && !meta_json.empty()) {
@@ -1535,23 +1968,23 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       } catch (const std::exception&) {
       }
     }
+    if (!spec.revision.empty() && !has_immutable_rev) {
+      if (mrc != 0) {
+        auto [ok_off, cached] = try_offline_fallback();
+        if (ok_off) return cached;
+      }
+      vx::fail("axd pull: failed resolving requested revision '@{}' from '{}' (curl rc={})",
+               spec.revision, meta_url, mrc);
+    }
   }
 
   const std::string api_url = "https://huggingface.co/api/models/" + spec.repo_id() + "/tree/" + pinned_rev;
   std::string api_json;
   const int rc = run_hf_get(api_url, api_json);
   if (rc != 0 || api_json.empty()) {
-    // Read-only safe offline fallback: if repo is already cached locally with complete shards, serve without writing!
-    if (fs::is_directory(repo_dir, ec)) {
-      const auto existing = scan_model_entries_in_dir(repo_dir);
-      if (!existing.empty()) {
-        if (!opts.quiet) {
-          std::fprintf(stderr, "[HUB] Offline fallback: using cached bundle in '%s'\n",
-                       vx::platform::path_to_utf8(repo_dir).c_str());
-        }
-        return discover_model_bundle(repo_dir, 0, spec.filter);
-      }
-    }
+    // Read-only safe offline fallback: if repo is already cached locally with complete shards & matching revision!
+    auto [ok_off, cached] = try_offline_fallback();
+    if (ok_off) return cached;
     vx::fail("axd pull: failed querying HuggingFace API '{}' (curl rc={}). Set HF_TOKEN for gated repos or check network.",
              api_url, rc);
   }
@@ -1682,8 +2115,17 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     selected.push_back(rf);
   }
   if (has_fitq_weights && selected_has_fitq) {
+    std::vector<std::string> all_tree_names;
+    all_tree_names.reserve(weight_files.size() + fitq_meta_files.size());
+    std::unordered_map<std::string, RemoteFile> meta_by_name;
+    for (const auto& rf : weight_files) all_tree_names.push_back(rf.local_name);
     for (const auto& mf : fitq_meta_files) {
-      selected.push_back(mf);
+      all_tree_names.push_back(mf.local_name);
+      meta_by_name[mf.local_name] = mf;
+    }
+    const auto req_comps = select_fitq_required_companions(all_tree_names, true, spec.repo_id(), pinned_rev);
+    for (const auto& cname : req_comps) {
+      selected.push_back(meta_by_name.at(cname));
     }
   }
   // If `:filter` matched any split shard, include all shards of that `(base_stem, shard_total)` group in
@@ -1743,7 +2185,12 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   auto provenance_token_for = [&](const RemoteFile& rf, const std::string& exp_sha) -> std::string {
     const std::string content_id = !exp_sha.empty() ? exp_sha : (!rf.lfs_sha256.empty() ? rf.lfs_sha256 : rf.git_oid);
     if (!has_immutable_rev || content_id.empty() || rf.size == 0) return {};
-    return pinned_rev + "|" + content_id + "|" + std::to_string(rf.size);
+    std::string tok = pinned_rev + "|" + content_id + "|" + std::to_string(rf.size);
+    if (!spec.revision.empty() && to_lower_ascii(spec.revision) != pinned_rev) {
+      tok += "|";
+      tok += spec.revision;
+    }
+    return tok;
   };
 
   auto read_sidecar_token = [&](const fs::path& meta_p) -> std::string {
@@ -1757,20 +2204,33 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   auto is_live_file_valid = [&](const RemoteFile& rf, bool announce) -> bool {
     const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
     if (!fs::is_regular_file(dst, ec) || rf.size == 0 || fs::file_size(dst, ec) != rf.size) return false;
+    const fs::path prov_p = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
     const std::string exp = expected_sha_for(rf);
     if (!exp.empty()) {
       if (announce && !opts.quiet) {
         std::printf("[HUB] Verifying cached SHA-256: %s...\n", rf.local_name.c_str());
         std::fflush(stdout);
       }
-      return sha256_file_hex(dst) == exp;
+      if (sha256_file_hex(dst) != exp) return false;
+      // When an explicit `@revision` was requested, also ensure `.axd_rev` records it so future offline
+      // fallback for `@revision` succeeds cleanly.
+      if (!spec.revision.empty() &&
+          !sidecar_matches_requested_rev(read_sidecar_token(prov_p), rf.size, spec.revision)) {
+        return false;
+      }
+      return true;
     }
     // No 64-hex cryptographic SHA-256 available (e.g. non-LFS file without SHA256SUMS.txt, or `--no-verify`):
-    // NEVER approve a cached file by size alone — require exact provenance sidecar `(rev|oid|size)` match!
+    // NEVER approve a cached file by size alone — require exact provenance sidecar `(rev|oid|size[|tag])` match!
     const std::string want_prov = provenance_token_for(rf, exp);
     if (want_prov.empty()) return false;
-    const fs::path prov_p = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
-    return read_sidecar_token(prov_p) == want_prov;
+    const std::string saved = read_sidecar_token(prov_p);
+    if (saved == want_prov) return true;
+    if (spec.revision.empty()) {
+      // Allow previously tagged sidecar `rev|oid|size|tag` when pulling default branch matching `rev|oid|size`.
+      return saved.starts_with(want_prov + "|");
+    }
+    return false;
   };
 
   auto check_filter_main_model = [&](const std::unordered_map<std::string, fs::path>& paths_map) -> bool {
@@ -1807,6 +2267,13 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       if (!check_filter_main_model(cached_paths)) {
         vx::fail("axd pull: files matching ':{}' in '{}' do not include a main GGUF / FITQ model (header check failed)",
                  spec.filter, spec.repo_id());
+      }
+      if (selected_has_fitq) {
+        const fs::path tok_p = repo_dir / "tokenizer.json";
+        if (!fs::is_regular_file(tok_p, ec) || fs::file_size(tok_p, ec) == 0) {
+          vx::fail("axd pull: FITQ bundle in '{}' is missing verified 'tokenizer.json'",
+                   vx::platform::path_to_utf8(repo_dir));
+        }
       }
       if (!opts.quiet) {
         for (const auto& rf : selected) {
@@ -2016,6 +2483,14 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   commit_staged_files_atomic(staged_swaps, staged_removals);
   for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
 
+  if (selected_has_fitq) {
+    const fs::path tok_p = repo_dir / "tokenizer.json";
+    if (!fs::is_regular_file(tok_p, ec) || fs::file_size(tok_p, ec) == 0) {
+      vx::fail("axd pull: FITQ bundle in '{}' is missing verified 'tokenizer.json' after commit",
+               vx::platform::path_to_utf8(repo_dir));
+    }
+  }
+
   return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
 }
 
@@ -2071,14 +2546,88 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     return {};
   };
 
+  auto assert_safe_delete_dir = [&](const fs::path& rd) {
+    if (!is_safe_inside_canonical_root(rd, root, /*check_self_symlink=*/true, /*allow_equal_to_root=*/false) ||
+        dir_tree_contains_symlink_or_reparse(rd)) {
+      vx::fail("axd rm: refusing to delete '{}' because it is or contains a symlink/junction resolving outside cache root '{}'",
+               vx::platform::path_to_utf8(rd), vx::platform::path_to_utf8(root));
+    }
+  };
+
+  auto assert_safe_delete_file = [&](const fs::path& fp) {
+    if (!is_safe_inside_canonical_root(fp, root, /*check_self_symlink=*/true, /*allow_equal_to_root=*/true)) {
+      vx::fail("axd rm: refusing to delete '{}' because it traverses a symlink/junction or resolves outside cache root '{}'",
+               vx::platform::path_to_utf8(fp), vx::platform::path_to_utf8(root));
+    }
+  };
+
   // ONLY an explicit `hf:` / `hf://` prefix unambiguously targets repository directory deletion!
   // Bare `org/m` can also be a disambiguated model ID emitted by `axd list` (`parent_name/model_name`),
   // so non-`hf:` queries ALWAYS check both model IDs and repository directories and reject conflicts!
   if (is_hf_prefix) {
     const fs::path rd = resolve_unique_repo_dir();
     if (rd.empty()) return false;
+    assert_safe_delete_dir(rd);
     fs::remove_all(rd, ec);
     return !ec;
+  }
+
+  // P0-3: Scan `root` and safe direct subdirectories for duplicate split shard indices (e.g. `m-00002-of-00002.gguf`
+  // + `m-00002-of-00002.GGUF`). Refuse deletion if `query` targets an ambiguous duplicate-shard group!
+  {
+    auto check_dir_for_dup_split_query = [&](const fs::path& dir, bool is_sub) {
+      std::error_code dec;
+      if (!fs::is_directory(dir, dec)) return;
+      if (is_sub && !is_safe_inside_canonical_root(dir, root, /*check_self_symlink=*/true, /*allow_equal_to_root=*/false)) {
+        return;
+      }
+      std::map<std::pair<std::string, int>, std::map<int, std::vector<std::string>>> grps;
+      for (const auto& ent : fs::directory_iterator(dir, dec)) {
+        if (!ent.is_regular_file(dec)) continue;
+        const std::string fn = vx::platform::path_to_utf8(ent.path().filename());
+        const SplitNameInfo si = parse_split_gguf_name(fn);
+        if (!si.is_split || si.shard_no < 1 || si.shard_no > si.shard_total) continue;
+        grps[{si.base_stem, si.shard_total}][si.shard_no].push_back(fn);
+      }
+      const std::string dir_lbl = is_sub ? dir_label_for_model_id(dir) : std::string();
+      for (const auto& [gk, by_idx] : grps) {
+        bool has_dup = false;
+        for (const auto& [idx, vec] : by_idx) {
+          (void)idx;
+          if (vec.size() > 1) {
+            has_dup = true;
+            break;
+          }
+        }
+        if (!has_dup) continue;
+        const auto& [stem, total] = gk;
+        std::set<std::string> toks = {stem};
+        if (!dir_lbl.empty()) toks.insert(dir_lbl + "/" + stem);
+        for (const auto& [idx, vec] : by_idx) {
+          (void)idx;
+          for (const auto& fn : vec) {
+            const std::string fstem = vx::platform::path_to_utf8(fs::path(fn).stem());
+            toks.insert(fn);
+            toks.insert(fstem);
+            if (!dir_lbl.empty()) {
+              toks.insert(dir_lbl + "/" + fn);
+              toks.insert(dir_lbl + "/" + fstem);
+            }
+          }
+        }
+        for (const auto& tok : toks) {
+          if (tok == q || to_lower_ascii(tok) == q_low) {
+            vx::fail("axd rm: refusing to delete ambiguous split GGUF '{}' (duplicate shard index in '{}'); "
+                     "remove duplicate shard files manually",
+                     query, vx::platform::path_to_utf8(dir));
+          }
+        }
+      }
+    };
+    check_dir_for_dup_split_query(root, false);
+    for (const auto& ent : fs::directory_iterator(root, ec)) {
+      if (ent.is_directory(ec)) check_dir_for_dup_split_query(root / ent.path().filename(), true);
+    }
   }
 
   const auto bundles = discover_all_models_in_dirs({root}, 0);
@@ -2092,6 +2641,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   std::unordered_map<std::string, int> single_filename_counts_exact;
   std::unordered_map<std::string, int> single_filename_counts_ci;
   std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
+  std::map<std::pair<std::string, std::string>, int> dir_single_stem_counts;
   for (const auto& b : bundles) {
     all_display_ids_exact.insert(b.id);
     all_display_ids_ci.insert(to_lower_ascii(b.id));
@@ -2099,11 +2649,22 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     global_stem_counts_ci[to_lower_ascii(b.display_name)]++;
     if (b.num_shards == 1) {
       const std::string fn = vx::platform::path_to_utf8(b.main_path.filename());
+      const std::string st = vx::platform::path_to_utf8(b.main_path.stem());
       single_filename_counts_exact[fn]++;
       single_filename_counts_ci[to_lower_ascii(fn)]++;
+      dir_single_stem_counts[{b.source_dir, st}]++;
     }
     dir_stem_counts[{b.source_dir, b.display_name}]++;
   }
+
+  auto format_candidate_ids = [](const std::vector<const DiscoveredBundle*>& matches) {
+    std::string out;
+    for (size_t i = 0; i < matches.size(); ++i) {
+      if (i > 0) out += ", ";
+      out += matches[i]->id;
+    }
+    return out;
+  };
 
   std::vector<const DiscoveredBundle*> display_exact_matches;
   std::vector<const DiscoveredBundle*> alias_exact_matches;
@@ -2111,12 +2672,16 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   bool has_repo_conflict_model = false;
 
   for (const auto& b : bundles) {
-    const fs::path sd = vx::platform::utf8_path(b.source_dir);
-    const bool in_subdir = is_direct_child_of_canonical_root(sd, root);
+    const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(b.source_dir));
+    // Note: treat any subdirectory path (even if symlink/junction) as `in_subdir` for ID/alias matching
+    // so `rm` resolves the target and then rejects external symlinks/junctions with an explicit error!
+    std::error_code eq_ec;
+    const bool in_subdir = !(fs::equivalent(sd, root, eq_ec) && !eq_ec) && (sd != root);
     const std::string dir_lbl = dir_label_for_model_id(sd);
     const std::string shard1_stem = vx::platform::path_to_utf8(b.main_path.stem());
     const std::string raw_filename = vx::platform::path_to_utf8(b.main_path.filename());
     const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, b.display_name}] == 1);
+    const bool is_dup_ext_in_dir = (b.num_shards == 1 && dir_single_stem_counts[{b.source_dir, shard1_stem}] > 1);
 
     // 1. Primary display ID exact match (always unique per bundle in `discover_all_models_in_dirs`):
     if (b.id == q) display_exact_matches.push_back(&b);
@@ -2143,11 +2708,18 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       if (stem_unique_in_dir) {
         add_alias(dir_lbl + "/" + b.display_name, true, true);
       }
+      // Bare short stem alias (`m` for `b__repo/m.gguf`, or `m-00001-of-00002` for subdir split):
+      // allowed ONLY when not dup-ext in dir and never shadowing any root-level primary ID;
+      // if >=2 subdir models share bare `m`, BOTH add `m` to `exact_aliases` so `alias_exact_matches.size() >= 2`
+      // refuses with an explicit ambiguity error listing every canonical ID!
+      if (!is_dup_ext_in_dir) {
+        add_alias(shard1_stem, true, true);
+      }
       if (b.num_shards == 1) {
         add_exact_only_alias(dir_lbl + "/" + raw_filename);
-        // Preserve exact-only bare `raw_filename` alias for unique non-dup-ext subdir singles (`axd rm m.gguf`),
+        // Preserve exact-only bare `raw_filename` alias for unique non-dup-ext subdir singles (`axd rm solo.gguf`),
         // without granting bare `raw_filename` to subdir dup-ext singles (whose `b.id` is `<dir>/<filename>`).
-        if (b.id.find('/') == std::string::npos && single_filename_counts_exact[raw_filename] == 1) {
+        if (!is_dup_ext_in_dir && single_filename_counts_exact[raw_filename] == 1) {
           add_exact_only_alias(raw_filename);
         }
       }
@@ -2224,88 +2796,121 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   if (display_exact_matches.size() == 1) {
     target = display_exact_matches[0];
   } else if (display_exact_matches.size() > 1) {
-    vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
-             query, display_exact_matches.size());
+    vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models ({}); use the exact listed ID or 'hf:org/repo'",
+             query, display_exact_matches.size(), format_candidate_ids(display_exact_matches));
   } else if (alias_exact_matches.size() == 1) {
-    // Guard bare exact alias (e.g. single filename `m.gguf`) against colliding with a split model's gated-off
-    // short stem (`m.gguf-00001-of-00002.gguf` -> `display_name == "m.gguf"`), while keeping qualified
+    // Guard bare exact alias (e.g. single filename `m.gguf` or bare stem `m`) against colliding with a split
+    // model's gated-off short stem (`m-00001-of-00003.gguf` -> `display_name == "m"`), while keeping qualified
     // `<dir>/<stem>` (`org/m`) unambiguous when a single `org/m.gguf` coexists with `org/m-00001-of-00002.gguf`!
     const DiscoveredBundle* cand = alias_exact_matches[0];
     if (q.find('/') == std::string::npos) {
-      size_t split_stem_conflicts = 0;
+      std::vector<const DiscoveredBundle*> conflicts = {cand};
       for (const auto& other : bundles) {
         if (&other != cand && other.num_shards > 1 && other.display_name == q) {
-          ++split_stem_conflicts;
+          conflicts.push_back(&other);
         }
       }
-      if (split_stem_conflicts > 0) {
-        vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
-                 query, split_stem_conflicts + 1);
+      if (conflicts.size() > 1) {
+        vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models ({}); use the exact listed ID or 'hf:org/repo'",
+                 query, conflicts.size(), format_candidate_ids(conflicts));
       }
     }
     target = cand;
   } else if (alias_exact_matches.size() > 1) {
-    vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
-             query, alias_exact_matches.size());
+    vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models ({}); use the exact listed ID or 'hf:org/repo'",
+             query, alias_exact_matches.size(), format_candidate_ids(alias_exact_matches));
   } else if (combined_ci_matches.size() == 1) {
     // Before accepting a case-insensitive fallback match, ensure NO OTHER bundle collides with `q_low` via
     // its `display_name`, `filename`, or `<dir>/<display_name>` (e.g. reserved stems of `Gemma4.GGUF`/`Gemma4.gguf`
     // or duplicate `Gemma4` split groups whose short aliases were gated off)!
     const DiscoveredBundle* cand = combined_ci_matches[0];
-    size_t ci_conflicts = 0;
+    std::vector<const DiscoveredBundle*> conflicts = {cand};
     for (const auto& other : bundles) {
       if (&other == cand) continue;
-      const fs::path osd = vx::platform::utf8_path(other.source_dir);
-      const std::string odir = is_direct_child_of_canonical_root(osd, root) ? dir_label_for_model_id(osd) : std::string();
+      const fs::path osd = strip_trailing_separators(vx::platform::utf8_path(other.source_dir));
+      std::error_code oec;
+      const bool o_sub = !(fs::equivalent(osd, root, oec) && !oec) && (osd != root);
+      const std::string odir = o_sub ? dir_label_for_model_id(osd) : std::string();
       const std::string ofn = vx::platform::path_to_utf8(other.main_path.filename());
       bool collides = (to_lower_ascii(other.display_name) == q_low) || (to_lower_ascii(ofn) == q_low);
       if (!collides && !odir.empty()) {
         collides = (to_lower_ascii(odir + "/" + other.display_name) == q_low) ||
                    (to_lower_ascii(odir + "/" + ofn) == q_low);
       }
-      if (collides) ++ci_conflicts;
+      if (collides) conflicts.push_back(&other);
     }
-    if (ci_conflicts > 0) {
-      vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
-               "specify exact case or 'hf:org/repo'",
-               query, ci_conflicts + 1);
+    if (conflicts.size() > 1) {
+      vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models ({}) with different casing; "
+               "specify exact canonical ID or 'hf:org/repo'",
+               query, conflicts.size(), format_candidate_ids(conflicts));
     }
     target = cand;
   } else if (combined_ci_matches.size() > 1) {
-    vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
-             "specify exact case or 'hf:org/repo'",
-             query, combined_ci_matches.size());
+    vx::fail("axd rm: ambiguous model ID '{}' matches {} cached models ({}) with different casing; "
+             "specify exact canonical ID or 'hf:org/repo'",
+             query, combined_ci_matches.size(), format_candidate_ids(combined_ci_matches));
   }
 
   if (target != nullptr) {
     const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(target->source_dir));
+    // P0-1: Verify source directory itself does not traverse any symlink/junction outside `root`!
+    if (!is_safe_inside_canonical_root(sd, root, /*check_self_symlink=*/true, /*allow_equal_to_root=*/true)) {
+      vx::fail("axd rm: refusing to delete '{}' because '{}' traverses a symlink/junction or resolves outside cache root '{}'",
+               target->id, vx::platform::path_to_utf8(sd), vx::platform::path_to_utf8(root));
+    }
+
     const std::string main_fn = vx::platform::path_to_utf8(target->main_path.filename());
     const SplitNameInfo target_si = parse_split_gguf_name(main_fn);
-    bool removed_any = false;
+    std::vector<fs::path> files_to_delete;
     if (target_si.is_split) {
+      // P0-3: Delete ONLY the exact 1-per-index verified shard paths (`target->shard_paths`),
+      // and re-check the directory for any duplicate shard index before unlinking!
+      std::map<int, int> live_counts;
       for (const auto& ent : fs::directory_iterator(sd, ec)) {
         if (!ent.is_regular_file(ec)) continue;
         const SplitNameInfo si = parse_split_gguf_name(vx::platform::path_to_utf8(ent.path().filename()));
         if (si.is_split && si.base_stem == target_si.base_stem && si.shard_total == target_si.shard_total) {
-          std::error_code rec;
-          if (fs::remove(ent.path(), rec) && !rec) {
-            removed_any = true;
-            fs::path rev_p = ent.path();
-            rev_p += ".axd_rev";
-            (void)fs::remove(rev_p, rec);
+          if (++live_counts[si.shard_no] > 1) {
+            vx::fail("axd rm: refusing to delete split GGUF '{}' due to duplicate shard index {:05d}-of-{:05d}",
+                     target->id, si.shard_no, si.shard_total);
           }
         }
       }
+      if (static_cast<int>(target->shard_paths.size()) != target->num_shards) {
+        vx::fail("axd rm: split GGUF '{}' shard path list is incomplete ({}/{})",
+                 target->id, target->shard_paths.size(), target->num_shards);
+      }
+      files_to_delete = target->shard_paths;
     } else {
-      std::error_code rec;
-      removed_any = fs::remove(target->main_path, rec) && !rec;
-      if (removed_any) {
-        fs::path rev_p = target->main_path;
-        rev_p += ".axd_rev";
-        (void)fs::remove(rev_p, rec);
+      files_to_delete.push_back(target->main_path);
+    }
+
+    // Validate EVERY file + sidecar path BEFORE deleting the first file (all-or-nothing safety guard)!
+    for (const auto& fp : files_to_delete) {
+      assert_safe_delete_file(fp);
+      for (const char* sfx : {".axd_rev", ".vx_rev", ".bxd_rev"}) {
+        fs::path rev_p = fp;
+        rev_p += sfx;
+        if (fs::exists(fs::symlink_status(rev_p, ec))) {
+          assert_safe_delete_file(rev_p);
+        }
       }
     }
-    if (removed_any && is_direct_child_of_canonical_root(sd, root)) {
+
+    bool removed_any = false;
+    for (const auto& fp : files_to_delete) {
+      std::error_code rec;
+      if (fs::remove(fp, rec) && !rec) {
+        removed_any = true;
+        for (const char* sfx : {".axd_rev", ".vx_rev", ".bxd_rev"}) {
+          fs::path rev_p = fp;
+          rev_p += sfx;
+          (void)fs::remove(rev_p, rec);
+        }
+      }
+    }
+    if (removed_any && is_direct_child_of_canonical_root(sd, root) &&
+        is_safe_inside_canonical_root(sd, root, /*check_self_symlink=*/true, /*allow_equal_to_root=*/false)) {
       std::error_code eec;
       if (fs::is_empty(sd, eec) && !eec) (void)fs::remove(sd, eec);
     }
@@ -2316,6 +2921,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   if (has_repo_candidate) {
     const fs::path rd = resolve_unique_repo_dir();
     if (rd.empty()) return false;
+    assert_safe_delete_dir(rd);
     fs::remove_all(rd, ec);
     return !ec;
   }

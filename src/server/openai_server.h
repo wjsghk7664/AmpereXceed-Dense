@@ -382,6 +382,103 @@ struct ModelCatalogInfo {
   uint64_t vram_bytes = 0;
 };
 
+// Resolves a requested model name against the server catalog.
+// When `strict_match == true` (Router Mode, `/v1/models/load`, `/api/show`), an explicit non-empty
+// unknown name returns `""` (404) instead of silently remapping onto `catalog[0]`.
+std::string resolve_catalog_model_id(const std::vector<ModelCatalogInfo>& catalog,
+                                     std::string_view active_model_id,
+                                     std::string_view requested,
+                                     bool strict_match);
+
+struct HealthEvaluation {
+  int http_status = 200;
+  std::string status_text = "OK";
+  std::string status_label = "ok";
+  std::string error_detail;
+};
+
+// Pure health evaluator shared by `/health` (and host unit tests):
+// - loading -> 503 ("loading")
+// - active runtime with unhealthy/dead scheduler -> 503 ("unhealthy")
+// - non-router failed startup -> 500 ("error")
+// - otherwise -> 200 ("ok")
+HealthEvaluation evaluate_server_health(bool loading,
+                                        bool has_active,
+                                        bool scheduler_healthy,
+                                        std::string_view scheduler_fatal_error,
+                                        std::string_view load_error,
+                                        bool router_mode);
+
+// Host-testable concurrent Router / Single-Model runtime coordinator mirroring `OpenAIServer`'s exact
+// `runtime_mu_` (`std::shared_mutex`) + `swap_mu_` lease protocol, catalog pre-validation before unload,
+// reloadable single-model unload guard, and fatal scheduler health propagation!
+class RouterRuntimeCoordinator {
+ public:
+  struct RuntimeState {
+    std::string model_id;
+    std::atomic<bool> scheduler_healthy{true};
+    std::string scheduler_fatal_msg;
+    std::atomic<int> in_flight{0};
+    explicit RuntimeState(std::string id) : model_id(std::move(id)) {}
+  };
+
+  struct Lease {
+    std::shared_lock<std::shared_mutex> lock;
+    RuntimeState* runtime = nullptr;
+    Lease() = default;
+    Lease(std::shared_lock<std::shared_mutex> lk, RuntimeState* rt) : lock(std::move(lk)), runtime(rt) {
+      if (runtime) runtime->in_flight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~Lease() { release(); }
+    Lease(Lease&& o) noexcept : lock(std::move(o.lock)), runtime(o.runtime) { o.runtime = nullptr; }
+    Lease& operator=(Lease&& o) noexcept {
+      if (this != &o) {
+        release();
+        lock = std::move(o.lock);
+        runtime = o.runtime;
+        o.runtime = nullptr;
+      }
+      return *this;
+    }
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    void release() {
+      if (runtime) {
+        runtime->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        runtime = nullptr;
+      }
+      if (lock.owns_lock()) lock.unlock();
+    }
+  };
+
+  using LoaderFn = std::function<std::unique_ptr<RuntimeState>(const std::string& model_id)>;
+
+  explicit RouterRuntimeCoordinator(bool router_mode);
+  void set_catalog(std::vector<ModelCatalogInfo> catalog);
+  void set_loader(LoaderFn loader);
+  void install_runtime(std::unique_ptr<RuntimeState> rt);
+  void mark_active_scheduler_fatal(const std::string& err_msg);
+
+  HealthEvaluation health() const;
+  std::string active_model_id() const;
+  bool unload_model(int& http_status, std::string& err_out);
+  bool load_model(std::string_view requested_model, std::string& resolved_out, int& http_status, std::string& err_out);
+  bool acquire_for_request(std::string_view requested_model, Lease& out_lease, int& http_status, std::string& err_out);
+
+ private:
+  bool swap_to_model_locked(const std::string& model_id, int& http_status, std::string& err_out);
+
+  bool router_mode_ = false;
+  mutable std::shared_mutex runtime_mu_;
+  std::mutex swap_mu_;
+  std::unique_ptr<RuntimeState> active_;
+  std::vector<ModelCatalogInfo> catalog_;
+  LoaderFn loader_;
+  std::atomic<bool> loading_{false};
+  std::string loading_model_;
+  std::string load_error_;
+};
+
 class ResponseStateStore;
 struct CanonicalChatInput;
 struct CanonicalChatOutcome;
@@ -495,9 +592,12 @@ class OpenAIServer {
                                 std::string_view requested_model,
                                 bool keep_alive,
                                 std::shared_lock<std::shared_mutex>& out_lock,
-                                ActiveRuntime*& out_rt);
-  bool ensure_model_loaded_locked_swap(const std::string& model_id, std::string& err_out);
-  std::string resolve_catalog_model_id_unlocked(std::string_view requested) const;
+                                ActiveRuntime*& out_rt,
+                                bool anthropic_error_format = false);
+  bool ensure_model_loaded_locked_swap(const std::string& model_id,
+                                       std::string& err_out,
+                                       int* out_http_status = nullptr);
+  std::string resolve_catalog_model_id_unlocked(std::string_view requested, bool strict_match) const;
   std::vector<ModelCatalogInfo> snapshot_catalog_unlocked() const;
   bool prepare_canonical_prompt(ActiveRuntime& rt,
                                 const CanonicalChatInput& cin,

@@ -1,11 +1,15 @@
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <random>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "cli/bundle_hub.h"
@@ -40,8 +44,6 @@
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
 #include <cuda_runtime.h>
-#include <chrono>
-#include <thread>
 #include "engine/tp2_executor.h"
 #include "spec/batch_scheduler.h"
 #include "spec/dflash_drafter.h"
@@ -3790,36 +3792,48 @@ void test_v080_usability_hub_protocols_and_webui() {
       out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
     };
 
-    // 3a) GGUF Role Classifier + Bundle Auto-Discovery (including `win16g-dflash` edge case + LoRA)
+    // 3a) GGUF Role Classifier + Bundle Auto-Discovery (including `win16g-dflash` edge case + LoRA + P1-7 VisionEncoder alignment)
     const fs::path bundle_dir = tmp_dir / "gemma4_win16g_bundle";
     fs::create_directories(bundle_dir, ec);
     const fs::path main_p = bundle_dir / "gemma4-31b-win16g-dflash.gguf";
     const fs::path df_p = bundle_dir / "dflash2_fitq.gguf";
-    const fs::path vis_p = bundle_dir / "mmproj-vision-f16.gguf";
+    const fs::path clip_p = bundle_dir / "mmproj-clip-unsupported.gguf";
+    const fs::path vis_p = bundle_dir / "mmproj-gemma4-vision-f16.gguf";
     const fs::path lora_p = bundle_dir / "adapter-lora.gguf";
     write_dummy_gguf(main_p, "gemma4", 60, true);
     write_dummy_gguf(df_p, "dflash", 5, false);
-    write_dummy_gguf(vis_p, "clip", 27, false);
+    write_dummy_gguf(clip_p, "clip", 27, false);
+    write_dummy_gguf(vis_p, "gemma4_vision", 27, false);
     write_dummy_gguf(lora_p, "gemma4", 0, false, "general.type", "adapter");
 
     AXD_EXPECT(axd::cli::classify_gguf_role(main_p) == axd::cli::GgufRole::MainModel,
                "classify_gguf_role classifies 'gemma4-31b-win16g-dflash.gguf' as MainModel (not DFlashDrafter)");
     AXD_EXPECT(axd::cli::classify_gguf_role(df_p) == axd::cli::GgufRole::DFlashDrafter,
                "classify_gguf_role classifies DFlash GGUF as DFlashDrafter");
-    AXD_EXPECT(axd::cli::classify_gguf_role(vis_p) == axd::cli::GgufRole::VisionMmproj,
-               "classify_gguf_role classifies clip GGUF as VisionMmproj");
+    AXD_EXPECT(axd::cli::classify_gguf_role(clip_p) == axd::cli::GgufRole::VisionMmproj &&
+                   axd::cli::classify_gguf_role(vis_p) == axd::cli::GgufRole::VisionMmproj,
+               "classify_gguf_role classifies clip and gemma4_vision GGUFs as VisionMmproj");
     AXD_EXPECT(axd::cli::classify_gguf_role(lora_p) == axd::cli::GgufRole::LoraAdapter,
                "classify_gguf_role classifies adapter GGUF as LoraAdapter");
 
     const auto disc_dir = axd::cli::discover_model_bundle(bundle_dir, 16ull << 30, "", true, true);
     AXD_EXPECT(disc_dir.main_path == main_p && disc_dir.drafter_path == df_p && disc_dir.mmproj_path == vis_p,
-               "discover_model_bundle(dir) auto-discovers MainModel + sibling DFlash + Vision mmproj");
+               "discover_model_bundle(dir) auto-discovers MainModel + DFlash + supported gemma4_vision (skipping unsupported clip)");
     const auto disc_single = axd::cli::discover_model_bundle(main_p, 16ull << 30, "", true, true);
     AXD_EXPECT(disc_single.main_path == main_p && disc_single.drafter_path == df_p && disc_single.mmproj_path == vis_p,
-               "discover_model_bundle(main.gguf) auto-discovers sibling DFlash + Vision mmproj");
+               "discover_model_bundle(main.gguf) auto-discovers sibling DFlash + supported gemma4_vision");
     const auto disc_disabled = axd::cli::discover_model_bundle(main_p, 16ull << 30, "", false, false);
     AXD_EXPECT(disc_disabled.drafter_path.empty() && disc_disabled.mmproj_path.empty(),
                "discover_model_bundle honors --no-drafter and --no-vision suppression");
+
+    // P1-7: A directory with ONLY unsupported `clip` mmproj must NOT auto-attach mmproj to Gemma 4
+    const fs::path clip_only_dir = tmp_dir / "gemma4_clip_only";
+    fs::create_directories(clip_only_dir, ec);
+    write_dummy_gguf(clip_only_dir / "gemma4-31b.gguf", "gemma4", 60, true);
+    write_dummy_gguf(clip_only_dir / "mmproj-clip-f16.gguf", "clip", 27, false);
+    const auto disc_clip_only = axd::cli::discover_model_bundle(clip_only_dir, 16ull << 30, "", true, true);
+    AXD_EXPECT(disc_clip_only.mmproj_path.empty(),
+               "P1-7: discover_model_bundle rejects unsupported general.architecture=clip mmproj");
 
     // 3b) Split GGUF Shards (`*-00001-of-00002.gguf` + `*-00002-of-00002.gguf`)
     const fs::path split_dir = tmp_dir / "split_gguf_bundle";
@@ -4491,16 +4505,16 @@ void test_v080_usability_hub_protocols_and_webui() {
 
       const auto listed0 = axd::cli::list_cached_bundles(split_rm_cache);
       AXD_EXPECT(listed0.size() == 3 && listed0[0].id == "m-Q4" && listed0[0].num_shards == 1 &&
-                     listed0[1].id == "m-Q4-00001-of-00002" && listed0[1].num_shards == 2 &&
-                     listed0[2].id == "m-Q4-00001-of-00003" && listed0[2].num_shards == 3,
-                 "R7 P0-1: coexisting root + 2-shard + 3-shard models get stable intrinsic IDs");
+                     listed0[1].id == "org__repo/m-Q4-00001-of-00002" && listed0[1].num_shards == 2 &&
+                     listed0[2].id == "org__repo/m-Q4-00001-of-00003" && listed0[2].num_shards == 3,
+                 "R7/P0-2: coexisting root + 2-shard + 3-shard models get stable root & subdir-qualified IDs");
 
       AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4", split_rm_cache) && !fs::exists(root_single, ec),
                  "R7 P0-1: removing root 'm-Q4' leaves split groups intact");
       const auto listed1 = axd::cli::list_cached_bundles(split_rm_cache);
-      AXD_EXPECT(listed1.size() == 2 && listed1[0].id == "m-Q4-00001-of-00002" &&
-                     listed1[1].id == "m-Q4-00001-of-00003",
-                 "R7 P0-1: split group IDs do NOT shift after deleting root sibling");
+      AXD_EXPECT(listed1.size() == 2 && listed1[0].id == "org__repo/m-Q4-00001-of-00002" &&
+                     listed1[1].id == "org__repo/m-Q4-00001-of-00003",
+                 "R7/P0-2: split group IDs do NOT shift after deleting root sibling");
       AXD_EXPECT(!axd::cli::remove_cached_bundle("org__repo/m-Q4", split_rm_cache) &&
                      fs::exists(s2_1, ec) && fs::exists(s3_1, ec),
                  "R7 P0-1: coarse 'org__repo/m-Q4' never deletes the wrong split group when 2-shard & 3-shard coexist");
@@ -4512,17 +4526,17 @@ void test_v080_usability_hub_protocols_and_webui() {
                  "R8 P1-1: deleting 2-shard while root single exists leaves 3-shard & root single intact");
       const auto listed_after_2 = axd::cli::list_cached_bundles(split_rm_cache);
       AXD_EXPECT(listed_after_2.size() == 2 && listed_after_2[0].id == "m-Q4" &&
-                     listed_after_2[1].id == "m-Q4-00001-of-00003",
-                 "R8 P1-1: 3-shard keeps its exact intrinsic ID 'm-Q4-00001-of-00003' after 2-shard deletion");
+                     listed_after_2[1].id == "org__repo/m-Q4-00001-of-00003",
+                 "R8/P0-2: 3-shard keeps its exact canonical ID 'org__repo/m-Q4-00001-of-00003' after 2-shard deletion");
       AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4-00001-of-00003", split_rm_cache) &&
                      !fs::exists(s3_1, ec) && !fs::exists(s3_2, ec) && !fs::exists(s3_3, ec) &&
                      !fs::exists(repo_sub, ec) && fs::exists(root_single, ec),
-                 "R8 P1-1: deleting 3-shard by 'm-Q4-00001-of-00003' succeeds & prunes folder while keeping root single");
+                 "R8 P1-1: deleting 3-shard by unique short alias 'm-Q4-00001-of-00003' succeeds & prunes folder while keeping root single");
       AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4", split_rm_cache) && !fs::exists(root_single, ec),
                  "R8 P1-1: root single 'm-Q4' deletes cleanly afterward");
     }
 
-    // R8 P0-1 + P1-1: Cross-directory split models never steal bare `m` from subdir model
+    // R8/P0-2: Cross-directory split models never steal bare `m` from subdir model
     {
       const fs::path xdir_cache = reg_dir / "rm_crossdir_split";
       const fs::path sub_repo = xdir_cache / "org__repo";
@@ -4543,9 +4557,14 @@ void test_v080_usability_hub_protocols_and_webui() {
       AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00002", xdir_cache) &&
                      !fs::exists(r2_1, ec) && fs::exists(r3_1, ec) && fs::exists(sub_single, ec),
                  "R8 P0-1: deleting root 2-shard preserves root 3-shard and subdir 'm.gguf'");
-      AXD_EXPECT(axd::cli::remove_cached_bundle("m", xdir_cache) &&
+      bool threw_bare_m_ambig = false;
+      try { (void)axd::cli::remove_cached_bundle("m", xdir_cache); }
+      catch (const std::exception&) { threw_bare_m_ambig = true; }
+      AXD_EXPECT(threw_bare_m_ambig && fs::exists(sub_single, ec) && fs::exists(r3_1, ec),
+                 "P0-2: bare 'axd rm m' refuses ambiguity between root 3-shard 'm' and subdir 'org__repo/m'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m", xdir_cache) &&
                      !fs::exists(sub_single, ec) && fs::exists(r3_1, ec),
-                 "R8 P0-1: 'axd rm m' deletes ONLY subdir 'm.gguf' (root 3-shard NEVER steals 'm')");
+                 "P0-2: canonical 'org__repo/m' deletes ONLY subdir 'm.gguf' leaving root 3-shard intact");
       AXD_EXPECT(axd::cli::remove_cached_bundle("m", xdir_cache) && !fs::exists(r3_1, ec),
                  "R8 P0-1: globally unique short alias 'm' deletes sole remaining 3-shard model");
 
@@ -4773,8 +4792,8 @@ void test_v080_usability_hub_protocols_and_webui() {
         AXD_EXPECT(full_ids.count("m.GGUF") == 1 && full_ids.count("m.gguf") == 1 &&
                        full_ids.count("org__repo/m.GGUF") == 1 && full_ids.count("org__repo/m.gguf") == 1 &&
                        full_ids.count("Gemma4.GGUF") == 1 && full_ids.count("Gemma4.gguf") == 1 &&
-                       full_ids.count("gemma4") == 1,
-                   "R11 P2: list_cached_bundles emits exact expected display IDs for root & subdir dup-ext files");
+                       full_ids.count("org__repo/gemma4") == 1,
+                   "R11/P0-2: list_cached_bundles emits exact stable root & subdir display IDs");
 
         bool threw_g_cap = false, threw_g_all = false;
         try { (void)axd::cli::remove_cached_bundle("Gemma4", ext_case_cache); }
@@ -4867,10 +4886,470 @@ void test_v080_usability_hub_protocols_and_webui() {
                  "R2 P0-3 + R6 P0-2: commit_staged_files_atomic atomically commits shards and removes stale .axd_rev");
     }
 
+    // 8) Codex Round 1 Combined 22 P0/P1 Hardening Regression Suite
+    {
+      // P0-1: Cache-external symlink / Windows directory junction deletion guard
+      {
+        const fs::path p01_base = reg_dir / "p01_ext_guard";
+        const fs::path p01_cache = p01_base / "cache";
+        const fs::path p01_ext = p01_base / "outside_models";
+        fs::create_directories(p01_cache, ec);
+        fs::create_directories(p01_ext, ec);
+        const fs::path ext_gguf = p01_ext / "secret.gguf";
+        const fs::path ext_rev = p01_ext / "secret.gguf.axd_rev";
+        write_meta_gguf(ext_gguf, "llama", 32, 4096, true);
+        { std::ofstream o(ext_rev, std::ios::binary); o << "0123456789abcdef0123456789abcdef01234567|oid|100\n"; }
+
+        const fs::path link_sub = p01_cache / "ext__repo";
+        bool link_created = false;
+#if defined(_WIN32)
+        // Windows directory junction (`mklink /J`) works without Administrator / Developer Mode privileges!
+        const std::string mk_cmd = "cmd /c mklink /J \"" + vx::platform::path_to_utf8(link_sub) + "\" \"" +
+                                   vx::platform::path_to_utf8(p01_ext) + "\" >NUL 2>&1";
+        link_created = (std::system(mk_cmd.c_str()) == 0) && fs::exists(link_sub, ec);
+#else
+        std::error_code sym_ec;
+        fs::create_directory_symlink(p01_ext, link_sub, sym_ec);
+        link_created = !sym_ec;
+#endif
+        AXD_EXPECT(link_created, "P0-1: created cache-external junction/symlink test fixture");
+        if (link_created) {
+          bool threw_qual = false, threw_bare = false, threw_hf = false;
+          try { (void)axd::cli::remove_cached_bundle("ext__repo/secret", p01_cache); }
+          catch (const std::exception&) { threw_qual = true; }
+          try { (void)axd::cli::remove_cached_bundle("secret", p01_cache); }
+          catch (const std::exception&) { threw_bare = true; }
+          try { (void)axd::cli::remove_cached_bundle("hf:ext/repo", p01_cache); }
+          catch (const std::exception&) { threw_hf = true; }
+          AXD_EXPECT(threw_qual && threw_bare && threw_hf &&
+                         fs::exists(ext_gguf, ec) && fs::exists(ext_rev, ec),
+                     "P0-1: remove_cached_bundle refuses cache-external junction/symlink deletion and preserves external model + .axd_rev");
+          // Remove only the link/junction reparse point itself before tearing down `reg_dir`!
+          fs::remove(link_sub, ec);
+        }
+      }
+
+      // P0-2: Stable directory-qualified IDs prevent adding `a__repo/m.gguf` from hijacking `b__repo/m.gguf`
+      {
+        const fs::path p02_cache = reg_dir / "p02_stable_ids";
+        const fs::path dir_b = p02_cache / "b__repo";
+        const fs::path dir_a = p02_cache / "a__repo";
+        fs::create_directories(dir_b, ec);
+        const fs::path b_m = dir_b / "m.gguf";
+        write_meta_gguf(b_m, "llama", 32, 4096, true);
+        const auto list1 = axd::cli::list_cached_bundles(p02_cache);
+        AXD_EXPECT(list1.size() == 1 && list1[0].id == "b__repo/m",
+                   "P0-2: single subdir model 'b__repo/m.gguf' immediately receives stable canonical ID 'b__repo/m'");
+        fs::create_directories(dir_a, ec);
+        const fs::path a_m = dir_a / "m.gguf";
+        write_meta_gguf(a_m, "llama", 32, 4096, true);
+        const auto list2 = axd::cli::list_cached_bundles(p02_cache);
+        AXD_EXPECT(list2.size() == 2 && list2[0].id == "a__repo/m" && list2[1].id == "b__repo/m",
+                   "P0-2: adding 'a__repo/m.gguf' never shifts 'b__repo/m' canonical ID");
+        bool threw_m = false;
+        std::string ambig_msg;
+        try { (void)axd::cli::remove_cached_bundle("m", p02_cache); }
+        catch (const std::exception& e) { threw_m = true; ambig_msg = e.what(); }
+        AXD_EXPECT(threw_m && ambig_msg.find("a__repo/m") != std::string::npos &&
+                       ambig_msg.find("b__repo/m") != std::string::npos &&
+                       fs::exists(a_m, ec) && fs::exists(b_m, ec),
+                   "P0-2: bare 'rm m' refuses ambiguity listing both canonical IDs and preserves both files");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("b__repo/m", p02_cache) &&
+                       !fs::exists(b_m, ec) && fs::exists(a_m, ec),
+                   "P0-2: 'rm b__repo/m' deletes ONLY b__repo/m.gguf and preserves a__repo/m.gguf");
+      }
+
+      // P0-3: Duplicate split shard index (`m-00002-of-00002.gguf` + `.GGUF`) detection & rejection
+      {
+        const std::vector<std::string> dup_shards = {
+            "m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "m-00002-of-00002.GGUF"};
+        const auto audit = axd::cli::audit_split_filenames(dup_shards);
+        AXD_EXPECT(audit.has_duplicate_shard && !audit.duplicate_groups.empty() &&
+                       audit.duplicate_groups[0] == "m",
+                   "P0-3: audit_split_filenames detects duplicate split shard index (.gguf + .GGUF)");
+        bool threw_dup_expand = false;
+        try {
+          (void)axd::cli::expand_and_validate_split_selection(dup_shards, {"m-00001-of-00002.gguf"});
+        } catch (const std::exception&) {
+          threw_dup_expand = true;
+        }
+        AXD_EXPECT(threw_dup_expand,
+                   "P0-3: expand_and_validate_split_selection rejects duplicate split shard index");
+#if !defined(_WIN32)
+        const fs::path dup_dir = reg_dir / "p03_dup_fs";
+        fs::create_directories(dup_dir, ec);
+        const fs::path d1 = dup_dir / "m-00001-of-00002.gguf";
+        const fs::path d2a = dup_dir / "m-00002-of-00002.gguf";
+        const fs::path d2b = dup_dir / "m-00002-of-00002.GGUF";
+        write_meta_gguf(d1, "llama", 32, 4096, true);
+        write_meta_gguf(d2a, "llama", 32, 4096, false);
+        write_meta_gguf(d2b, "llama", 32, 4096, false);
+        if (fs::exists(d2a, ec) && fs::exists(d2b, ec) && !fs::equivalent(d2a, d2b, ec)) {
+          AXD_EXPECT(axd::cli::list_cached_bundles(dup_dir).empty(),
+                     "P0-3 (POSIX): duplicate split shard group is NOT emitted as a valid bundle");
+          bool threw_dup_rm = false;
+          try { (void)axd::cli::remove_cached_bundle("m", dup_dir); }
+          catch (const std::exception&) { threw_dup_rm = true; }
+          AXD_EXPECT(threw_dup_rm && fs::exists(d1, ec) && fs::exists(d2a, ec) && fs::exists(d2b, ec),
+                     "P0-3 (POSIX): remove_cached_bundle refuses ambiguous duplicate-shard group preserving all files");
+        }
+#endif
+      }
+
+      // P1-4, P1-5, P1-6, CX P1 #2: Planner `--ctx auto` compact fallback, error on impossible VRAM,
+      // per-GPU `--tensor-split` VRAM validation, large-model throw catch, and TP=2 consistency
+      {
+        const auto q32 = axd::model::make_preset_spec("qwen3-32b");
+        const auto r3090 = axd::plan::make_preset_card("rtx3090-24g");
+        axd::plan::PlanOptions p14_po;
+        p14_po.max_slots = 32;
+        p14_po.kv_fp8_or_q8 = false;  // --kv-f16
+        p14_po.kv_fp4 = false;
+        const int c_p14 = axd::plan::recommend_auto_context_length(q32, r3090, p14_po);
+        p14_po.max_context = c_p14;
+        const auto sp_p14 = axd::plan::build_split_plan(q32, r3090, p14_po);
+        AXD_EXPECT(c_p14 == 512 && sp_p14.total_vram_used_bytes <= sp_p14.usable_vram_budget,
+                   "P1-4: qwen3-32b + rtx3090-24g + max-slots=32 + kv-f16 auto-selects ctx=512 fitting <= usable VRAM");
+
+        // Impossible VRAM must throw instead of silently returning failing 4096
+        axd::plan::HardwareEnvelope tiny_hw = r3090;
+        tiny_hw.vram_total_bytes = 512ull << 20;
+        tiny_hw.vram_free_bytes = 256ull << 20;
+        bool threw_impossible_ctx = false;
+        try { (void)axd::plan::recommend_auto_context_length(q32, tiny_hw, p14_po); }
+        catch (const std::exception&) { threw_impossible_ctx = true; }
+        AXD_EXPECT(threw_impossible_ctx,
+                   "P1-4: recommend_auto_context_length throws loudly when no context >= 128 fits usable VRAM");
+
+        // CX P1 #2: llama3-70b + rtx3060-12g + drafter=0 catches large-ctx throws & succeeds
+        const auto l70 = axd::model::make_preset_spec("llama3-70b");
+        const auto r3060 = axd::plan::make_preset_card("rtx3060-12g");
+        axd::plan::PlanOptions cx2_po;
+        cx2_po.drafter_vram_bytes = 0;
+        const int c_l70 = axd::plan::recommend_auto_context_length(l70, r3060, cx2_po);
+        cx2_po.max_context = c_l70;
+        const auto sp_l70 = axd::plan::build_split_plan(l70, r3060, cx2_po);
+        AXD_EXPECT(c_l70 >= 128 && sp_l70.total_vram_used_bytes <= sp_l70.usable_vram_budget,
+                   "CX P1 #2: llama3-70b + rtx3060-12g + drafter=0 catches large-ctx throws and picks fitting hybrid ctx");
+
+        // P1-5: Per-GPU VRAM validation for manual --tensor-split 75,25 on 2x rtx3060-12g
+        axd::plan::PlanOptions p15_po;
+        p15_po.devices = {0, 1};
+        p15_po.tensor_split = {75.0f, 25.0f};
+        p15_po.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        p15_po.spec_window_m = 1;
+        const int c_p15 = axd::plan::recommend_auto_context_length(q32, r3060, p15_po);
+        p15_po.max_context = c_p15;
+        const auto sp_p15 = axd::plan::build_split_plan(q32, r3060, p15_po);
+        AXD_EXPECT(c_p15 < 32768 && sp_p15.per_gpu_vram_used_bytes.size() == 2 &&
+                       sp_p15.per_gpu_vram_used_bytes[0] <= sp_p15.per_gpu_vram_budget_bytes[0] &&
+                       sp_p15.per_gpu_vram_used_bytes[1] <= sp_p15.per_gpu_vram_budget_bytes[1],
+                   "P1-5: manual --tensor-split 75,25 on 2x 12GB never picks ctx=32768 and respects per-GPU VRAM ceiling on every GPU");
+
+        // Verify per-GPU KV+workspace overflow on GPU 0 fails explicitly in build_split_plan
+        axd::plan::PlanOptions p15_oom = p15_po;
+        p15_oom.max_context = 32768;
+        p15_oom.max_slots = 4;
+        p15_oom.kv_fp8_or_q8 = false;
+        bool threw_per_gpu_oom = false;
+        try { (void)axd::plan::build_split_plan(q32, r3060, p15_oom); }
+        catch (const std::exception&) { threw_per_gpu_oom = true; }
+        AXD_EXPECT(threw_per_gpu_oom,
+                   "P1-5: build_split_plan rejects per-GPU KV+workspace overflow on overloaded GPU 0");
+
+        // P1-6: TP=2 auto-ctx uses exact TP=2 Full-VRAM check matching final build_split_plan
+        axd::plan::PlanOptions tp_po;
+        tp_po.devices = {0, 1};
+        tp_po.device_vram_free_bytes = {r3090.vram_free_bytes, r3090.vram_free_bytes};
+        tp_po.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+        tp_po.spec_window_m = 1;
+        const int c_tp2 = axd::plan::recommend_auto_context_length(q32, r3090, tp_po);
+        tp_po.max_context = c_tp2;
+        const auto sp_tp2 = axd::plan::build_split_plan(q32, r3090, tp_po);
+        AXD_EXPECT(c_tp2 >= 4096 && sp_tp2.tp_world == 2 && sp_tp2.ffn_vram_ratio >= 0.999,
+                   "P1-6: TP=2 auto-ctx selects a context guaranteed to pass final TP=2 Full-VRAM validation");
+      }
+
+      // P1-8: Router Mode default model ID conflict guard
+      {
+        const fs::path p18_dir = reg_dir / "p18_router_cat";
+        const fs::path p18_sub = p18_dir / "b";
+        const fs::path p18_ext = reg_dir / "p18_outside";
+        fs::create_directories(p18_sub, ec);
+        fs::create_directories(p18_ext, ec);
+        const fs::path cat_root_m = p18_dir / "m.gguf";
+        const fs::path cat_sub_m = p18_sub / "m.gguf";
+        const fs::path ext_m = p18_ext / "m.gguf";
+        write_meta_gguf(cat_root_m, "llama", 32, 4096, true);
+        write_meta_gguf(cat_sub_m, "llama", 32, 4096, true);
+        write_meta_gguf(ext_m, "llama", 32, 4096, true);
+
+        const auto cat = axd::cli::discover_all_models_in_dirs({p18_dir}, 0);
+        const auto b_sub = axd::cli::discover_model_bundle(cat_sub_m, 0);
+        bool in_cat = false;
+        const std::string id_sub = axd::cli::resolve_router_primary_model_id(cat, b_sub, "", &in_cat);
+        AXD_EXPECT(in_cat && id_sub == "b/m",
+                   "P1-8: default model inside --models-dir reuses its exact canonical catalog ID 'b/m'");
+
+        const auto b_ext = axd::cli::discover_model_bundle(ext_m, 0);
+        bool threw_col = false;
+        try { (void)axd::cli::resolve_router_primary_model_id(cat, b_ext, "", &in_cat); }
+        catch (const std::exception&) { threw_col = true; }
+        AXD_EXPECT(threw_col,
+                   "P1-8: external default model colliding with different catalog file ID 'm' is rejected instead of overwriting");
+        const std::string id_aliased = axd::cli::resolve_router_primary_model_id(cat, b_ext, "ext-m", &in_cat);
+        AXD_EXPECT(!in_cat && id_aliased == "ext-m",
+                   "P1-8: external default model with unique --alias succeeds cleanly");
+      }
+
+      // P1-9, P1-10, P1-11, CX P1 #7: Server lifecycle, reloadable unload, 404 preserving live A,
+      // fatal scheduler health -> 503, and concurrent Router Mode request/swap lease race test
+      {
+        // P1-9a: Non-reloadable single-model server refuses unload with 400 (never bricks into 503)
+        axd::server::RouterRuntimeCoordinator fixed_srv(/*router_mode=*/false);
+        fixed_srv.set_catalog({axd::server::ModelCatalogInfo{"modelA", "gemma4", "FITQ"}});
+        fixed_srv.install_runtime(std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>("modelA"));
+        int st = 0; std::string err;
+        AXD_EXPECT(!fixed_srv.unload_model(st, err) && st == 400 && fixed_srv.active_model_id() == "modelA" &&
+                       fixed_srv.health().http_status == 200,
+                   "P1-9: non-reloadable server refuses /v1/models/unload (400) instead of bricking");
+
+        // P1-9b: Single-model server with reload callback cleanly unloads and reloads A
+        axd::server::RouterRuntimeCoordinator single_srv(/*router_mode=*/false);
+        single_srv.set_catalog({axd::server::ModelCatalogInfo{"modelA", "gemma4", "FITQ"}});
+        single_srv.set_loader([](const std::string& id) {
+          return std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>(id);
+        });
+        single_srv.install_runtime(std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>("modelA"));
+        std::string resolved;
+        AXD_EXPECT(single_srv.unload_model(st, err) && st == 200 && single_srv.active_model_id().empty() &&
+                       single_srv.load_model("modelA", resolved, st, err) && st == 200 &&
+                       resolved == "modelA" && single_srv.active_model_id() == "modelA",
+                   "P1-9: reloadable single-model server cleanly supports unload -> load lifecycle");
+
+        // P1-10: Router Mode unknown model B returns 404 and leaves live model A serving & healthy
+        axd::server::RouterRuntimeCoordinator router_srv(/*router_mode=*/true);
+        router_srv.set_catalog({
+            axd::server::ModelCatalogInfo{"modelA", "gemma4", "FITQ"},
+            axd::server::ModelCatalogInfo{"modelB", "llama", "FITQ"},
+        });
+        router_srv.set_loader([](const std::string& id) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          return std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>(id);
+        });
+        router_srv.install_runtime(std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>("modelA"));
+        axd::server::RouterRuntimeCoordinator::Lease unk_lease;
+        AXD_EXPECT(!router_srv.load_model("modelUnknown", resolved, st, err) && st == 404 &&
+                       router_srv.active_model_id() == "modelA" && router_srv.health().http_status == 200,
+                   "P1-10: /v1/models/load unknown model returns 404 without unloading live modelA");
+        AXD_EXPECT(!router_srv.acquire_for_request("modelUnknown", unk_lease, st, err) && st == 404 &&
+                       router_srv.active_model_id() == "modelA" && router_srv.health().http_status == 200,
+                   "P1-10: inference request for unknown model returns 404 leaving modelA live & /health 200");
+
+        // CX P1 #7: Multi-threaded concurrent Router Mode request vs swap lease race test
+        std::atomic<int> mismatches{0};
+        std::atomic<int> completed_ops{0};
+        std::vector<std::thread> workers;
+        for (int tid = 0; tid < 6; ++tid) {
+          workers.emplace_back([&, tid]() {
+            for (int it = 0; it < 20; ++it) {
+              const std::string want = ((tid + it) % 2 == 0) ? "modelA" : "modelB";
+              axd::server::RouterRuntimeCoordinator::Lease lease;
+              int code = 0; std::string e;
+              if (!router_srv.acquire_for_request(want, lease, code, e) || !lease.runtime) {
+                mismatches.fetch_add(1);
+                continue;
+              }
+              if (lease.runtime->model_id != want || lease.runtime->in_flight.load() < 1) {
+                mismatches.fetch_add(1);
+              }
+              // Hold lease across simulated inference work; concurrent swaps MUST wait for lease release!
+              std::this_thread::sleep_for(std::chrono::microseconds(200));
+              if (lease.runtime->model_id != want) {
+                mismatches.fetch_add(1);
+              }
+              lease.release();
+              completed_ops.fetch_add(1);
+            }
+          });
+        }
+        for (auto& th : workers) th.join();
+        AXD_EXPECT(mismatches.load() == 0 && completed_ops.load() == 120,
+                   "CX P1 #7: concurrent Router Mode requests/swaps hold continuous lease with 0 model mismatches");
+
+        // P1-11: Fatal scheduler exception propagates to /health (503) & rejects new requests (503)
+        router_srv.mark_active_scheduler_fatal("CUDA illegal memory access (XID 79)");
+        const auto hev = router_srv.health();
+        axd::server::RouterRuntimeCoordinator::Lease dead_lease;
+        const bool ok_dead = router_srv.acquire_for_request(router_srv.active_model_id(), dead_lease, st, err);
+        AXD_EXPECT(hev.http_status == 503 && hev.status_label == "unhealthy" &&
+                       hev.error_detail.find("XID 79") != std::string::npos && !ok_dead && st == 503,
+                   "P1-11: fatal scheduler death propagates to /health=503 ('unhealthy') and blocks new requests");
+      }
+
+      // P1-12: parallel_tool_calls: false / Anthropic disable_parallel_tool_use: true (non-streaming + streaming)
+      {
+        axd::server::CanonicalChatOutcome ptc_out;
+        ptc_out.id = "ptc_1"; ptc_out.model = "gemma4"; ptc_out.created_unix = 1700000100;
+        ptc_out.stop_reason = "tool_calls";
+        ptc_out.parallel_tool_calls = false;
+        ptc_out.tool_calls = {
+            {"call_1", "get_weather", R"({"city":"Seoul"})"},
+            {"call_2", "get_time", R"({"tz":"KST"})"},
+        };
+        const auto anth_j = axd::server::JsonValue::parse(axd::server::format_anthropic_message_response(ptc_out));
+        int anth_tu = 0;
+        for (const auto& blk : anth_j.find("content")->arr) {
+          if (blk.find("type") && blk.find("type")->as_string() == "tool_use") ++anth_tu;
+        }
+        const auto resp_j = axd::server::JsonValue::parse(axd::server::format_openai_response_object(ptc_out));
+        int resp_fc = 0;
+        for (const auto& item : resp_j.find("output")->arr) {
+          if (item.find("type") && item.find("type")->as_string() == "function_call") ++resp_fc;
+        }
+        const auto o_nd = axd::server::JsonValue::parse(
+            axd::server::format_ollama_chat_chunk_ndjson("gemma4", "", "", ptc_out.tool_calls, true, &ptc_out));
+        const size_t ollama_tcs = o_nd.find("message")->find("tool_calls")->arr.size();
+
+        axd::server::AnthropicSseFormatter asse_no_par("msg_np", "gemma4", 10, 0, /*parallel_tool_calls=*/false);
+        const std::string a_ev1 = asse_no_par.emit_tool_call(ptc_out.tool_calls[0]);
+        const std::string a_ev2 = asse_no_par.emit_tool_call(ptc_out.tool_calls[1]);
+
+        axd::server::ResponsesSseFormatter rsse_no_par("resp_np", "gemma4", 1700000101, /*parallel_tool_calls=*/false);
+        const std::string r_ev1 = rsse_no_par.emit_tool_call(ptc_out.tool_calls[0]);
+        const std::string r_ev2 = rsse_no_par.emit_tool_call(ptc_out.tool_calls[1]);
+
+        axd::server::ChatFormatOptions cf_np;
+        axd::server::ToolDef td_np;
+        td_np.name = "get_weather";
+        td_np.description = "weather";
+        cf_np.tools.push_back(std::move(td_np));
+        cf_np.parallel_tool_calls = false;
+        const std::string generic_np_prompt = axd::server::format_chat_messages(
+            axd::model::Family::Llama, {{"user", "hi", "", "", "", {}, {}}}, cf_np);
+
+        AXD_EXPECT(anth_tu == 1 && resp_fc == 1 && ollama_tcs == 1 &&
+                       !a_ev1.empty() && a_ev2.empty() && !r_ev1.empty() && r_ev2.empty() &&
+                       generic_np_prompt.find("at most one tool") != std::string::npos,
+                   "P1-12: parallel_tool_calls=false caps tool calls to <=1 across Anthropic/Responses/Ollama non-streaming & streaming");
+      }
+
+      // P1-13: Responses API streaming emits `response.incomplete` with `incomplete_details` on `"length"`
+      {
+        axd::server::CanonicalChatOutcome inc_out;
+        inc_out.id = "resp_trunc_1"; inc_out.model = "gemma4"; inc_out.created_unix = 1700000200;
+        inc_out.content = "Partial answer"; inc_out.stop_reason = "length";
+        axd::server::ResponsesSseFormatter rsse_inc("resp_trunc_1", "gemma4", 1700000200);
+        const std::string s_inc = rsse_inc.emit_start() + rsse_inc.emit_text_delta("Partial answer") +
+                                  rsse_inc.emit_completed(inc_out);
+        const auto obj_inc = axd::server::JsonValue::parse(axd::server::format_openai_response_object(inc_out));
+        AXD_EXPECT(s_inc.find("event: response.incomplete") != std::string::npos &&
+                       s_inc.find("\"type\":\"response.incomplete\"") != std::string::npos &&
+                       s_inc.find("event: response.completed") == std::string::npos &&
+                       obj_inc.find("status")->as_string() == "incomplete" &&
+                       obj_inc.find("incomplete_details")->find("reason")->as_string() == "max_output_tokens",
+                   "P1-13: Responses API emits response.incomplete + status='incomplete' + incomplete_details on length truncation");
+      }
+
+      // P1-14: Responses API ordered multi-item streaming (`Text A -> Tool call -> Text B`)
+      {
+        axd::server::ResponsesSseFormatter rsse_ord("resp_ord_1", "gemma4", 1700000300);
+        const std::string ev_a = rsse_ord.emit_start() + rsse_ord.emit_text_delta("Text A");
+        const std::string ev_tc = rsse_ord.emit_tool_call({"call_ord_0", "lookup", R"({"q":"x"})"});
+        const std::string ev_b = rsse_ord.emit_text_delta("Text B");
+        axd::server::CanonicalChatOutcome ord_out;
+        ord_out.id = "resp_ord_1"; ord_out.model = "gemma4"; ord_out.created_unix = 1700000300;
+        ord_out.content = "Text AText B"; ord_out.stop_reason = "stop";
+        const std::string ev_done = rsse_ord.emit_completed(ord_out);
+        const auto& items = rsse_ord.items();
+        AXD_EXPECT(items.size() == 3 &&
+                       items[0].kind == axd::server::ResponseOutputItem::Kind::Message && items[0].text == "Text A" &&
+                       items[1].kind == axd::server::ResponseOutputItem::Kind::FunctionCall && items[1].id == "fc_resp_ord_1_0" &&
+                       items[2].kind == axd::server::ResponseOutputItem::Kind::Message && items[2].text == "Text B" &&
+                       items[2].id != items[0].id &&
+                       ev_a.find("\"output_index\":0") != std::string::npos &&
+                       ev_tc.find("\"output_index\":1") != std::string::npos &&
+                       ev_b.find("\"output_index\":2") != std::string::npos &&
+                       ev_done.find("\"text\":\"Text AText B\"") == std::string::npos &&
+                       ev_done.find("\"text\":\"Text B\"") != std::string::npos,
+                   "P1-14: Responses API Text A -> Tool -> Text B produces distinct output_index 0/1/2 with fresh buffer 'Text B' (never 'Text AText B')");
+      }
+
+      // P1-15 & CX P1 #10: WebUI per-chat localStorage multi-tab sync + Router Mode single-model auto-load
+      {
+        const auto& html = axd::server::webui_playground_html();
+        AXD_EXPECT(html.find("const CHAT_PREFIX = \"axd_chat_\"") != std::string::npos &&
+                       html.find("const CHAT_INDEX_KEY = \"axd_chat_index\"") != std::string::npos &&
+                       html.find("addEventListener(\"storage\"") != std::string::npos &&
+                       html.find("syncChatsFromStorage") != std::string::npos &&
+                       html.find("localStorage.setItem(\"axd_chats\"") == std::string::npos &&
+                       html.find("async function ensureModelLoaded") != std::string::npos &&
+                       html.find("await ensureModelLoaded(chosenModel)") != std::string::npos &&
+                       html.find("serverInfo.loaded") != std::string::npos,
+                   "P1-15 & CX P1 #10: WebUI uses per-chat keys + cross-tab storage sync and auto-loads single-model Router catalog before chat");
+      }
+
+      // CX P1 #4: FITQ download requires & selects `tokenizer.json` from the same pinned revision
+      {
+        const auto comps = axd::cli::select_fitq_required_companions(
+            {"model.fitq", "tokenizer.json", "config.json", "README.md"}, true, "org/fitq-repo", "deadbeef");
+        AXD_EXPECT(comps.size() == 2 &&
+                       std::find(comps.begin(), comps.end(), "tokenizer.json") != comps.end(),
+                   "CX P1 #4: select_fitq_required_companions includes tokenizer.json for FITQ repos");
+        bool threw_no_tok = false;
+        try {
+          (void)axd::cli::select_fitq_required_companions({"model.fitq", "config.json"}, true, "org/fitq-repo", "deadbeef");
+        } catch (const std::exception&) {
+          threw_no_tok = true;
+        }
+        AXD_EXPECT(threw_no_tok,
+                   "CX P1 #4: select_fitq_required_companions rejects FITQ repo missing tokenizer.json");
+      }
+
+      // CX P1 #5: HuggingFace `@revision` / `@tag` online metadata URL + offline cache validation
+      {
+        const auto sr1 = axd::cli::parse_hf_spec("hf:wjsghk7664/AX-Demo@v1.2.3:Q4_K_M");
+        AXD_EXPECT(sr1.valid && sr1.org == "wjsghk7664" && sr1.repo == "AX-Demo" &&
+                       sr1.revision == "v1.2.3" && sr1.filter == "Q4_K_M" &&
+                       axd::cli::build_hf_metadata_url(sr1) ==
+                           "https://huggingface.co/api/models/wjsghk7664/AX-Demo/revision/v1.2.3",
+                   "CX P1 #5: parse_hf_spec & build_hf_metadata_url honor explicit @revision and :filter");
+        const auto sr2 = axd::cli::parse_hf_spec("https://huggingface.co/org/repo/tree/release-2");
+        AXD_EXPECT(sr2.valid && sr2.revision == "release-2" &&
+                       axd::cli::build_hf_metadata_url(sr2) ==
+                           "https://huggingface.co/api/models/org/repo/revision/release-2",
+                   "CX P1 #5: huggingface.co /tree/<rev> URL preserves revision");
+        AXD_EXPECT(!axd::cli::parse_hf_spec("hf:org/repo@../evil").valid &&
+                       !axd::cli::parse_hf_spec("hf:org/repo@").valid,
+                   "CX P1 #5: parse_hf_spec rejects malformed/traversal @revision");
+
+        const fs::path rev_dir = reg_dir / "cx5_offline_rev";
+        fs::create_directories(rev_dir, ec);
+        const fs::path rf_p = rev_dir / "model.gguf";
+        write_meta_gguf(rf_p, "llama", 32, 4096, true);
+        const uint64_t rfsz = fs::file_size(rf_p, ec);
+        const std::string sha_ok = "0123456789abcdef0123456789abcdef01234567";
+        {
+          std::ofstream o(rev_dir / "model.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_ok << "|oid1|" << rfsz << "|v1.0\n";
+        }
+        const auto rb = axd::cli::discover_model_bundle(rev_dir, 0);
+        axd::cli::validate_offline_cached_revision(rev_dir, rb, sha_ok);
+        axd::cli::validate_offline_cached_revision(rev_dir, rb, "v1.0");
+        bool threw_bad_tag = false, threw_bad_sha = false;
+        try { axd::cli::validate_offline_cached_revision(rev_dir, rb, "v2.0"); }
+        catch (const std::exception&) { threw_bad_tag = true; }
+        try { axd::cli::validate_offline_cached_revision(rev_dir, rb, std::string(40, 'f')); }
+        catch (const std::exception&) { threw_bad_sha = true; }
+        AXD_EXPECT(threw_bad_tag && threw_bad_sha,
+                   "CX P1 #5: validate_offline_cached_revision accepts matching SHA/tag and rejects mismatched @revision");
+      }
+    }
+
     fs::remove_all(reg_dir, ec);
   }
 
-  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 Regressions)\n");
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 + 22 P0/P1 Regressions)\n");
 }
 
 }  // namespace

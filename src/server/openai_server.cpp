@@ -1659,6 +1659,9 @@ std::string format_chat_messages(model::Family family,
       } else {
         extra_sys += "To invoke a tool, emit `<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {<parameters>}}</tool_call>`.\n";
       }
+      if (!opts.parallel_tool_calls) {
+        extra_sys += "Call at most one tool in this turn.\n";
+      }
     }
     if (!opts.response_schema_json.empty()) {
       extra_sys += "In your final response to the user, output valid JSON adhering to this JSON Schema: " +
@@ -3022,6 +3025,286 @@ int resolve_default_max_tokens() {
   return 4096;
 }
 
+std::string resolve_catalog_model_id(const std::vector<ModelCatalogInfo>& catalog,
+                                     std::string_view active_model_id,
+                                     std::string_view requested,
+                                     bool strict_match) {
+  const std::string_view req = trim_sv(requested);
+  if (catalog.empty()) {
+    if (!strict_match || req.empty() || req == "default" || req == active_model_id) {
+      return std::string(active_model_id);
+    }
+    return {};
+  }
+  if (req.empty() || req == "default") {
+    if (!active_model_id.empty()) return std::string(active_model_id);
+    return catalog[0].id;
+  }
+  for (const auto& m : catalog) {
+    if (m.id == req) return m.id;
+  }
+  const std::string req_lo = ascii_lower(req);
+  for (const auto& m : catalog) {
+    if (ascii_lower(m.id) == req_lo) return m.id;
+  }
+  const size_t colon = req_lo.find(':');
+  const std::string base_req = (colon != std::string::npos) ? req_lo.substr(0, colon) : req_lo;
+  for (const auto& m : catalog) {
+    if (ascii_lower(m.id) == base_req) return m.id;
+  }
+  if (!strict_match && catalog.size() == 1) {
+    return catalog[0].id;
+  }
+  return {};
+}
+
+HealthEvaluation evaluate_server_health(bool loading,
+                                        bool has_active,
+                                        bool scheduler_healthy,
+                                        std::string_view scheduler_fatal_error,
+                                        std::string_view load_error,
+                                        bool router_mode) {
+  HealthEvaluation ev{};
+  if (loading) {
+    ev.http_status = 503;
+    ev.status_text = "Service Unavailable";
+    ev.status_label = "loading";
+    return ev;
+  }
+  if (has_active && !scheduler_healthy) {
+    ev.http_status = 503;
+    ev.status_text = "Service Unavailable";
+    ev.status_label = "unhealthy";
+    ev.error_detail = scheduler_fatal_error.empty()
+                          ? "Inference scheduler stopped after a fatal error"
+                          : std::string(scheduler_fatal_error);
+    return ev;
+  }
+  if (!has_active && !load_error.empty() && !router_mode) {
+    ev.http_status = 500;
+    ev.status_text = "Internal Server Error";
+    ev.status_label = "error";
+    ev.error_detail = std::string(load_error);
+    return ev;
+  }
+  ev.http_status = 200;
+  ev.status_text = "OK";
+  ev.status_label = "ok";
+  return ev;
+}
+
+RouterRuntimeCoordinator::RouterRuntimeCoordinator(bool router_mode) : router_mode_(router_mode) {}
+
+void RouterRuntimeCoordinator::set_catalog(std::vector<ModelCatalogInfo> catalog) {
+  std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+  catalog_ = std::move(catalog);
+  if (active_) {
+    for (auto& m : catalog_) m.loaded = (m.id == active_->model_id);
+  }
+}
+
+void RouterRuntimeCoordinator::set_loader(LoaderFn loader) {
+  std::lock_guard<std::mutex> slk(swap_mu_);
+  std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+  loader_ = std::move(loader);
+}
+
+void RouterRuntimeCoordinator::install_runtime(std::unique_ptr<RuntimeState> rt) {
+  std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+  active_.reset();
+  active_ = std::move(rt);
+  loading_.store(false);
+  loading_model_.clear();
+  load_error_.clear();
+  for (auto& m : catalog_) m.loaded = (active_ && m.id == active_->model_id);
+}
+
+void RouterRuntimeCoordinator::mark_active_scheduler_fatal(const std::string& err_msg) {
+  std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+  if (active_) {
+    active_->scheduler_fatal_msg = err_msg;
+    active_->scheduler_healthy.store(false, std::memory_order_release);
+  }
+}
+
+HealthEvaluation RouterRuntimeCoordinator::health() const {
+  std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+  const bool has_active = (active_ != nullptr);
+  const bool sched_ok = !has_active || active_->scheduler_healthy.load(std::memory_order_acquire);
+  const std::string sched_err = has_active ? active_->scheduler_fatal_msg : std::string();
+  return evaluate_server_health(loading_.load(), has_active, sched_ok, sched_err, load_error_, router_mode_);
+}
+
+std::string RouterRuntimeCoordinator::active_model_id() const {
+  std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+  return active_ ? active_->model_id : std::string();
+}
+
+bool RouterRuntimeCoordinator::unload_model(int& http_status, std::string& err_out) {
+  std::lock_guard<std::mutex> slk(swap_mu_);
+  std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+  if (!loader_) {
+    http_status = 400;
+    err_out = "Model unload is not available because no model loader is registered";
+    return false;
+  }
+  active_.reset();
+  for (auto& m : catalog_) m.loaded = false;
+  http_status = 200;
+  err_out.clear();
+  return true;
+}
+
+bool RouterRuntimeCoordinator::swap_to_model_locked(const std::string& model_id,
+                                                    int& http_status,
+                                                    std::string& err_out) {
+  std::lock_guard<std::mutex> slk(swap_mu_);
+  LoaderFn loader_copy;
+  {
+    std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+    // Validate catalog membership BEFORE unloading any live model (P1-10)!
+    bool in_cat = false;
+    for (const auto& m : catalog_) {
+      if (m.id == model_id) { in_cat = true; break; }
+    }
+    if (!in_cat) {
+      http_status = 404;
+      err_out = "Model not found in catalog: " + model_id;
+      return false;
+    }
+    if (active_ && active_->model_id == model_id && active_->scheduler_healthy.load(std::memory_order_acquire)) {
+      http_status = 200;
+      return true;
+    }
+    loader_copy = loader_;
+  }
+  if (!loader_copy) {
+    http_status = 400;
+    err_out = "Dynamic model loading is not enabled on this server";
+    return false;
+  }
+  {
+    std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+    loading_.store(true);
+    loading_model_ = model_id;
+    load_error_.clear();
+    active_.reset();
+    for (auto& m : catalog_) m.loaded = false;
+  }
+  try {
+    auto next = loader_copy(model_id);
+    if (!next) {
+      vx::fail("Loader returned null runtime for '{}'", model_id);
+    }
+    if (next->model_id.empty()) next->model_id = model_id;
+    install_runtime(std::move(next));
+    http_status = 200;
+    return true;
+  } catch (const std::exception& e) {
+    std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
+    loading_.store(false);
+    loading_model_.clear();
+    load_error_ = e.what();
+    err_out = e.what();
+    http_status = 500;
+    return false;
+  }
+}
+
+bool RouterRuntimeCoordinator::load_model(std::string_view requested_model,
+                                          std::string& resolved_out,
+                                          int& http_status,
+                                          std::string& err_out) {
+  {
+    std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+    resolved_out = resolve_catalog_model_id(catalog_, active_ ? std::string_view(active_->model_id) : std::string_view(),
+                                            requested_model, /*strict_match=*/true);
+  }
+  if (resolved_out.empty()) {
+    http_status = 404;
+    err_out = "Model not found in catalog: " + std::string(requested_model);
+    return false;
+  }
+  return swap_to_model_locked(resolved_out, http_status, err_out);
+}
+
+bool RouterRuntimeCoordinator::acquire_for_request(std::string_view requested_model,
+                                                   Lease& out_lease,
+                                                   int& http_status,
+                                                   std::string& err_out) {
+  out_lease.release();
+  while (true) {
+    std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+    if (loading_.load()) {
+      rlk.unlock();
+      if (!router_mode_) {
+        http_status = 503;
+        err_out = "Model is still loading";
+        return false;
+      }
+      {
+        std::lock_guard<std::mutex> slk(swap_mu_);
+      }
+      continue;
+    }
+
+    if (active_) {
+      if (!active_->scheduler_healthy.load(std::memory_order_acquire)) {
+        err_out = "Scheduler unhealthy: " + active_->scheduler_fatal_msg;
+        rlk.unlock();
+        http_status = 503;
+        return false;
+      }
+      if (!router_mode_ || !loader_) {
+        out_lease = Lease(std::move(rlk), active_.get());
+        http_status = 200;
+        return true;
+      }
+      const std::string resolved = resolve_catalog_model_id(
+          catalog_, active_->model_id, requested_model, /*strict_match=*/true);
+      if (resolved.empty()) {
+        rlk.unlock();
+        http_status = 404;
+        err_out = "Model '" + std::string(requested_model) + "' not found";
+        return false;
+      }
+      if (resolved == active_->model_id) {
+        // Hold `rlk` continuously without releasing between active-model verification and inference!
+        out_lease = Lease(std::move(rlk), active_.get());
+        http_status = 200;
+        return true;
+      }
+      rlk.unlock();
+      if (!swap_to_model_locked(resolved, http_status, err_out)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (loader_) {
+      const std::string resolved = resolve_catalog_model_id(
+          catalog_, "", requested_model, /*strict_match=*/router_mode_);
+      if (resolved.empty()) {
+        const bool empty_cat = catalog_.empty();
+        rlk.unlock();
+        http_status = empty_cat ? 503 : 404;
+        err_out = empty_cat ? "No models available" : ("Model '" + std::string(requested_model) + "' not found");
+        return false;
+      }
+      rlk.unlock();
+      if (!swap_to_model_locked(resolved, http_status, err_out)) {
+        return false;
+      }
+      continue;
+    }
+
+    err_out = !load_error_.empty() ? ("Model load failed: " + load_error_) : "No model loaded";
+    rlk.unlock();
+    http_status = 503;
+    return false;
+  }
+}
+
 #if defined(AXD_HAVE_CUDA)
 
 namespace {
@@ -4028,31 +4311,9 @@ void OpenAIServer::request_stop() {
   }
 }
 
-std::string OpenAIServer::resolve_catalog_model_id_unlocked(std::string_view requested) const {
-  if (catalog_.empty()) {
-    return active_ ? active_->rt.model_id : std::string();
-  }
-  const std::string_view req = trim_sv(requested);
-  if (req.empty() || req == "default") {
-    if (active_) return active_->rt.model_id;
-    return catalog_[0].id;
-  }
-  for (const auto& m : catalog_) {
-    if (m.id == req) return m.id;
-  }
-  const std::string req_lo = ascii_lower(req);
-  for (const auto& m : catalog_) {
-    if (ascii_lower(m.id) == req_lo) return m.id;
-  }
-  const size_t colon = req_lo.find(':');
-  const std::string base_req = (colon != std::string::npos) ? req_lo.substr(0, colon) : req_lo;
-  for (const auto& m : catalog_) {
-    if (ascii_lower(m.id) == base_req) return m.id;
-  }
-  if (catalog_.size() == 1) {
-    return catalog_[0].id;
-  }
-  return {};
+std::string OpenAIServer::resolve_catalog_model_id_unlocked(std::string_view requested, bool strict_match) const {
+  return resolve_catalog_model_id(
+      catalog_, active_ ? std::string_view(active_->rt.model_id) : std::string_view(), requested, strict_match);
 }
 
 std::vector<ModelCatalogInfo> OpenAIServer::snapshot_catalog_unlocked() const {
@@ -4073,20 +4334,37 @@ std::vector<ModelCatalogInfo> OpenAIServer::snapshot_catalog_unlocked() const {
   return out;
 }
 
-bool OpenAIServer::ensure_model_loaded_locked_swap(const std::string& model_id, std::string& err_out) {
+bool OpenAIServer::ensure_model_loaded_locked_swap(const std::string& model_id,
+                                                   std::string& err_out,
+                                                   int* out_http_status) {
+  if (out_http_status) *out_http_status = 500;
   std::lock_guard<std::mutex> slk(swap_mu_);
   RouterModelLoader loader_copy;
   {
     std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
-    if (active_ && active_->rt.model_id == model_id) return true;
+    // P1-10: Verify `model_id` exists in `catalog_` BEFORE unloading any currently serving live model!
+    bool in_catalog = false;
+    for (const auto& m : catalog_) {
+      if (m.id == model_id) { in_catalog = true; break; }
+    }
+    if (!in_catalog) {
+      if (out_http_status) *out_http_status = 404;
+      err_out = "Model not found in catalog: " + model_id;
+      return false;
+    }
+    if (active_ && active_->rt.model_id == model_id && active_->scheduler && active_->scheduler->is_healthy()) {
+      if (out_http_status) *out_http_status = 200;
+      return true;
+    }
     loader_copy = router_loader_;
   }
   if (!loader_copy) {
+    if (out_http_status) *out_http_status = 400;
     err_out = "Dynamic model loading is not enabled on this server";
     return false;
   }
 
-  // Drain in-flight requests and free previous GPU VRAM BEFORE loading the next model!
+  // Drain in-flight requests (via exclusive `runtime_mu_` lock) and free previous GPU VRAM BEFORE loading next model!
   {
     std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
     loading_.store(true);
@@ -4100,6 +4378,7 @@ bool OpenAIServer::ensure_model_loaded_locked_swap(const std::string& model_id, 
     LoadedModelRuntime loaded = loader_copy(model_id);
     if (loaded.model_id.empty()) loaded.model_id = model_id;
     install_runtime(std::move(loaded));
+    if (out_http_status) *out_http_status = 200;
     return true;
   } catch (const std::exception& e) {
     std::unique_lock<std::shared_mutex> ulk(runtime_mu_);
@@ -4107,6 +4386,7 @@ bool OpenAIServer::ensure_model_loaded_locked_swap(const std::string& model_id, 
     loading_model_.clear();
     load_error_ = e.what();
     err_out = e.what();
+    if (out_http_status) *out_http_status = 500;
     return false;
   }
 }
@@ -4115,8 +4395,15 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
                                             std::string_view requested_model,
                                             bool keep_alive,
                                             std::shared_lock<std::shared_mutex>& out_lock,
-                                            ActiveRuntime*& out_rt) {
+                                            ActiveRuntime*& out_rt,
+                                            bool anthropic_error_format) {
   const NativeSock csock = static_cast<NativeSock>(sock_handle);
+  auto send_err = [&](int code, std::string_view text, std::string_view msg) -> bool {
+    if (anthropic_error_format) {
+      return send_anthropic_error(csock, code, text, msg, keep_alive, cfg_.cors_origin);
+    }
+    return send_json_error(csock, code, text, msg, keep_alive, cfg_.cors_origin);
+  };
   out_rt = nullptr;
 
   while (true) {
@@ -4124,9 +4411,8 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
     if (loading_.load()) {
       rlk.unlock();
       if (!cfg_.router_mode) {
-        (void)send_json_error(csock, 503, "Service Unavailable",
-                              "Model is still loading into GPU VRAM; retry once /health returns 200",
-                              keep_alive, cfg_.cors_origin);
+        (void)send_err(503, "Service Unavailable",
+                       "Model is still loading into GPU VRAM; retry once /health returns 200");
         return false;
       }
       // In Router Mode, serialize behind the active startup/swap load under `swap_mu_` so we never
@@ -4139,55 +4425,64 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
     }
 
     if (active_) {
+      if (!active_->scheduler || !active_->scheduler->is_healthy()) {
+        const std::string fe = active_->scheduler ? active_->scheduler->fatal_error() : "Scheduler unavailable";
+        rlk.unlock();
+        (void)send_err(503, "Service Unavailable", "Inference scheduler unhealthy: " + fe);
+        return false;
+      }
       if (!cfg_.router_mode || !router_loader_) {
         out_rt = active_.get();
         out_lock = std::move(rlk);
         return true;
       }
-      const std::string resolved = resolve_catalog_model_id_unlocked(requested_model);
-      if (resolved.empty() && !requested_model.empty()) {
+      // Strict catalog resolution in Router Mode (P1-10): unknown model returns 404 without unloading live model!
+      const std::string resolved = resolve_catalog_model_id_unlocked(requested_model, /*strict_match=*/true);
+      if (resolved.empty()) {
         std::string avail;
         for (size_t i = 0; i < catalog_.size(); ++i) {
           if (i) avail += ", ";
           avail += catalog_[i].id;
         }
         rlk.unlock();
-        (void)send_json_error(csock, 404, "Not Found",
-                              "Model '" + std::string(requested_model) + "' not found. Available: " + avail,
-                              keep_alive, cfg_.cors_origin);
+        (void)send_err(404, "Not Found",
+                       "Model '" + std::string(requested_model) + "' not found. Available: " + avail);
         return false;
       }
-      if (resolved.empty() || resolved == active_->rt.model_id) {
+      if (resolved == active_->rt.model_id) {
+        // CX P1 #7: Keep `rlk` held continuously from active-model check through inference completion!
         out_rt = active_.get();
         out_lock = std::move(rlk);
         return true;
       }
       rlk.unlock();
       std::string err;
-      if (!ensure_model_loaded_locked_swap(resolved, err)) {
-        (void)send_json_error(csock, 500, "Internal Server Error",
-                              "Failed to load model '" + resolved + "': " + err, keep_alive, cfg_.cors_origin);
+      int http_code = 500;
+      if (!ensure_model_loaded_locked_swap(resolved, err, &http_code)) {
+        (void)send_err(http_code, http_code == 404 ? "Not Found" : "Internal Server Error",
+                       "Failed to load model '" + resolved + "': " + err);
         return false;
       }
       continue;
     }
 
-    if (cfg_.router_mode && router_loader_) {
-      const std::string resolved = resolve_catalog_model_id_unlocked(requested_model);
+    if (router_loader_) {
+      const std::string resolved = resolve_catalog_model_id_unlocked(requested_model, /*strict_match=*/cfg_.router_mode);
       if (resolved.empty()) {
+        const bool empty_cat = catalog_.empty();
         rlk.unlock();
-        (void)send_json_error(csock, catalog_.empty() ? 503 : 404,
-                              catalog_.empty() ? "Service Unavailable" : "Not Found",
-                              catalog_.empty() ? "No models discovered in --models-dir"
-                                               : ("Model '" + std::string(requested_model) + "' not found"),
-                              keep_alive, cfg_.cors_origin);
+        (void)send_err(empty_cat ? 503 : 404,
+                       empty_cat ? "Service Unavailable" : "Not Found",
+                       empty_cat ? "No models discovered in --models-dir"
+                                 : ("Model '" + std::string(requested_model) + "' not found"));
         return false;
       }
       rlk.unlock();
       std::string err;
-      if (!ensure_model_loaded_locked_swap(resolved, err)) {
-        (void)send_json_error(csock, 500, "Internal Server Error",
-                              "Failed to load model '" + resolved + "': " + err, keep_alive, cfg_.cors_origin);
+      int http_code = 500;
+      if (!ensure_model_loaded_locked_swap(resolved, err, &http_code)) {
+        (void)send_err(http_code, http_code == 404 ? "Not Found" : "Internal Server Error",
+                       "Failed to load model '" + resolved + "': " + err);
         return false;
       }
       continue;
@@ -4196,7 +4491,7 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
     const std::string msg = !load_error_.empty() ? ("Model load failed: " + load_error_)
                                                  : "Model is still loading into GPU VRAM";
     rlk.unlock();
-    (void)send_json_error(csock, 503, "Service Unavailable", msg, keep_alive, cfg_.cors_origin);
+    (void)send_err(503, "Service Unavailable", msg);
     return false;
   }
 }
@@ -4460,23 +4755,36 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
                                        webui_playground_html(), req.method == "HEAD", keep_alive, cfg_.cors_origin);
     } else if ((req.method == "GET" || req.method == "HEAD") && (req.path == "/health" || req.path == "/v1/health")) {
       std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
-      const bool is_loading = loading_.load();
+      const bool has_active = (active_ != nullptr);
+      const bool sched_healthy = !has_active || (active_->scheduler && active_->scheduler->is_healthy());
+      const std::string sched_err =
+          (has_active && active_->scheduler) ? active_->scheduler->fatal_error() : std::string();
+      const HealthEvaluation hev = evaluate_server_health(
+          loading_.load(), has_active, sched_healthy, sched_err, load_error_, cfg_.router_mode);
       vx::JsonWriter jw;
       jw.begin_object();
-      if (is_loading) {
+      if (hev.status_label == "loading") {
         jw.key("status").value("loading");
         jw.key("model").value(loading_model_.empty() ? cfg_.model_id : loading_model_);
         jw.key("router_mode").value(cfg_.router_mode);
         jw.end_object();
         rlk.unlock();
-        ok_continue = send_http_response(csock, 503, "Service Unavailable", "application/json; charset=utf-8",
+        ok_continue = send_http_response(csock, hev.http_status, hev.status_text, "application/json; charset=utf-8",
                                          jw.str(), req.method == "HEAD", keep_alive, cfg_.cors_origin);
-      } else if (!active_ && !load_error_.empty() && !cfg_.router_mode) {
-        jw.key("status").value("error");
-        jw.key("error").value(load_error_);
+      } else if (hev.status_label == "unhealthy") {
+        jw.key("status").value("unhealthy");
+        jw.key("model").value(active_->rt.model_id);
+        jw.key("error").value(hev.error_detail);
         jw.end_object();
         rlk.unlock();
-        ok_continue = send_http_response(csock, 500, "Internal Server Error", "application/json; charset=utf-8",
+        ok_continue = send_http_response(csock, hev.http_status, hev.status_text, "application/json; charset=utf-8",
+                                         jw.str(), req.method == "HEAD", keep_alive, cfg_.cors_origin);
+      } else if (hev.status_label == "error") {
+        jw.key("status").value("error");
+        jw.key("error").value(hev.error_detail);
+        jw.end_object();
+        rlk.unlock();
+        ok_continue = send_http_response(csock, hev.http_status, hev.status_text, "application/json; charset=utf-8",
                                          jw.str(), req.method == "HEAD", keep_alive, cfg_.cors_origin);
       } else {
         jw.key("status").value("ok");
@@ -4683,15 +4991,18 @@ bool OpenAIServer::handle_router_load(uintptr_t sock_handle, const std::string& 
   std::string resolved;
   {
     std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
-    resolved = resolve_catalog_model_id_unlocked(req_m);
+    resolved = resolve_catalog_model_id_unlocked(req_m, /*strict_match=*/true);
   }
   if (resolved.empty()) {
     return send_json_error(csock, 404, "Not Found", "Model not found in catalog: " + req_m,
                            keep_alive, cfg_.cors_origin);
   }
   std::string err;
-  if (!ensure_model_loaded_locked_swap(resolved, err)) {
-    return send_json_error(csock, 500, "Internal Server Error", err, keep_alive, cfg_.cors_origin);
+  int http_code = 500;
+  if (!ensure_model_loaded_locked_swap(resolved, err, &http_code)) {
+    return send_json_error(csock, http_code,
+                           http_code == 404 ? "Not Found" : (http_code == 400 ? "Bad Request" : "Internal Server Error"),
+                           err, keep_alive, cfg_.cors_origin);
   }
   vx::JsonWriter jw;
   jw.begin_object();
@@ -4709,9 +5020,11 @@ bool OpenAIServer::handle_router_unload(uintptr_t sock_handle, bool keep_alive) 
     std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
     has_loader = static_cast<bool>(router_loader_);
   }
-  if (!cfg_.router_mode || !has_loader) {
+  // P1-9: Allow unload whenever a reload callback is registered (both Router Mode and reloadable single-model
+  // servers), and refuse when `router_loader_` is null so unload can never brick a non-reloadable server!
+  if (!has_loader) {
     return send_json_error(csock, 400, "Bad Request",
-                           "Model unload is only available in Router Mode (--models-dir)",
+                           "Model unload is not available because no dynamic model reloader is configured",
                            keep_alive, cfg_.cors_origin);
   }
   unload_runtime();
@@ -4760,12 +5073,14 @@ bool OpenAIServer::handle_ollama_show(uintptr_t sock_handle, const std::string& 
   {
     std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
     cat = snapshot_catalog_unlocked();
-    resolved = resolve_catalog_model_id_unlocked(req_name);
+    resolved = resolve_catalog_model_id_unlocked(req_name, /*strict_match=*/true);
   }
-  for (const auto& m : cat) {
-    if (m.id == resolved || (!cat.empty() && resolved.empty())) {
-      return send_http_response(csock, 200, "OK", "application/json; charset=utf-8",
-                                format_ollama_show_json(m), false, keep_alive, cfg_.cors_origin);
+  if (!resolved.empty()) {
+    for (const auto& m : cat) {
+      if (m.id == resolved) {
+        return send_http_response(csock, 200, "OK", "application/json; charset=utf-8",
+                                  format_ollama_show_json(m), false, keep_alive, cfg_.cors_origin);
+      }
     }
   }
   return send_json_error(csock, 404, "Not Found", "Model not found: " + req_name, keep_alive, cfg_.cors_origin);
@@ -6694,6 +7009,39 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   std::string acc_content;
   std::string acc_reasoning;
   std::vector<ToolCall> acc_tool_calls;
+  std::vector<ResponseOutputItem> ordered_resp_items;
+  int resp_rs_seq = 0;
+  int resp_msg_seq = 0;
+  int resp_fc_seq = 0;
+  auto record_resp_reasoning = [&](std::string_view delta) {
+    if (delta.empty()) return;
+    if (ordered_resp_items.empty() || ordered_resp_items.back().kind != ResponseOutputItem::Kind::Reasoning) {
+      ResponseOutputItem it;
+      it.kind = ResponseOutputItem::Kind::Reasoning;
+      it.id = (resp_rs_seq == 0) ? ("rs_" + req_id) : ("rs_" + req_id + "_" + std::to_string(resp_rs_seq));
+      ++resp_rs_seq;
+      ordered_resp_items.push_back(std::move(it));
+    }
+    ordered_resp_items.back().text.append(delta.data(), delta.size());
+  };
+  auto record_resp_text = [&](std::string_view delta) {
+    if (delta.empty()) return;
+    if (ordered_resp_items.empty() || ordered_resp_items.back().kind != ResponseOutputItem::Kind::Message) {
+      ResponseOutputItem it;
+      it.kind = ResponseOutputItem::Kind::Message;
+      it.id = (resp_msg_seq == 0) ? ("msg_" + req_id) : ("msg_" + req_id + "_" + std::to_string(resp_msg_seq));
+      ++resp_msg_seq;
+      ordered_resp_items.push_back(std::move(it));
+    }
+    ordered_resp_items.back().text.append(delta.data(), delta.size());
+  };
+  auto record_resp_tool = [&](const ToolCall& tc) {
+    ResponseOutputItem it;
+    it.kind = ResponseOutputItem::Kind::FunctionCall;
+    it.id = "fc_" + req_id + "_" + std::to_string(resp_fc_seq++);
+    it.tool_call = tc;
+    ordered_resp_items.push_back(std::move(it));
+  };
 
   const bool stream = cin.stream;
   const bool chunked_ka = stream && keep_alive;
@@ -6704,9 +7052,11 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   std::unique_ptr<AnthropicSseFormatter> anth_sse;
   std::unique_ptr<ResponsesSseFormatter> resp_sse;
   if (stream && wire == CanonicalWire::Anthropic) {
-    anth_sse = std::make_unique<AnthropicSseFormatter>(req_id, active_model_id, prompt_len, 0);
+    anth_sse = std::make_unique<AnthropicSseFormatter>(
+        req_id, active_model_id, prompt_len, 0, fmt_opts.parallel_tool_calls);
   } else if (stream && wire == CanonicalWire::Responses) {
-    resp_sse = std::make_unique<ResponsesSseFormatter>(req_id, active_model_id, created_ts);
+    resp_sse = std::make_unique<ResponsesSseFormatter>(
+        req_id, active_model_id, created_ts, fmt_opts.parallel_tool_calls);
   }
 
   auto emit_frame = [&](const std::string& frame) -> bool {
@@ -6781,7 +7131,13 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       matched_stop = stop_filter.push(chunk.content_delta, emit_text);
       if (!emit_text.empty()) acc_content += emit_text;
     }
-    if (!chunk.reasoning_delta.empty()) acc_reasoning += chunk.reasoning_delta;
+    if (!chunk.reasoning_delta.empty()) {
+      acc_reasoning += chunk.reasoning_delta;
+      record_resp_reasoning(chunk.reasoning_delta);
+    }
+    if (!emit_text.empty() && !buffer_non_muse_forced_tool) {
+      record_resp_text(emit_text);
+    }
 
     std::vector<ToolCall> accepted_tcs;
     for (auto& tc : chunk.tool_calls) {
@@ -6792,6 +7148,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       if (tc.id.empty()) {
         tc.id = "toolu_axd_" + std::to_string(req_num) + "_" + std::to_string(acc_tool_calls.size());
       }
+      record_resp_tool(tc);
       acc_tool_calls.push_back(tc);
       accepted_tcs.push_back(std::move(tc));
     }
@@ -6939,6 +7296,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   const std::string held = stop_filter.flush();
   if (!held.empty()) {
     acc_content += held;
+    if (!buffer_non_muse_forced_tool) record_resp_text(held);
     if (stream && !buffer_non_muse_forced_tool && !client_disconnected.load()) {
       std::lock_guard<std::mutex> slk(stream_mu);
       (void)emit_delta_locked("", held, {});
@@ -6950,6 +7308,10 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
     if (!generic_tcs.empty()) {
       if (buffer_non_muse_forced_tool || fmt_opts.tool_choice != ToolChoiceMode::Auto) {
         acc_content.clear();
+        ordered_resp_items.erase(
+            std::remove_if(ordered_resp_items.begin(), ordered_resp_items.end(),
+                           [](const ResponseOutputItem& it) { return it.kind == ResponseOutputItem::Kind::Message; }),
+            ordered_resp_items.end());
       }
       MuseParsedChunk tc_ch;
       tc_ch.tool_calls = std::move(generic_tcs);
@@ -6966,6 +7328,12 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   outcome.content = std::move(acc_content);
   outcome.reasoning = std::move(acc_reasoning);
   outcome.tool_calls = std::move(acc_tool_calls);
+  outcome.parallel_tool_calls = fmt_opts.parallel_tool_calls;
+  if (resp_sse && !resp_sse->items().empty()) {
+    outcome.response_items = resp_sse->items();
+  } else if (!ordered_resp_items.empty()) {
+    outcome.response_items = std::move(ordered_resp_items);
+  }
   if (!outcome.tool_calls.empty()) outcome.stop_reason = "tool_calls";
   else if (stop_filter.hit_stop()) outcome.stop_reason = "stop_sequence";
   else if (res.hit_stop_token) outcome.stop_reason = "stop";
@@ -7048,7 +7416,9 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
   }
   std::shared_lock<std::shared_mutex> rlk;
   ActiveRuntime* rt = nullptr;
-  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt)) return false;
+  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt, /*anthropic_error_format=*/true)) {
+    return false;
+  }
   return run_canonical_chat(*rt, sock_handle, cin, CanonicalWire::Anthropic, keep_alive, nullptr);
 }
 
@@ -7068,7 +7438,9 @@ bool OpenAIServer::handle_anthropic_count_tokens(uintptr_t sock_handle, const st
   }
   std::shared_lock<std::shared_mutex> rlk;
   ActiveRuntime* rt = nullptr;
-  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt)) return false;
+  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt, /*anthropic_error_format=*/true)) {
+    return false;
+  }
   PreparedCanonicalPrompt prep;
   std::string prep_err;
   if (!prepare_canonical_prompt(*rt, cin, prep, prep_err)) {

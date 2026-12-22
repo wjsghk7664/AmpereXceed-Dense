@@ -352,13 +352,14 @@ std::string format_anthropic_message_response(const CanonicalChatOutcome& o) {
     jw.key("thinking").value(o.reasoning);
     jw.end_object();
   }
-  if (!o.content.empty() || o.tool_calls.empty()) {
+  const auto effective_tcs = apply_parallel_tool_call_limit(o.tool_calls, o.parallel_tool_calls);
+  if (!o.content.empty() || effective_tcs.empty()) {
     jw.begin_object();
     jw.key("type").value("text");
     jw.key("text").value(o.content);
     jw.end_object();
   }
-  for (const auto& tc : o.tool_calls) {
+  for (const auto& tc : effective_tcs) {
     jw.begin_object();
     jw.key("type").value("tool_use");
     jw.key("id").value(tc.id);
@@ -385,14 +386,21 @@ std::string format_anthropic_message_response(const CanonicalChatOutcome& o) {
   return jw.str();
 }
 
+std::vector<ToolCall> apply_parallel_tool_call_limit(const std::vector<ToolCall>& calls, bool parallel_tool_calls) {
+  if (parallel_tool_calls || calls.size() <= 1) return calls;
+  return {calls.front()};
+}
+
 AnthropicSseFormatter::AnthropicSseFormatter(std::string msg_id,
                                              std::string model,
                                              int input_tokens,
-                                             int cached_input_tokens)
+                                             int cached_input_tokens,
+                                             bool parallel_tool_calls)
     : msg_id_(std::move(msg_id)),
       model_(std::move(model)),
       input_tokens_(input_tokens),
-      cached_input_tokens_(cached_input_tokens) {}
+      cached_input_tokens_(cached_input_tokens),
+      parallel_tool_calls_(parallel_tool_calls) {}
 
 std::string AnthropicSseFormatter::close_active_block() {
   if (active_block_idx_ < 0) return {};
@@ -497,6 +505,8 @@ std::string AnthropicSseFormatter::emit_text_delta(std::string_view delta) {
 }
 
 std::string AnthropicSseFormatter::emit_tool_call(const ToolCall& tc) {
+  if (!parallel_tool_calls_ && emitted_tool_calls_ >= 1) return {};
+  ++emitted_tool_calls_;
   std::string out;
   if (!started_) out += emit_start();
   out += close_active_block();
@@ -768,56 +778,129 @@ bool parse_openai_responses_request(const JsonValue& body,
 }
 
 std::string format_openai_response_object(const CanonicalChatOutcome& o) {
-  const std::string status = (o.stop_reason == "length") ? "incomplete" : "completed";
+  const bool is_incomplete = (o.stop_reason == "length");
+  const std::string status = is_incomplete ? "incomplete" : "completed";
   vx::JsonWriter jw;
   jw.begin_object();
   jw.key("id").value(o.id);
   jw.key("object").value("response");
   jw.key("created_at").value(o.created_unix);
   jw.key("status").value(status);
+  if (is_incomplete) {
+    jw.key("incomplete_details").begin_object();
+    jw.key("reason").value("max_output_tokens");
+    jw.end_object();
+  } else {
+    jw.key("incomplete_details").null();
+  }
   jw.key("model").value(o.model);
   jw.key("output").begin_array();
-  if (!o.reasoning.empty()) {
-    jw.begin_object();
-    jw.key("id").value("rs_" + o.id);
-    jw.key("type").value("reasoning");
-    jw.key("status").value("completed");
-    jw.key("summary").begin_array();
-    jw.begin_object();
-    jw.key("type").value("summary_text");
-    jw.key("text").value(o.reasoning);
-    jw.end_object();
-    jw.end_array();
-    jw.end_object();
-  }
-  if (!o.content.empty() || o.tool_calls.empty()) {
-    jw.begin_object();
-    jw.key("id").value("msg_" + o.id);
-    jw.key("type").value("message");
-    jw.key("status").value("completed");
-    jw.key("role").value("assistant");
-    jw.key("content").begin_array();
-    jw.begin_object();
-    jw.key("type").value("output_text");
-    jw.key("text").value(o.content);
-    jw.key("annotations").begin_array().end_array();
-    jw.end_object();
-    jw.end_array();
-    jw.end_object();
-  }
-  for (size_t i = 0; i < o.tool_calls.size(); ++i) {
-    const auto& tc = o.tool_calls[i];
-    jw.begin_object();
-    jw.key("id").value("fc_" + o.id + "_" + std::to_string(i));
-    jw.key("type").value("function_call");
-    jw.key("status").value("completed");
-    jw.key("call_id").value(tc.id);
-    jw.key("name").value(tc.name);
-    jw.key("arguments").value(tc.arguments);
-    jw.end_object();
+
+  std::string aggregate_output_text = o.content;
+  if (!o.response_items.empty()) {
+    size_t fc_emitted = 0;
+    size_t msg_emitted = 0;
+    size_t rs_emitted = 0;
+    std::string joined_msg_text;
+    for (const auto& item : o.response_items) {
+      if (item.kind == ResponseOutputItem::Kind::Reasoning) {
+        const std::string item_id = !item.id.empty()
+                                        ? item.id
+                                        : (rs_emitted == 0 ? ("rs_" + o.id)
+                                                           : ("rs_" + o.id + "_" + std::to_string(rs_emitted)));
+        ++rs_emitted;
+        jw.begin_object();
+        jw.key("id").value(item_id);
+        jw.key("type").value("reasoning");
+        jw.key("status").value("completed");
+        jw.key("summary").begin_array();
+        jw.begin_object();
+        jw.key("type").value("summary_text");
+        jw.key("text").value(item.text);
+        jw.end_object();
+        jw.end_array();
+        jw.end_object();
+      } else if (item.kind == ResponseOutputItem::Kind::Message) {
+        const std::string item_id = !item.id.empty()
+                                        ? item.id
+                                        : (msg_emitted == 0 ? ("msg_" + o.id)
+                                                            : ("msg_" + o.id + "_" + std::to_string(msg_emitted)));
+        ++msg_emitted;
+        joined_msg_text += item.text;
+        jw.begin_object();
+        jw.key("id").value(item_id);
+        jw.key("type").value("message");
+        jw.key("status").value("completed");
+        jw.key("role").value("assistant");
+        jw.key("content").begin_array();
+        jw.begin_object();
+        jw.key("type").value("output_text");
+        jw.key("text").value(item.text);
+        jw.key("annotations").begin_array().end_array();
+        jw.end_object();
+        jw.end_array();
+        jw.end_object();
+      } else if (item.kind == ResponseOutputItem::Kind::FunctionCall) {
+        if (!o.parallel_tool_calls && fc_emitted >= 1) continue;
+        const std::string item_id = !item.id.empty()
+                                        ? item.id
+                                        : ("fc_" + o.id + "_" + std::to_string(fc_emitted));
+        ++fc_emitted;
+        jw.begin_object();
+        jw.key("id").value(item_id);
+        jw.key("type").value("function_call");
+        jw.key("status").value("completed");
+        jw.key("call_id").value(item.tool_call.id);
+        jw.key("name").value(item.tool_call.name);
+        jw.key("arguments").value(item.tool_call.arguments);
+        jw.end_object();
+      }
+    }
+    if (aggregate_output_text.empty()) aggregate_output_text = std::move(joined_msg_text);
+  } else {
+    const auto effective_tcs = apply_parallel_tool_call_limit(o.tool_calls, o.parallel_tool_calls);
+    if (!o.reasoning.empty()) {
+      jw.begin_object();
+      jw.key("id").value("rs_" + o.id);
+      jw.key("type").value("reasoning");
+      jw.key("status").value("completed");
+      jw.key("summary").begin_array();
+      jw.begin_object();
+      jw.key("type").value("summary_text");
+      jw.key("text").value(o.reasoning);
+      jw.end_object();
+      jw.end_array();
+      jw.end_object();
+    }
+    if (!o.content.empty() || effective_tcs.empty()) {
+      jw.begin_object();
+      jw.key("id").value("msg_" + o.id);
+      jw.key("type").value("message");
+      jw.key("status").value("completed");
+      jw.key("role").value("assistant");
+      jw.key("content").begin_array();
+      jw.begin_object();
+      jw.key("type").value("output_text");
+      jw.key("text").value(o.content);
+      jw.key("annotations").begin_array().end_array();
+      jw.end_object();
+      jw.end_array();
+      jw.end_object();
+    }
+    for (size_t i = 0; i < effective_tcs.size(); ++i) {
+      const auto& tc = effective_tcs[i];
+      jw.begin_object();
+      jw.key("id").value("fc_" + o.id + "_" + std::to_string(i));
+      jw.key("type").value("function_call");
+      jw.key("status").value("completed");
+      jw.key("call_id").value(tc.id);
+      jw.key("name").value(tc.name);
+      jw.key("arguments").value(tc.arguments);
+      jw.end_object();
+    }
   }
   jw.end_array();
-  jw.key("output_text").value(o.content);
+  jw.key("output_text").value(aggregate_output_text);
   jw.key("usage").begin_object();
   jw.key("input_tokens").value(o.prompt_tokens);
   jw.key("input_tokens_details").begin_object();
@@ -830,12 +913,14 @@ std::string format_openai_response_object(const CanonicalChatOutcome& o) {
   return jw.str();
 }
 
-ResponsesSseFormatter::ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_unix)
+ResponsesSseFormatter::ResponsesSseFormatter(std::string resp_id,
+                                             std::string model,
+                                             int64_t created_unix,
+                                             bool parallel_tool_calls)
     : resp_id_(std::move(resp_id)),
       model_(std::move(model)),
       created_unix_(created_unix),
-      reasoning_item_id_("rs_" + resp_id_),
-      message_item_id_("msg_" + resp_id_) {}
+      parallel_tool_calls_(parallel_tool_calls) {}
 
 std::string ResponsesSseFormatter::emit_start() {
   if (started_) return {};
@@ -875,22 +960,23 @@ std::string ResponsesSseFormatter::emit_start() {
 }
 
 std::string ResponsesSseFormatter::close_reasoning_if_open() {
-  if (reasoning_out_idx_ < 0) return {};
-  const int idx = reasoning_out_idx_;
-  reasoning_out_idx_ = -1;
+  if (active_reasoning_idx_ < 0) return {};
+  const int idx = active_reasoning_idx_;
+  active_reasoning_idx_ = -1;
+  const auto& item = items_[static_cast<size_t>(idx)];
   vx::JsonWriter jw;
   jw.begin_object();
   jw.key("type").value("response.output_item.done");
   jw.key("sequence_number").value(seq_++);
   jw.key("output_index").value(idx);
   jw.key("item").begin_object();
-  jw.key("id").value(reasoning_item_id_);
+  jw.key("id").value(item.id);
   jw.key("type").value("reasoning");
   jw.key("status").value("completed");
   jw.key("summary").begin_array();
   jw.begin_object();
   jw.key("type").value("summary_text");
-  jw.key("text").value(full_reasoning_);
+  jw.key("text").value(item.text);
   jw.end_object();
   jw.end_array();
   jw.end_object();
@@ -899,19 +985,20 @@ std::string ResponsesSseFormatter::close_reasoning_if_open() {
 }
 
 std::string ResponsesSseFormatter::close_text_if_open() {
-  if (message_out_idx_ < 0) return {};
-  const int idx = message_out_idx_;
-  message_out_idx_ = -1;
+  if (active_message_idx_ < 0) return {};
+  const int idx = active_message_idx_;
+  active_message_idx_ = -1;
+  const auto& item = items_[static_cast<size_t>(idx)];
   std::string out;
   {
     vx::JsonWriter td;
     td.begin_object();
     td.key("type").value("response.output_text.done");
     td.key("sequence_number").value(seq_++);
-    td.key("item_id").value(message_item_id_);
+    td.key("item_id").value(item.id);
     td.key("output_index").value(idx);
     td.key("content_index").value(0);
-    td.key("text").value(full_text_);
+    td.key("text").value(item.text);
     td.end_object();
     out += sse_event("response.output_text.done", td.str());
   }
@@ -922,14 +1009,14 @@ std::string ResponsesSseFormatter::close_text_if_open() {
     id.key("sequence_number").value(seq_++);
     id.key("output_index").value(idx);
     id.key("item").begin_object();
-    id.key("id").value(message_item_id_);
+    id.key("id").value(item.id);
     id.key("type").value("message");
     id.key("status").value("completed");
     id.key("role").value("assistant");
     id.key("content").begin_array();
     id.begin_object();
     id.key("type").value("output_text");
-    id.key("text").value(full_text_);
+    id.key("text").value(item.text);
     id.key("annotations").begin_array().end_array();
     id.end_object();
     id.end_array();
@@ -944,15 +1031,22 @@ std::string ResponsesSseFormatter::emit_reasoning_delta(std::string_view delta) 
   if (delta.empty()) return {};
   std::string out;
   if (!started_) out += emit_start();
-  if (reasoning_out_idx_ < 0) {
-    reasoning_out_idx_ = next_output_idx_++;
+  out += close_text_if_open();
+  if (active_reasoning_idx_ < 0) {
+    const int rseq = next_reasoning_seq_++;
+    ResponseOutputItem item;
+    item.kind = ResponseOutputItem::Kind::Reasoning;
+    item.id = (rseq == 0) ? ("rs_" + resp_id_) : ("rs_" + resp_id_ + "_" + std::to_string(rseq));
+    active_reasoning_idx_ = static_cast<int>(items_.size());
+    items_.push_back(std::move(item));
+    const auto& cur = items_[static_cast<size_t>(active_reasoning_idx_)];
     vx::JsonWriter jw;
     jw.begin_object();
     jw.key("type").value("response.output_item.added");
     jw.key("sequence_number").value(seq_++);
-    jw.key("output_index").value(reasoning_out_idx_);
+    jw.key("output_index").value(active_reasoning_idx_);
     jw.key("item").begin_object();
-    jw.key("id").value(reasoning_item_id_);
+    jw.key("id").value(cur.id);
     jw.key("type").value("reasoning");
     jw.key("status").value("in_progress");
     jw.key("summary").begin_array().end_array();
@@ -960,13 +1054,14 @@ std::string ResponsesSseFormatter::emit_reasoning_delta(std::string_view delta) 
     jw.end_object();
     out += sse_event("response.output_item.added", jw.str());
   }
-  full_reasoning_.append(delta.data(), delta.size());
+  auto& cur = items_[static_cast<size_t>(active_reasoning_idx_)];
+  cur.text.append(delta.data(), delta.size());
   vx::JsonWriter dj;
   dj.begin_object();
   dj.key("type").value("response.reasoning_summary_text.delta");
   dj.key("sequence_number").value(seq_++);
-  dj.key("item_id").value(reasoning_item_id_);
-  dj.key("output_index").value(reasoning_out_idx_);
+  dj.key("item_id").value(cur.id);
+  dj.key("output_index").value(active_reasoning_idx_);
   dj.key("summary_index").value(0);
   dj.key("delta").value(delta);
   dj.end_object();
@@ -979,16 +1074,22 @@ std::string ResponsesSseFormatter::emit_text_delta(std::string_view delta) {
   std::string out;
   if (!started_) out += emit_start();
   out += close_reasoning_if_open();
-  if (message_out_idx_ < 0) {
-    message_out_idx_ = next_output_idx_++;
+  if (active_message_idx_ < 0) {
+    const int mseq = next_message_seq_++;
+    ResponseOutputItem item;
+    item.kind = ResponseOutputItem::Kind::Message;
+    item.id = (mseq == 0) ? ("msg_" + resp_id_) : ("msg_" + resp_id_ + "_" + std::to_string(mseq));
+    active_message_idx_ = static_cast<int>(items_.size());
+    items_.push_back(std::move(item));
+    const auto& cur = items_[static_cast<size_t>(active_message_idx_)];
     {
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("type").value("response.output_item.added");
       jw.key("sequence_number").value(seq_++);
-      jw.key("output_index").value(message_out_idx_);
+      jw.key("output_index").value(active_message_idx_);
       jw.key("item").begin_object();
-      jw.key("id").value(message_item_id_);
+      jw.key("id").value(cur.id);
       jw.key("type").value("message");
       jw.key("status").value("in_progress");
       jw.key("role").value("assistant");
@@ -1002,8 +1103,8 @@ std::string ResponsesSseFormatter::emit_text_delta(std::string_view delta) {
       cp.begin_object();
       cp.key("type").value("response.content_part.added");
       cp.key("sequence_number").value(seq_++);
-      cp.key("item_id").value(message_item_id_);
-      cp.key("output_index").value(message_out_idx_);
+      cp.key("item_id").value(cur.id);
+      cp.key("output_index").value(active_message_idx_);
       cp.key("content_index").value(0);
       cp.key("part").begin_object();
       cp.key("type").value("output_text");
@@ -1014,13 +1115,14 @@ std::string ResponsesSseFormatter::emit_text_delta(std::string_view delta) {
       out += sse_event("response.content_part.added", cp.str());
     }
   }
-  full_text_.append(delta.data(), delta.size());
+  auto& cur = items_[static_cast<size_t>(active_message_idx_)];
+  cur.text.append(delta.data(), delta.size());
   vx::JsonWriter dj;
   dj.begin_object();
   dj.key("type").value("response.output_text.delta");
   dj.key("sequence_number").value(seq_++);
-  dj.key("item_id").value(message_item_id_);
-  dj.key("output_index").value(message_out_idx_);
+  dj.key("item_id").value(cur.id);
+  dj.key("output_index").value(active_message_idx_);
   dj.key("content_index").value(0);
   dj.key("delta").value(delta);
   dj.end_object();
@@ -1029,13 +1131,19 @@ std::string ResponsesSseFormatter::emit_text_delta(std::string_view delta) {
 }
 
 std::string ResponsesSseFormatter::emit_tool_call(const ToolCall& tc) {
+  if (!parallel_tool_calls_ && next_tool_call_idx_ >= 1) return {};
   std::string out;
   if (!started_) out += emit_start();
   out += close_reasoning_if_open();
   out += close_text_if_open();
-  const int idx = next_output_idx_++;
+  const int idx = static_cast<int>(items_.size());
   const int tc_seq = next_tool_call_idx_++;
   const std::string item_id = "fc_" + resp_id_ + "_" + std::to_string(tc_seq);
+  ResponseOutputItem item;
+  item.kind = ResponseOutputItem::Kind::FunctionCall;
+  item.id = item_id;
+  item.tool_call = tc;
+  items_.push_back(std::move(item));
   {
     vx::JsonWriter jw;
     jw.begin_object();
@@ -1100,13 +1208,23 @@ std::string ResponsesSseFormatter::emit_completed(const CanonicalChatOutcome& fi
   if (!started_) out += emit_start();
   out += close_reasoning_if_open();
   out += close_text_if_open();
+
+  CanonicalChatOutcome eff = final_outcome;
+  if (!items_.empty()) {
+    eff.response_items = items_;
+  }
+  if (!parallel_tool_calls_) eff.parallel_tool_calls = false;
+
+  const bool is_incomplete = (eff.stop_reason == "length");
+  const std::string_view ev_name = is_incomplete ? std::string_view("response.incomplete")
+                                                 : std::string_view("response.completed");
   vx::JsonWriter jw;
   jw.begin_object();
-  jw.key("type").value("response.completed");
+  jw.key("type").value(ev_name);
   jw.key("sequence_number").value(seq_++);
-  jw.key("response").raw(format_openai_response_object(final_outcome));
+  jw.key("response").raw(format_openai_response_object(eff));
   jw.end_object();
-  out += sse_event("response.completed", jw.str());
+  out += sse_event(ev_name, jw.str());
   return out;
 }
 
@@ -1120,6 +1238,7 @@ void parse_ollama_options(const JsonValue& body, CanonicalChatInput& out) {
   if (const auto* m = body.find("model"); m && m->is_string()) out.requested_model = m->str;
   out.stream = true;
   if (const auto* st = body.find("stream"); st && st->is_bool()) out.stream = st->b;
+  if (const auto* ptc = body.find("parallel_tool_calls"); ptc && ptc->is_bool()) out.parallel_tool_calls = ptc->b;
   if (const auto* th = body.find("think"); th && th->is_bool()) {
     out.has_explicit_thinking = true;
     out.explicit_thinking = th->b;
@@ -1280,9 +1399,13 @@ std::string format_ollama_chat_chunk_ndjson(std::string_view model,
   jw.key("role").value("assistant");
   jw.key("content").value(content_delta);
   if (!thinking_delta.empty()) jw.key("thinking").value(thinking_delta);
-  if (!tool_calls.empty()) {
+  const auto effective_tcs =
+      (final_outcome && !final_outcome->parallel_tool_calls)
+          ? apply_parallel_tool_call_limit(tool_calls, false)
+          : tool_calls;
+  if (!effective_tcs.empty()) {
     jw.key("tool_calls").begin_array();
-    for (const auto& tc : tool_calls) {
+    for (const auto& tc : effective_tcs) {
       jw.begin_object();
       jw.key("function").begin_object();
       jw.key("name").value(tc.name);

@@ -392,12 +392,64 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
 void ContinuousBatchScheduler::stop() {
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) return;
     stop_ = true;
   }
   q_cv_.notify_all();
   if (worker_.joinable()) {
     worker_.join();
+  }
+}
+
+std::string ContinuousBatchScheduler::fatal_error() const {
+  std::lock_guard<std::mutex> lk(snap_mu_);
+  return fatal_error_msg_;
+}
+
+void ContinuousBatchScheduler::handle_fatal_exception(const std::string& msg) {
+  std::fprintf(stderr, "[SCHEDULER] FATAL worker exception: %s\n", msg.c_str());
+  std::fflush(stderr);
+  {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    if (fatal_error_msg_.empty()) fatal_error_msg_ = msg;
+    metrics_.active_slots = 0;
+    metrics_.prefilling_slots = 0;
+    metrics_.decoding_slots = 0;
+    for (auto& ss : cached_slots_) {
+      ss.active = false;
+      ss.state = "error";
+    }
+  }
+  fatal_error_.store(true, std::memory_order_release);
+
+  const std::string err_txt = "Fatal scheduler error: " + msg;
+  // Fail all active slots without invoking potentially-corrupted GPU state.
+  for (auto& s : slots_) {
+    if (s.phase != SlotPhase::Idle && s.handle) {
+      s.res.error = err_txt;
+      s.handle->finish(std::move(s.res));
+      s.handle.reset();
+      s.phase = SlotPhase::Idle;
+    }
+  }
+
+  std::deque<PendingJob> rem_jobs;
+  std::deque<PendingEmbedding> rem_embs;
+  {
+    std::lock_guard<std::mutex> lk(q_mu_);
+    stop_ = true;
+    rem_jobs.swap(pending_jobs_);
+    rem_embs.swap(pending_embeddings_);
+  }
+  q_cv_.notify_all();
+  for (auto& j : rem_jobs) {
+    BatchJobResult r;
+    r.error = err_txt;
+    j.handle->finish(std::move(r));
+  }
+  for (auto& e : rem_embs) {
+    EmbeddingResult r;
+    r.error = err_txt;
+    e.handle->finish(std::move(r));
   }
 }
 
@@ -407,9 +459,10 @@ std::shared_ptr<BatchJobHandle> ContinuousBatchScheduler::submit(BatchRequest re
     std::lock_guard<std::mutex> lk(q_mu_);
     const uint64_t id = next_req_id_++;
     h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
-    if (stop_) {
+    if (stop_ || fatal_error_.load(std::memory_order_acquire)) {
       BatchJobResult err;
-      err.error = "ContinuousBatchScheduler is stopped";
+      const std::string fe = fatal_error();
+      err.error = fe.empty() ? "ContinuousBatchScheduler is stopped" : ("Fatal scheduler error: " + fe);
       h->finish(std::move(err));
       return h;
     }
@@ -430,12 +483,14 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
   size_t added = 0;
   {
     std::lock_guard<std::mutex> lk(q_mu_);
+    const bool dead = stop_ || fatal_error_.load(std::memory_order_acquire);
+    const std::string fe = dead ? fatal_error() : std::string();
     for (auto& req : reqs) {
       const uint64_t id = next_req_id_++;
       auto h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
-      if (stop_) {
+      if (dead) {
         BatchJobResult err;
-        err.error = "ContinuousBatchScheduler is stopped";
+        err.error = fe.empty() ? "ContinuousBatchScheduler is stopped" : ("Fatal scheduler error: " + fe);
         h->finish(std::move(err));
       } else {
         pending_jobs_.push_back(PendingJob{id, std::move(req), h});
@@ -507,9 +562,10 @@ std::shared_ptr<EmbeddingJobHandle> ContinuousBatchScheduler::submit_embedding(E
   auto h = std::shared_ptr<EmbeddingJobHandle>(new EmbeddingJobHandle());
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) {
+    if (stop_ || fatal_error_.load(std::memory_order_acquire)) {
       EmbeddingResult err;
-      err.error = "ContinuousBatchScheduler is stopped";
+      const std::string fe = fatal_error();
+      err.error = fe.empty() ? "ContinuousBatchScheduler is stopped" : ("Fatal scheduler error: " + fe);
       h->finish(std::move(err));
       return h;
     }
@@ -1938,7 +1994,8 @@ void ContinuousBatchScheduler::publish_snapshots() {
 }
 
 void ContinuousBatchScheduler::worker_loop() {
-  while (true) {
+  try {
+    while (true) {
     bool any_active = false;
     for (const auto& s : slots_) {
       if (s.phase != SlotPhase::Idle) {
@@ -2057,6 +2114,13 @@ void ContinuousBatchScheduler::worker_loop() {
         if (pending_jobs_.empty() && pending_embeddings_.empty()) break;
       }
     }
+    }
+  } catch (const std::exception& e) {
+    handle_fatal_exception(e.what());
+    return;
+  } catch (...) {
+    handle_fatal_exception("Unknown fatal exception in ContinuousBatchScheduler worker_loop");
+    return;
   }
 
   // Drain any unstarted jobs on stop
