@@ -24,7 +24,9 @@ struct DiscoveredBundle {
   std::filesystem::path main_path;  // Primary GGUF (shard 1 for split GGUF) or official FITQ 1.0 `.fitq`
   std::vector<std::filesystem::path> shard_paths;  // Exact verified shard paths (`1..num_shards`), or `{main_path}`
   std::filesystem::path drafter_path;
+  std::vector<std::filesystem::path> drafter_shard_paths;
   std::filesystem::path mmproj_path;
+  std::vector<std::filesystem::path> mmproj_shard_paths;
   uint64_t main_bytes = 0;
   uint64_t drafter_bytes = 0;
   uint64_t mmproj_bytes = 0;
@@ -132,9 +134,17 @@ std::vector<std::string> select_fitq_required_companions(
 // Builds the HuggingFace model metadata API URL honoring an optional `@revision` / `@tag` / `@sha`.
 std::string build_hf_metadata_url(const HfRepoSpec& spec);
 
-// Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`.
-// When `requested_rev` is empty, succeeds unconditionally. When non-empty, requires every weight shard
-// (and `tokenizer.json` for FITQ bundles) to have a `.axd_rev` (or `.vx_rev`) sidecar matching `requested_rev`.
+// Returns the effective revision identifier to verify during offline cache fallback:
+// when metadata lookup already resolved an immutable commit SHA (`has_immutable_rev == true`),
+// enforces that exact resolved commit SHA instead of the mutable tag/branch name.
+std::string effective_offline_revision(std::string_view requested_rev,
+                                       std::string_view resolved_commit_sha,
+                                       bool has_immutable_rev);
+
+// Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`
+// (or resolved commit SHA). When `requested_rev` is empty, validates FITQ tokenizer presence only.
+// When non-empty, requires every main weight shard, FITQ `tokenizer.json`, AND every auto-selected
+// companion (drafter & mmproj + their shards) to have a `.axd_rev` (or `.vx_rev`) sidecar matching `requested_rev`.
 void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
                                       const DiscoveredBundle& bundle,
                                       std::string_view requested_rev);

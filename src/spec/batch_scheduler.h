@@ -256,6 +256,8 @@ class ContinuousBatchScheduler {
 
   // Worker-owned per-slot state & persistent prefix history
   std::vector<ActiveSlot> slots_;
+  std::shared_ptr<BatchJobHandle> popped_job_handle_;      // Tracks any popped job before slot admission / fast-path finish
+  std::shared_ptr<EmbeddingJobHandle> popped_emb_handle_;  // Tracks any popped embedding before finish
   std::vector<std::vector<int32_t>> slot_last_tokens_;
   std::vector<bool> slot_last_had_mm_;
   int active_tap_slot_ = 0;
@@ -289,6 +291,7 @@ class ContinuousBatchScheduler {
   std::atomic<bool> fatal_error_{false};
   std::string fatal_error_msg_;
 
+  std::mutex stop_mu_;
   std::thread worker_;
 };
 

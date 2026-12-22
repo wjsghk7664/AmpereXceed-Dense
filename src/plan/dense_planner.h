@@ -230,6 +230,25 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
                                               bool tp_link_force_p2p = false);
 
+struct AutoTopologyContextResult {
+  TopologySelection topology;
+  int max_context = 4096;
+};
+
+// Jointly resolves `--devices auto` GPU topology AND `--ctx auto` context length so `--devices auto --parallel tp --ctx auto`
+// evaluates valid 2-GPU TP=2 pairs FIRST before running auto-context selection (preventing empty-device TP failures).
+AutoTopologyContextResult resolve_auto_topology_and_context(
+    const model::DenseModelSpec& model,
+    const std::vector<GpuCandidate>& gpus,
+    const std::vector<GpuPairLink>& links,
+    const PlanOptions& base_opts,
+    const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
+    bool allow_tp2 = true,
+    DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
+    bool tp_link_force_p2p = false,
+    int preferred_cap = 32768,
+    const std::function<bool(int)>& extra_fit_check = {});
+
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);

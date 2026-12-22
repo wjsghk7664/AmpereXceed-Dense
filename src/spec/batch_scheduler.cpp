@@ -308,6 +308,7 @@ bool BatchJobHandle::is_done() const {
 void BatchJobHandle::finish(BatchJobResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -328,6 +329,7 @@ bool EmbeddingJobHandle::is_done() const {
 void EmbeddingJobHandle::finish(EmbeddingResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -390,6 +392,7 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
 }
 
 void ContinuousBatchScheduler::stop() {
+  std::lock_guard<std::mutex> slk(stop_mu_);
   {
     std::lock_guard<std::mutex> lk(q_mu_);
     stop_ = true;
@@ -422,6 +425,20 @@ void ContinuousBatchScheduler::handle_fatal_exception(const std::string& msg) {
   fatal_error_.store(true, std::memory_order_release);
 
   const std::string err_txt = "Fatal scheduler error: " + msg;
+  // P1 #5: Fail any job/embedding already popped from queues (e.g. single-slot fast path, pre-admission,
+  // or pre-embedding check) so NO caller handle can ever hang permanently in `wait()`!
+  if (popped_job_handle_) {
+    BatchJobResult r;
+    r.error = err_txt;
+    popped_job_handle_->finish(std::move(r));
+    popped_job_handle_.reset();
+  }
+  if (popped_emb_handle_) {
+    EmbeddingResult r;
+    r.error = err_txt;
+    popped_emb_handle_->finish(std::move(r));
+    popped_emb_handle_.reset();
+  }
   // Fail all active slots without invoking potentially-corrupted GPU state.
   for (auto& s : slots_) {
     if (s.phase != SlotPhase::Idle && s.handle) {
@@ -814,12 +831,14 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       if (pending_embeddings_.empty()) return;
       emb = std::move(pending_embeddings_.front());
       pending_embeddings_.pop_front();
+      popped_emb_handle_ = emb.handle;
     }
 
     EmbeddingResult res;
     if (emb.req.is_cancelled && emb.req.is_cancelled()) {
       res.cancelled = true;
       emb.handle->finish(std::move(res));
+      popped_emb_handle_.reset();
       continue;
     }
 
@@ -843,6 +862,7 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       res.error = e.what();
     }
     emb.handle->finish(std::move(res));
+    popped_emb_handle_.reset();
   }
 }
 
@@ -865,6 +885,7 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
       if (pending_jobs_.empty()) return;
       job = std::move(pending_jobs_.front());
       pending_jobs_.pop_front();
+      popped_job_handle_ = job.handle;
     }
 
     // Immediate cancellation before wasting ANY GPU resources!
@@ -876,6 +897,7 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
         metrics_.requests_cancelled += 1;
       }
       job.handle->finish(std::move(res));
+      popped_job_handle_.reset();
       continue;
     }
 
@@ -887,6 +909,7 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
         metrics_.requests_failed += 1;
       }
       job.handle->finish(std::move(res));
+      popped_job_handle_.reset();
       continue;
     }
 
@@ -914,6 +937,8 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
     slot.req_id = job.req_id;
     slot.req = std::move(job.req);
     slot.handle = std::move(job.handle);
+    slot.phase = SlotPhase::Prefilling;
+    popped_job_handle_.reset();
     slot.cacheable = allow_cache;
     slot.rng.seed(slot.req.cfg.seed);
     slot.has_grammar = (slot.req.cfg.grammar != nullptr);
@@ -2033,11 +2058,13 @@ void ContinuousBatchScheduler::worker_loop() {
         if (!pending_jobs_.empty() && !pending_jobs_.front().req.want_logprobs) {
           single_job = std::move(pending_jobs_.front());
           pending_jobs_.pop_front();
+          popped_job_handle_ = single_job.handle;
           take_fast = true;
         }
       }
       if (take_fast) {
         run_single_slot_fast(single_job);
+        popped_job_handle_.reset();
         continue;
       }
     }

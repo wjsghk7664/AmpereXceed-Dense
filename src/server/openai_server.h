@@ -357,10 +357,12 @@ class StopSequenceFilter {
   std::string flush();
 
   bool hit_stop() const { return hit_; }
+  const std::string& matched_stop() const { return matched_stop_; }
 
  private:
   std::vector<std::string> stops_;
   std::string pending_;
+  std::string matched_stop_;
   bool hit_ = false;
 };
 
@@ -385,10 +387,13 @@ struct ModelCatalogInfo {
 // Resolves a requested model name against the server catalog.
 // When `strict_match == true` (Router Mode, `/v1/models/load`, `/api/show`), an explicit non-empty
 // unknown name returns `""` (404) instead of silently remapping onto `catalog[0]`.
+// When `allow_ollama_tag_strip == true` (Ollama protocol endpoints ONLY), allows stripping the canonical
+// `:latest` default tag while STILL rejecting unregistered arbitrary tags like `modelB:missing`!
 std::string resolve_catalog_model_id(const std::vector<ModelCatalogInfo>& catalog,
                                      std::string_view active_model_id,
                                      std::string_view requested,
-                                     bool strict_match);
+                                     bool strict_match,
+                                     bool allow_ollama_tag_strip = false);
 
 struct HealthEvaluation {
   int http_status = 200;
@@ -463,7 +468,11 @@ class RouterRuntimeCoordinator {
   std::string active_model_id() const;
   bool unload_model(int& http_status, std::string& err_out);
   bool load_model(std::string_view requested_model, std::string& resolved_out, int& http_status, std::string& err_out);
-  bool acquire_for_request(std::string_view requested_model, Lease& out_lease, int& http_status, std::string& err_out);
+  bool acquire_for_request(std::string_view requested_model,
+                           Lease& out_lease,
+                           int& http_status,
+                           std::string& err_out,
+                           bool allow_ollama_tag_strip = false);
 
  private:
   bool swap_to_model_locked(const std::string& model_id, int& http_status, std::string& err_out);
@@ -593,11 +602,14 @@ class OpenAIServer {
                                 bool keep_alive,
                                 std::shared_lock<std::shared_mutex>& out_lock,
                                 ActiveRuntime*& out_rt,
-                                bool anthropic_error_format = false);
+                                bool anthropic_error_format = false,
+                                bool allow_ollama_tag_strip = false);
   bool ensure_model_loaded_locked_swap(const std::string& model_id,
                                        std::string& err_out,
                                        int* out_http_status = nullptr);
-  std::string resolve_catalog_model_id_unlocked(std::string_view requested, bool strict_match) const;
+  std::string resolve_catalog_model_id_unlocked(std::string_view requested,
+                                                bool strict_match,
+                                                bool allow_ollama_tag_strip = false) const;
   std::vector<ModelCatalogInfo> snapshot_catalog_unlocked() const;
   bool prepare_canonical_prompt(ActiveRuntime& rt,
                                 const CanonicalChatInput& cin,

@@ -5346,10 +5346,363 @@ void test_v080_usability_hub_protocols_and_webui() {
       }
     }
 
+    // 9) Codex Round 2 (9 AXD + VXD/CX Cross-Check) Regression Suite
+    {
+      // R2 P0 #1: Root `m.gguf` + `m.fitq` + `b__repo/m.gguf` -> `axd rm m` MUST refuse with ambiguity (never delete b__repo/m.gguf!)
+      {
+        const fs::path r2_p0_cache = reg_dir / "r2_p0_dup_ext";
+        const fs::path r2_sub = r2_p0_cache / "b__repo";
+        fs::create_directories(r2_sub, ec);
+        const fs::path root_gguf = r2_p0_cache / "m.gguf";
+        const fs::path root_fitq = r2_p0_cache / "m.fitq";
+        const fs::path sub_gguf = r2_sub / "m.gguf";
+        write_meta_gguf(root_gguf, "llama", 32, 4096, true);
+        write_meta_gguf(sub_gguf, "llama", 32, 4096, true);
+        const auto l_before = axd::cli::list_cached_bundles(r2_p0_cache);
+        AXD_EXPECT(l_before.size() == 2 && l_before[0].id == "m" && l_before[1].id == "b__repo/m",
+                   "R2 P0 #1: before adding m.fitq, root model has ID 'm' and subdir model has 'b__repo/m'");
+        // Add root `m.fitq` (minimal valid FITQ 1.0 header)
+        {
+          const std::string hdr = R"({"model_type":"llama","hidden_size":4096,"num_hidden_layers":32})";
+          const uint32_t ver = 1;
+          const uint64_t hlen = hdr.size();
+          std::ofstream fo(root_fitq, std::ios::binary | std::ios::trunc);
+          fo.write("FITQ", 4);
+          fo.write(reinterpret_cast<const char*>(&ver), 4);
+          fo.write(reinterpret_cast<const char*>(&hlen), 8);
+          fo.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        }
+        bool threw_rm_m = false;
+        std::string err_m;
+        try { (void)axd::cli::remove_cached_bundle("m", r2_p0_cache); }
+        catch (const std::exception& e) { threw_rm_m = true; err_m = e.what(); }
+        bool threw_rm_M = false;
+        try { (void)axd::cli::remove_cached_bundle("M", r2_p0_cache); }
+        catch (const std::exception&) { threw_rm_M = true; }
+        AXD_EXPECT(threw_rm_m && threw_rm_M &&
+                       err_m.find("b__repo/m") != std::string::npos &&
+                       err_m.find("m.gguf") != std::string::npos &&
+                       err_m.find("m.fitq") != std::string::npos &&
+                       fs::exists(root_gguf, ec) && fs::exists(root_fitq, ec) && fs::exists(sub_gguf, ec),
+                   "R2 P0 #1: adding root m.fitq next to m.gguf causes 'rm m' and 'rm M' to refuse with ambiguity and preserve all 3 files");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("m.gguf", r2_p0_cache) &&
+                       !fs::exists(root_gguf, ec) && fs::exists(root_fitq, ec) && fs::exists(sub_gguf, ec),
+                   "R2 P0 #1: exact 'rm m.gguf' deletes ONLY root m.gguf");
+      }
+
+      // R2 P1 #2: `--ctx auto` HybridTight MUST enforce mandatory engine residency (head + 100% attn in VRAM)
+      {
+        const auto l70 = axd::model::make_preset_spec("llama3-70b");
+        const auto r3080 = axd::plan::make_preset_card("rtx3080-10g");
+        axd::plan::PlanOptions r2_p12;
+        r2_p12.max_slots = 24;
+        r2_p12.kv_fp8_or_q8 = false;  // --kv-f16
+        r2_p12.kv_fp4 = false;
+        r2_p12.spec_window_m = 1;
+        const int c_p12 = axd::plan::recommend_auto_context_length(l70, r3080, r2_p12);
+        r2_p12.max_context = c_p12;
+        const auto sp_p12 = axd::plan::build_split_plan(l70, r3080, r2_p12);
+        AXD_EXPECT(c_p12 == 128 &&
+                       sp_p12.attn_layers_in_vram == l70.n_layer &&
+                       sp_p12.pinned_head_vram_bytes >= (l70.bytes_head + l70.bytes_norms),
+                   "R2 P1 #2: llama3-70b + rtx3080-10g + max-slots=24 + kv-f16 + spec-m=1 auto-selects ctx=128 with full head + 80/80 attn in VRAM");
+      }
+
+      // R2 P1 #3: `--devices auto --parallel tp --ctx auto` + config-vs-OOM error distinction
+      {
+        auto q32_fitq = axd::model::make_preset_spec("qwen3-32b");
+        q32_fitq.is_fitq1_container = true;
+        axd::plan::GpuCandidate g0;
+        g0.device_id = 0; g0.name = "RTX 3090 #0"; g0.cc_major = 8; g0.cc_minor = 6;
+        g0.vram_total_bytes = 24ull << 30; g0.vram_free_bytes = 23ull << 30; g0.hbm_bw_gbs = 850.0; g0.is_wddm = false;
+        axd::plan::GpuCandidate g1 = g0;
+        g1.device_id = 1; g1.name = "RTX 3090 #1";
+        axd::plan::GpuPairLink lk;
+        lk.dev_a = 0; lk.dev_b = 1; lk.p2p_supported = true; lk.nvlink_active = true; lk.p2p_bi_gbs = 100.0;
+
+        axd::plan::PlanOptions tp_auto_po;
+        tp_auto_po.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+        tp_auto_po.spec_window_m = 1;
+        // `devices` is EMPTY (`--devices auto`), yet joint resolution MUST select `{0, 1}` + TP=2 + valid ctx!
+        const auto res_tp = axd::plan::resolve_auto_topology_and_context(
+            q32_fitq, {g0, g1}, {lk}, tp_auto_po, {}, true, axd::plan::DrafterTopologyKind::None, false, 32768);
+        AXD_EXPECT(res_tp.topology.devices.size() == 2 && res_tp.topology.tp_world == 2 &&
+                       res_tp.max_context >= 4096,
+                   "R2 P1 #3: --devices auto --parallel tp --ctx auto resolves 2-GPU TP=2 pair and valid auto-ctx");
+
+        // Config error (empty devices with explicit `--parallel tp` passed directly to `recommend_auto_context_length`)
+        // MUST throw a device-configuration error immediately (NOT a VRAM OOM message!).
+        bool threw_cfg_err = false;
+        std::string cfg_msg;
+        try {
+          (void)axd::plan::recommend_auto_context_length(q32_fitq, axd::plan::make_preset_card("rtx3090-24g"), tp_auto_po);
+        } catch (const std::exception& e) {
+          threw_cfg_err = true;
+          cfg_msg = e.what();
+        }
+        AXD_EXPECT(threw_cfg_err && cfg_msg.find("requires exactly 2 distinct GPUs") != std::string::npos,
+                   "R2 P1 #3: recommend_auto_context_length propagates invalid TP device config instead of swallowing it as VRAM OOM");
+      }
+
+      // R2 P1 #4: Unknown tagged model `modelB:missing` returns 404 and NEVER unloads live `modelA`
+      {
+        axd::server::RouterRuntimeCoordinator coord_tag(true);
+        axd::server::ModelCatalogInfo ma; ma.id = "modelA";
+        axd::server::ModelCatalogInfo mb; mb.id = "modelB";
+        coord_tag.set_catalog({ma, mb});
+        int load_calls = 0;
+        coord_tag.set_loader([&](const std::string& id) {
+          ++load_calls;
+          return std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>(id);
+        });
+        coord_tag.install_runtime(std::make_unique<axd::server::RouterRuntimeCoordinator::RuntimeState>("modelA"));
+
+        std::string res_id, err_t;
+        int st_t = 0;
+        const bool ok_bad_load = coord_tag.load_model("modelB:missing", res_id, st_t, err_t);
+        AXD_EXPECT(!ok_bad_load && st_t == 404 && coord_tag.active_model_id() == "modelA" && load_calls == 0,
+                   "R2 P1 #4: POST /v1/models/load 'modelB:missing' returns 404 and preserves live modelA");
+
+        // Strict non-Ollama resolve rejects BOTH `modelB:missing` and `modelB:latest`;
+        // Ollama tag strip accepts ONLY canonical `modelB:latest` and STILL rejects `modelB:missing`!
+        const std::vector<axd::server::ModelCatalogInfo> cat_ab = {ma, mb};
+        AXD_EXPECT(axd::server::resolve_catalog_model_id(cat_ab, "modelA", "modelB:missing", true, false).empty() &&
+                       axd::server::resolve_catalog_model_id(cat_ab, "modelA", "modelB:latest", true, false).empty() &&
+                       axd::server::resolve_catalog_model_id(cat_ab, "modelA", "modelB:latest", true, true) == "modelB" &&
+                       axd::server::resolve_catalog_model_id(cat_ab, "modelA", "modelB:missing", true, true).empty(),
+                   "R2 P1 #4: arbitrary ':missing' rejected everywhere; Ollama ':latest' allowed only when allow_ollama_tag_strip=true");
+      }
+
+      // R2 P1 #5 + CX R2 P0-1: Popped single-slot job throwing in `is_cancelled` NEVER hangs wait(),
+      // sets /health 503 unhealthy, and joins/destroys worker cleanly without std::terminate()!
+      {
+        struct MiniFatalWorker {
+          struct Handle {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            std::string error;
+            void finish(std::string err) {
+              {
+                std::lock_guard<std::mutex> lk(m);
+                if (done) return;
+                error = std::move(err);
+                done = true;
+              }
+              cv.notify_all();
+            }
+            std::string wait() {
+              std::unique_lock<std::mutex> lk(m);
+              cv.wait(lk, [&]() { return done; });
+              return error;
+            }
+          };
+          struct Job {
+            std::function<bool()> is_cancelled;
+            std::shared_ptr<Handle> handle;
+          };
+          std::mutex q_mu, stop_mu;
+          std::condition_variable q_cv;
+          std::deque<Job> q;
+          std::shared_ptr<Handle> popped;
+          bool stop_flag = false;
+          std::atomic<bool> healthy{true};
+          std::string fatal_msg;
+          std::thread worker;
+          MiniFatalWorker() {
+            worker = std::thread([this]() {
+              try {
+                while (true) {
+                  Job j;
+                  {
+                    std::unique_lock<std::mutex> lk(q_mu);
+                    q_cv.wait(lk, [&]() { return stop_flag || !q.empty(); });
+                    if (stop_flag && q.empty()) break;
+                    j = std::move(q.front());
+                    q.pop_front();
+                    popped = j.handle;
+                  }
+                  if (j.is_cancelled && j.is_cancelled()) {
+                    j.handle->finish("cancelled");
+                    popped.reset();
+                    continue;
+                  }
+                  j.handle->finish("");
+                  popped.reset();
+                }
+              } catch (const std::exception& e) {
+                fatal_msg = e.what();
+                healthy.store(false, std::memory_order_release);
+                if (popped) { popped->finish(std::string("Fatal: ") + fatal_msg); popped.reset(); }
+                std::deque<Job> rem;
+                { std::lock_guard<std::mutex> lk(q_mu); stop_flag = true; rem.swap(q); }
+                for (auto& rj : rem) rj.handle->finish(std::string("Fatal: ") + fatal_msg);
+              }
+            });
+          }
+          void stop() {
+            std::lock_guard<std::mutex> slk(stop_mu);
+            { std::lock_guard<std::mutex> lk(q_mu); stop_flag = true; }
+            q_cv.notify_all();
+            if (worker.joinable()) worker.join();
+          }
+          ~MiniFatalWorker() { stop(); }
+        };
+        MiniFatalWorker w;
+        auto h = std::make_shared<MiniFatalWorker::Handle>();
+        {
+          std::lock_guard<std::mutex> lk(w.q_mu);
+          w.q.push_back(MiniFatalWorker::Job{[]() -> bool { throw std::runtime_error("boom_in_is_cancelled"); }, h});
+        }
+        w.q_cv.notify_one();
+        const std::string res_err = h->wait();
+        const auto hev = axd::server::evaluate_server_health(false, true, w.healthy.load(), w.fatal_msg, "", false);
+        w.stop();
+        w.stop();  // Idempotent double-stop under mutex must NOT throw or terminate!
+        AXD_EXPECT(res_err.find("boom_in_is_cancelled") != std::string::npos &&
+                       !w.healthy.load() && hev.http_status == 503 && hev.status_label == "unhealthy",
+                   "R2 P1 #5 & CX P0-1: popped single-slot job throwing in is_cancelled fails handle immediately (no hang), flips /health to 503, and joins cleanly");
+      }
+
+      // R2 P1 #6 + VXD P1-10 + CX R2 P1-6: Responses API tool_call + max_output_tokens -> response.incomplete,
+      // StopSequenceFilter captures matched stop_sequence for Anthropic, and inline Text A -> Tool -> Text B order!
+      {
+        const auto fr_trunc = axd::server::derive_canonical_finish_reason(
+            /*has_tool_calls=*/true, /*hit_stop_sequence=*/false, /*hit_stop_token=*/false);
+        const auto fr_clean_tc = axd::server::derive_canonical_finish_reason(
+            /*has_tool_calls=*/true, /*hit_stop_sequence=*/false, /*hit_stop_token=*/true);
+        AXD_EXPECT(fr_trunc.hit_max_tokens && fr_trunc.stop_reason == "length" &&
+                       !fr_clean_tc.hit_max_tokens && fr_clean_tc.stop_reason == "tool_calls",
+                   "R2 P1 #6: derive_canonical_finish_reason preserves length truncation even after an earlier tool call");
+
+        axd::server::ResponsesSseFormatter rsse_tc_inc("resp_tc_inc", "qwen3", 1700000400, true);
+        std::string sse_tc = rsse_tc_inc.emit_start();
+        sse_tc += rsse_tc_inc.emit_text_delta("Calling tool...");
+        sse_tc += rsse_tc_inc.emit_tool_call({"call_1", "get_weather", R"({"city":"Seoul"})"});
+        sse_tc += rsse_tc_inc.emit_text_delta("partial cut");
+        axd::server::CanonicalChatOutcome out_tc_inc;
+        out_tc_inc.id = "resp_tc_inc";
+        out_tc_inc.model = "qwen3";
+        out_tc_inc.created_unix = 1700000400;
+        out_tc_inc.content = "Calling tool...partial cut";
+        out_tc_inc.tool_calls = {{"call_1", "get_weather", R"({"city":"Seoul"})"}};
+        out_tc_inc.response_items = rsse_tc_inc.items();
+        out_tc_inc.stop_reason = fr_trunc.stop_reason;
+        out_tc_inc.hit_max_tokens = fr_trunc.hit_max_tokens;
+        sse_tc += rsse_tc_inc.emit_completed(out_tc_inc);
+        const auto obj_tc_inc = axd::server::JsonValue::parse(axd::server::format_openai_response_object(out_tc_inc));
+        AXD_EXPECT(sse_tc.find("event: response.incomplete\n") != std::string::npos &&
+                       sse_tc.find("event: response.completed\n") == std::string::npos &&
+                       obj_tc_inc.find("status")->as_string() == "incomplete" &&
+                       obj_tc_inc.find("incomplete_details")->find("reason")->as_string() == "max_output_tokens" &&
+                       obj_tc_inc.find("output")->arr.size() == 3,
+                   "R2 P1 #6: Responses API emits response.incomplete + status='incomplete' when max_output_tokens hit AFTER a tool call");
+
+        // VXD P1-10: StopSequenceFilter records exact matched stop string & AnthropicSseFormatter emits it
+        axd::server::StopSequenceFilter sf({"STOP_HERE", "\n\n"});
+        std::string emitted;
+        const bool hit1 = sf.push("Hello worldSTOP_HEREtrailing", emitted);
+        AXD_EXPECT(hit1 && emitted == "Hello world" && sf.matched_stop() == "STOP_HERE",
+                   "VXD P1-10: StopSequenceFilter captures exact matched_stop() string");
+        axd::server::AnthropicSseFormatter asse_st("msg_st_1", "gemma4", 42, 0);
+        const std::string asse_fin = asse_st.emit_start() + asse_st.emit_text_delta(emitted) +
+                                     asse_st.emit_finish("stop_sequence", 5, sf.matched_stop());
+        AXD_EXPECT(asse_fin.find("\"input_tokens\":42") != std::string::npos &&
+                       asse_fin.find("\"stop_reason\":\"stop_sequence\"") != std::string::npos &&
+                       asse_fin.find("\"stop_sequence\":\"STOP_HERE\"") != std::string::npos,
+                   "VXD P1-10: Anthropic streaming emits real input_tokens and non-null matched stop_sequence");
+      }
+
+      // R2 P1 #7 & P1 #8 & VXD P1-7: WebUI conflict-free merge, tombstone guard, quota-safe migration, error catalog fetch
+      {
+        const auto& html = axd::server::webui_playground_html();
+        AXD_EXPECT(html.find("const CHAT_MIGRATED_KEY = \"axd_chat_migrated_v2\"") != std::string::npos &&
+                       html.find("function mergeConcurrentMessages(") != std::string::npos &&
+                       html.find("if (idx.deleted[chat.id] && !allowCreate)") != std::string::npos &&
+                       html.find("turnBaseRev") != std::string::npos &&
+                       html.find("touchedMsgIds") != std::string::npos &&
+                       html.find("async function refreshModelCatalog(") != std::string::npos,
+                   "R2 P1 #7/#8 & VXD P1-7: WebUI has baseRev merge, tombstone rejection, atomic migration marker, and error-state catalog refresh");
+      }
+
+      // R2 P1 #9: Offline HF revision check validates auto-selected companions (drafter + mmproj) AND resolved commit SHA
+      {
+        const std::string sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const std::string sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        AXD_EXPECT(axd::cli::effective_offline_revision("v1.0", sha_a, true) == sha_a &&
+                       axd::cli::effective_offline_revision("v1.0", "main", false) == "v1.0",
+                   "R2 P1 #9: effective_offline_revision enforces resolved commit SHA over mutable tag when metadata succeeded");
+
+        const fs::path comp_dir = reg_dir / "r2_p19_comp_rev";
+        fs::create_directories(comp_dir, ec);
+        const fs::path main_p = comp_dir / "gemma4-main.gguf";
+        const fs::path vis_p = comp_dir / "gemma4-mmproj.gguf";
+        const fs::path df_p = comp_dir / "gemma4-dflash.gguf";
+        write_meta_gguf(main_p, "gemma4", 32, 4096, true);
+        write_meta_gguf(vis_p, "gemma4_vision", 16, 1152, false, 4096);
+        write_meta_gguf(df_p, "dflash", 5, 4096, false);
+        const uint64_t msz = fs::file_size(main_p, ec);
+        const uint64_t vsz = fs::file_size(vis_p, ec);
+        const uint64_t dsz = fs::file_size(df_p, ec);
+        {
+          std::ofstream o(comp_dir / "gemma4-main.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_m|" << msz << "|v1.0\n";
+        }
+        {
+          std::ofstream o(comp_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_d|" << dsz << "|v1.0\n";
+        }
+        {
+          // Mismatched revision on auto-selected Vision mmproj!
+          std::ofstream o(comp_dir / "gemma4-mmproj.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_b << "|oid_v|" << vsz << "|v0.9\n";
+        }
+        const auto cb = axd::cli::discover_model_bundle(comp_dir, 0);
+        AXD_EXPECT(!cb.mmproj_path.empty() && !cb.drafter_path.empty(),
+                   "R2 P1 #9: fixture auto-selected gemma4_vision mmproj + dflash drafter");
+        bool threw_comp_mismatch = false;
+        try { axd::cli::validate_offline_cached_revision(comp_dir, cb, sha_a); }
+        catch (const std::exception&) { threw_comp_mismatch = true; }
+        AXD_EXPECT(threw_comp_mismatch,
+                   "R2 P1 #9: validate_offline_cached_revision rejects bundle whose auto-selected mmproj came from a different revision");
+
+        // Now align mmproj to `sha_a` and mismatch drafter to `sha_b`: must STILL reject!
+        {
+          std::ofstream o(comp_dir / "gemma4-mmproj.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_v|" << vsz << "|v1.0\n";
+        }
+        {
+          std::ofstream o(comp_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_b << "|oid_d|" << dsz << "|v0.9\n";
+        }
+        bool threw_df_mismatch = false;
+        try { axd::cli::validate_offline_cached_revision(comp_dir, cb, sha_a); }
+        catch (const std::exception&) { threw_df_mismatch = true; }
+        AXD_EXPECT(threw_df_mismatch,
+                   "R2 P1 #9: validate_offline_cached_revision rejects bundle whose auto-selected drafter came from a different revision");
+
+        // Now align BOTH companions to `sha_a`: must pass for `sha_a`, and STILL fail if resolved SHA moved to `sha_b`!
+        {
+          std::ofstream o(comp_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_d|" << dsz << "|v1.0\n";
+        }
+        axd::cli::validate_offline_cached_revision(comp_dir, cb, sha_a);
+        bool threw_moved_tag = false;
+        try {
+          axd::cli::validate_offline_cached_revision(
+              comp_dir, cb, axd::cli::effective_offline_revision("v1.0", sha_b, true));
+        } catch (const std::exception&) {
+          threw_moved_tag = true;
+        }
+        AXD_EXPECT(threw_moved_tag,
+                   "R2 P1 #9: offline validation enforces resolved commit SHA (rejecting stale cached tag when upstream moved)");
+      }
+    }
+
     fs::remove_all(reg_dir, ec);
   }
 
-  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 + 22 P0/P1 Regressions)\n");
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 + R1/R2 Regressions)\n");
 }
 
 }  // namespace

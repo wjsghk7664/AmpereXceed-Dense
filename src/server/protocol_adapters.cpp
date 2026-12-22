@@ -386,6 +386,29 @@ std::string format_anthropic_message_response(const CanonicalChatOutcome& o) {
   return jw.str();
 }
 
+FinishReasonDerivation derive_canonical_finish_reason(bool has_tool_calls,
+                                                      bool hit_stop_sequence,
+                                                      bool hit_stop_token) {
+  FinishReasonDerivation d{};
+  // P1 #6: If generation neither hit an EOS/stop token nor a user stop sequence, it exhausted `max_output_tokens`.
+  // Preserve `hit_max_tokens = true` and `stop_reason = "length"` even if an earlier tool call was already emitted!
+  if (!hit_stop_sequence && !hit_stop_token) {
+    d.stop_reason = "length";
+    d.hit_max_tokens = true;
+    return d;
+  }
+  if (has_tool_calls) {
+    d.stop_reason = "tool_calls";
+    return d;
+  }
+  if (hit_stop_sequence) {
+    d.stop_reason = "stop_sequence";
+    return d;
+  }
+  d.stop_reason = "stop";
+  return d;
+}
+
 std::vector<ToolCall> apply_parallel_tool_call_limit(const std::vector<ToolCall>& calls, bool parallel_tool_calls) {
   if (parallel_tool_calls || calls.size() <= 1) return calls;
   return {calls.front()};
@@ -548,7 +571,9 @@ std::string AnthropicSseFormatter::emit_tool_call(const ToolCall& tc) {
   return out;
 }
 
-std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_reason, int output_tokens) {
+std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_reason,
+                                               int output_tokens,
+                                               std::string_view matched_stop_seq) {
   if (finished_) return {};
   finished_ = true;
   std::string out;
@@ -560,7 +585,11 @@ std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_r
     jw.key("type").value("message_delta");
     jw.key("delta").begin_object();
     jw.key("stop_reason").value(map_canonical_stop_to_anthropic(canonical_stop_reason));
-    jw.key("stop_sequence").null();
+    if (canonical_stop_reason == "stop_sequence" && !matched_stop_seq.empty()) {
+      jw.key("stop_sequence").value(matched_stop_seq);
+    } else {
+      jw.key("stop_sequence").null();
+    }
     jw.end_object();
     jw.key("usage").begin_object();
     jw.key("output_tokens").value(output_tokens);
@@ -778,7 +807,7 @@ bool parse_openai_responses_request(const JsonValue& body,
 }
 
 std::string format_openai_response_object(const CanonicalChatOutcome& o) {
-  const bool is_incomplete = (o.stop_reason == "length");
+  const bool is_incomplete = (o.stop_reason == "length" || o.hit_max_tokens);
   const std::string status = is_incomplete ? "incomplete" : "completed";
   vx::JsonWriter jw;
   jw.begin_object();
@@ -1215,7 +1244,7 @@ std::string ResponsesSseFormatter::emit_completed(const CanonicalChatOutcome& fi
   }
   if (!parallel_tool_calls_) eff.parallel_tool_calls = false;
 
-  const bool is_incomplete = (eff.stop_reason == "length");
+  const bool is_incomplete = (eff.stop_reason == "length" || eff.hit_max_tokens);
   const std::string_view ev_name = is_incomplete ? std::string_view("response.incomplete")
                                                  : std::string_view("response.completed");
   vx::JsonWriter jw;

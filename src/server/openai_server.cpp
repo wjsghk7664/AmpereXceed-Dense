@@ -2972,14 +2972,17 @@ bool StopSequenceFilter::push(std::string_view chunk, std::string& emit_out) {
   pending_.append(chunk);
 
   size_t best_pos = std::string::npos;
-  for (const auto& st : stops_) {
-    const size_t p = pending_.find(st);
+  size_t best_idx = 0;
+  for (size_t i = 0; i < stops_.size(); ++i) {
+    const size_t p = pending_.find(stops_[i]);
     if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
       best_pos = p;
+      best_idx = i;
     }
   }
   if (best_pos != std::string::npos) {
     emit_out = pending_.substr(0, best_pos);
+    matched_stop_ = stops_[best_idx];
     pending_.clear();
     hit_ = true;
     return true;
@@ -3028,7 +3031,8 @@ int resolve_default_max_tokens() {
 std::string resolve_catalog_model_id(const std::vector<ModelCatalogInfo>& catalog,
                                      std::string_view active_model_id,
                                      std::string_view requested,
-                                     bool strict_match) {
+                                     bool strict_match,
+                                     bool allow_ollama_tag_strip) {
   const std::string_view req = trim_sv(requested);
   if (catalog.empty()) {
     if (!strict_match || req.empty() || req == "default" || req == active_model_id) {
@@ -3047,10 +3051,13 @@ std::string resolve_catalog_model_id(const std::vector<ModelCatalogInfo>& catalo
   for (const auto& m : catalog) {
     if (ascii_lower(m.id) == req_lo) return m.id;
   }
-  const size_t colon = req_lo.find(':');
-  const std::string base_req = (colon != std::string::npos) ? req_lo.substr(0, colon) : req_lo;
-  for (const auto& m : catalog) {
-    if (ascii_lower(m.id) == base_req) return m.id;
+  // P1 #4: Never strip arbitrary `:tag` suffixes (e.g. `modelB:missing` must 404 and never unload live modelA!).
+  // Only Ollama protocol endpoints permit stripping the canonical Ollama `:latest` default alias.
+  if (allow_ollama_tag_strip && req_lo.size() > 7 && req_lo.ends_with(":latest")) {
+    const std::string base_req = req_lo.substr(0, req_lo.size() - 7);
+    for (const auto& m : catalog) {
+      if (ascii_lower(m.id) == base_req) return m.id;
+    }
   }
   if (!strict_match && catalog.size() == 1) {
     return catalog[0].id;
@@ -3231,7 +3238,8 @@ bool RouterRuntimeCoordinator::load_model(std::string_view requested_model,
 bool RouterRuntimeCoordinator::acquire_for_request(std::string_view requested_model,
                                                    Lease& out_lease,
                                                    int& http_status,
-                                                   std::string& err_out) {
+                                                   std::string& err_out,
+                                                   bool allow_ollama_tag_strip) {
   out_lease.release();
   while (true) {
     std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
@@ -3261,7 +3269,7 @@ bool RouterRuntimeCoordinator::acquire_for_request(std::string_view requested_mo
         return true;
       }
       const std::string resolved = resolve_catalog_model_id(
-          catalog_, active_->model_id, requested_model, /*strict_match=*/true);
+          catalog_, active_->model_id, requested_model, /*strict_match=*/true, allow_ollama_tag_strip);
       if (resolved.empty()) {
         rlk.unlock();
         http_status = 404;
@@ -3283,7 +3291,7 @@ bool RouterRuntimeCoordinator::acquire_for_request(std::string_view requested_mo
 
     if (loader_) {
       const std::string resolved = resolve_catalog_model_id(
-          catalog_, "", requested_model, /*strict_match=*/router_mode_);
+          catalog_, "", requested_model, /*strict_match=*/router_mode_, allow_ollama_tag_strip);
       if (resolved.empty()) {
         const bool empty_cat = catalog_.empty();
         rlk.unlock();
@@ -4311,9 +4319,12 @@ void OpenAIServer::request_stop() {
   }
 }
 
-std::string OpenAIServer::resolve_catalog_model_id_unlocked(std::string_view requested, bool strict_match) const {
+std::string OpenAIServer::resolve_catalog_model_id_unlocked(std::string_view requested,
+                                                            bool strict_match,
+                                                            bool allow_ollama_tag_strip) const {
   return resolve_catalog_model_id(
-      catalog_, active_ ? std::string_view(active_->rt.model_id) : std::string_view(), requested, strict_match);
+      catalog_, active_ ? std::string_view(active_->rt.model_id) : std::string_view(),
+      requested, strict_match, allow_ollama_tag_strip);
 }
 
 std::vector<ModelCatalogInfo> OpenAIServer::snapshot_catalog_unlocked() const {
@@ -4396,7 +4407,8 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
                                             bool keep_alive,
                                             std::shared_lock<std::shared_mutex>& out_lock,
                                             ActiveRuntime*& out_rt,
-                                            bool anthropic_error_format) {
+                                            bool anthropic_error_format,
+                                            bool allow_ollama_tag_strip) {
   const NativeSock csock = static_cast<NativeSock>(sock_handle);
   auto send_err = [&](int code, std::string_view text, std::string_view msg) -> bool {
     if (anthropic_error_format) {
@@ -4436,8 +4448,9 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
         out_lock = std::move(rlk);
         return true;
       }
-      // Strict catalog resolution in Router Mode (P1-10): unknown model returns 404 without unloading live model!
-      const std::string resolved = resolve_catalog_model_id_unlocked(requested_model, /*strict_match=*/true);
+      // Strict catalog resolution in Router Mode (P1-10 + P1 #4): unknown model returns 404 without unloading live model!
+      const std::string resolved =
+          resolve_catalog_model_id_unlocked(requested_model, /*strict_match=*/true, allow_ollama_tag_strip);
       if (resolved.empty()) {
         std::string avail;
         for (size_t i = 0; i < catalog_.size(); ++i) {
@@ -4467,7 +4480,8 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
     }
 
     if (router_loader_) {
-      const std::string resolved = resolve_catalog_model_id_unlocked(requested_model, /*strict_match=*/cfg_.router_mode);
+      const std::string resolved =
+          resolve_catalog_model_id_unlocked(requested_model, /*strict_match=*/cfg_.router_mode, allow_ollama_tag_strip);
       if (resolved.empty()) {
         const bool empty_cat = catalog_.empty();
         rlk.unlock();
@@ -4498,8 +4512,8 @@ bool OpenAIServer::ensure_model_for_request(uintptr_t sock_handle,
 
 void OpenAIServer::bind_listening_socket() {
   if (listen_sock_.load() != ~static_cast<uintptr_t>(0)) return;
+  if (stop_requested_.load()) return;
   ensure_sockets_init();
-  stop_requested_.store(false);
 
   struct addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
@@ -5073,7 +5087,7 @@ bool OpenAIServer::handle_ollama_show(uintptr_t sock_handle, const std::string& 
   {
     std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
     cat = snapshot_catalog_unlocked();
-    resolved = resolve_catalog_model_id_unlocked(req_name, /*strict_match=*/true);
+    resolved = resolve_catalog_model_id_unlocked(req_name, /*strict_match=*/true, /*allow_ollama_tag_strip=*/true);
   }
   if (!resolved.empty()) {
     for (const auto& m : cat) {
@@ -6315,7 +6329,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     total_completion_tokens += comp_toks;
     const bool natural_stop = (res.hit_stop_token || cs.stop_filter.hit_stop());
     finish_reasons[static_cast<size_t>(ci)] =
-        !cs.acc_tool_calls.empty() ? "tool_calls" : (natural_stop ? "stop" : "length");
+        !natural_stop ? "length" : (!cs.acc_tool_calls.empty() ? "tool_calls" : "stop");
   }
 
   const auto& res0 = results[0].spec;
@@ -7123,6 +7137,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   };
 
   const bool buffer_non_muse_forced_tool = (!is_muse && constrained_tool_grammar);
+  bool stopped_on_single_tool = false;
 
   auto dispatch_chunk = [&](MuseParsedChunk& chunk) -> bool {
     std::string emit_text;
@@ -7130,13 +7145,6 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
     if (!chunk.content_delta.empty()) {
       matched_stop = stop_filter.push(chunk.content_delta, emit_text);
       if (!emit_text.empty()) acc_content += emit_text;
-    }
-    if (!chunk.reasoning_delta.empty()) {
-      acc_reasoning += chunk.reasoning_delta;
-      record_resp_reasoning(chunk.reasoning_delta);
-    }
-    if (!emit_text.empty() && !buffer_non_muse_forced_tool) {
-      record_resp_text(emit_text);
     }
 
     std::vector<ToolCall> accepted_tcs;
@@ -7148,9 +7156,29 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       if (tc.id.empty()) {
         tc.id = "toolu_axd_" + std::to_string(req_num) + "_" + std::to_string(acc_tool_calls.size());
       }
+      accepted_tcs.push_back(std::move(tc));
+    }
+
+    // Flush any pending partial stop-sequence suffix of Text A BEFORE emitting an inline tool call so
+    // bytes belonging to Message 0 never drift across the tool call boundary into Message 2!
+    if (!accepted_tcs.empty() && !matched_stop) {
+      const std::string pre_tc_held = stop_filter.flush();
+      if (!pre_tc_held.empty()) {
+        acc_content += pre_tc_held;
+        emit_text += pre_tc_held;
+      }
+    }
+
+    if (!chunk.reasoning_delta.empty()) {
+      acc_reasoning += chunk.reasoning_delta;
+      record_resp_reasoning(chunk.reasoning_delta);
+    }
+    if (!emit_text.empty() && !buffer_non_muse_forced_tool) {
+      record_resp_text(emit_text);
+    }
+    for (const auto& tc : accepted_tcs) {
       record_resp_tool(tc);
       acc_tool_calls.push_back(tc);
-      accepted_tcs.push_back(std::move(tc));
     }
 
     const std::string_view text_to_stream = buffer_non_muse_forced_tool ? std::string_view() : std::string_view(emit_text);
@@ -7159,7 +7187,10 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       if (!emit_delta_locked(chunk.reasoning_delta, text_to_stream, accepted_tcs)) return false;
     }
     if (matched_stop) return false;
-    if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) return false;
+    if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) {
+      stopped_on_single_tool = true;
+      return false;
+    }
     return true;
   };
 
@@ -7334,10 +7365,13 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   } else if (!ordered_resp_items.empty()) {
     outcome.response_items = std::move(ordered_resp_items);
   }
-  if (!outcome.tool_calls.empty()) outcome.stop_reason = "tool_calls";
-  else if (stop_filter.hit_stop()) outcome.stop_reason = "stop_sequence";
-  else if (res.hit_stop_token) outcome.stop_reason = "stop";
-  else outcome.stop_reason = "length";
+  const FinishReasonDerivation frd = derive_canonical_finish_reason(
+      !outcome.tool_calls.empty(), stop_filter.hit_stop(), res.hit_stop_token || stopped_on_single_tool);
+  outcome.stop_reason = frd.stop_reason;
+  outcome.hit_max_tokens = frd.hit_max_tokens;
+  if (stop_filter.hit_stop()) {
+    outcome.matched_stop_seq = stop_filter.matched_stop();
+  }
   outcome.prompt_tokens = prompt_len;
   outcome.cached_prompt_tokens = res.reused_prefix_tokens;
   outcome.completion_tokens = comp_toks;
@@ -7371,7 +7405,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
     std::lock_guard<std::mutex> slk(stream_mu);
     std::string final_frame;
     if (wire == CanonicalWire::Anthropic) {
-      final_frame = anth_sse->emit_finish(outcome.stop_reason, comp_toks);
+      final_frame = anth_sse->emit_finish(outcome.stop_reason, comp_toks, outcome.matched_stop_seq);
     } else if (wire == CanonicalWire::Responses) {
       final_frame = resp_sse->emit_completed(outcome);
     } else if (wire == CanonicalWire::OllamaChat) {
@@ -7492,7 +7526,10 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
   }
   std::shared_lock<std::shared_mutex> rlk;
   ActiveRuntime* rt = nullptr;
-  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt)) return false;
+  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt,
+                                /*anthropic_error_format=*/false, /*allow_ollama_tag_strip=*/true)) {
+    return false;
+  }
   return run_canonical_chat(*rt, sock_handle, cin, CanonicalWire::OllamaChat, keep_alive, nullptr);
 }
 
@@ -7512,7 +7549,10 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
   }
   std::shared_lock<std::shared_mutex> rlk;
   ActiveRuntime* rt = nullptr;
-  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt)) return false;
+  if (!ensure_model_for_request(sock_handle, cin.requested_model, keep_alive, rlk, rt,
+                                /*anthropic_error_format=*/false, /*allow_ollama_tag_strip=*/true)) {
+    return false;
+  }
   return run_canonical_chat(*rt, sock_handle, cin, CanonicalWire::OllamaGenerate, keep_alive, nullptr);
 }
 

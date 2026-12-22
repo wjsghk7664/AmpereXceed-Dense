@@ -1101,6 +1101,22 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx,
                                   int preferred_cap,
                                   const std::function<bool(int)>& extra_fit_check) {
+  // P1 #3: Validate non-VRAM configuration invariants UPFRONT before swallowing VRAM-OOM exceptions so invalid
+  // device/parallel/tensor-split combinations surface immediately as configuration errors instead of OOM!
+  validate_parallel_devices(base_opts.parallel_pref, base_opts.devices, "dense_planner");
+  if (base_opts.tp_world == 2 && !base_opts.devices.empty() &&
+      (base_opts.devices.size() != 2 || base_opts.devices[0] == base_opts.devices[1])) {
+    vx::fail("dense_planner: TP=2 requires exactly 2 distinct GPUs, got {}", base_opts.devices.size());
+  }
+  if (!base_opts.tensor_split.empty() && base_opts.devices.size() > 1 &&
+      base_opts.tensor_split.size() != base_opts.devices.size()) {
+    vx::fail("dense_planner: --tensor-split count ({}) must match --devices count ({})",
+             base_opts.tensor_split.size(), base_opts.devices.size());
+  }
+  if (base_opts.max_slots < 1) {
+    vx::fail("dense_planner: --max-slots must be >= 1, got {}", base_opts.max_slots);
+  }
+
   const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
   uint64_t eff_vram_total = hw.vram_total_bytes;
   if (base_opts.devices.size() > 1) {
@@ -1134,6 +1150,14 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
       for (size_t g = 0; g < sp.per_gpu_vram_used_bytes.size(); ++g) {
         if (sp.per_gpu_vram_used_bytes[g] > sp.per_gpu_vram_budget_bytes[g]) return false;
       }
+      // P1 #2: Enforce engine mandatory VRAM residency (full output head + norms + 100% attention layers)
+      // in ALL auto-ctx tiers (including HybridTight!), matching `HybridDenseEngine` and `Fitq1EngineBackend`.
+      const uint64_t req_head_bytes =
+          ((sp.tp_world == 2 && !po.tp_keep_full_head_on_rank0) ? ((m.bytes_head + 1ull) / 2ull) : m.bytes_head) +
+          m.bytes_norms;
+      if (sp.attn_layers_in_vram < m.n_layer || sp.pinned_head_vram_bytes < req_head_bytes) {
+        return false;
+      }
       if (mode != FitTierMode::HybridTight &&
           po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) {
         return false;
@@ -1145,7 +1169,6 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
           if ((sp.per_gpu_vram_used_bytes[g] + safety_headroom) > sp.per_gpu_vram_budget_bytes[g]) return false;
         }
       } else if (mode == FitTierMode::HybridClean) {
-        if (sp.attn_layers_in_vram < m.n_layer) return false;
         for (size_t g = 0; g < sp.per_gpu_mandatory_vram_bytes.size(); ++g) {
           if ((sp.per_gpu_mandatory_vram_bytes[g] + safety_headroom) > sp.per_gpu_vram_budget_bytes[g]) return false;
         }
@@ -1163,18 +1186,159 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
     if (c > upper || c > model_max) continue;
     if (fits_ctx(c, FitTierMode::FullVramHeadroom)) return c;
   }
-  // Pass 2: clean Hybrid offload (all attention in VRAM + per-GPU mandatory headroom, e.g. 30B/70B on 12 GB GPU).
+  // Pass 2: clean Hybrid offload (all attention + head in VRAM + per-GPU mandatory headroom, e.g. 30B/70B on 12 GB GPU).
   for (int c : {16384, 8192, 4096, 2048, 1024, 512, 256, 128}) {
     if (c > upper || c > model_max) continue;
     if (fits_ctx(c, FitTierMode::HybridClean)) return c;
   }
-  // Pass 3: tight Hybrid fallback (down to ctx=128) unconditionally (whether or not `extra_fit_check` is set).
+  // Pass 3: tight Hybrid fallback (down to ctx=128) unconditionally — STILL enforcing mandatory head+attn residency!
   for (int c : {4096, 2048, 1024, 512, 256, 128}) {
     if (c > model_max) continue;
     if (fits_ctx(c, FitTierMode::HybridTight)) return c;
   }
   vx::fail("dense_planner: --ctx auto could not find any fitting context length (>= 128) for '{}' on '{}' (try --kv-fp4, fewer --max-slots, or --parallel pp)",
            m.name, hw.gpu_name);
+}
+
+AutoTopologyContextResult resolve_auto_topology_and_context(
+    const model::DenseModelSpec& model,
+    const std::vector<GpuCandidate>& gpus,
+    const std::vector<GpuPairLink>& links,
+    const PlanOptions& base_opts,
+    const std::function<uint64_t(int)>& drafter_vram_for_ctx,
+    bool allow_tp2,
+    DrafterTopologyKind drafter_kind,
+    bool tp_link_force_p2p,
+    int preferred_cap,
+    const std::function<bool(int)>& extra_fit_check) {
+  auto make_hw = [](const GpuCandidate& g) {
+    HardwareEnvelope hw;
+    hw.gpu_name = g.name;
+    hw.cc_major = g.cc_major;
+    hw.cc_minor = g.cc_minor;
+    hw.is_wddm = g.is_wddm;
+    hw.vram_total_bytes = g.vram_total_bytes;
+    hw.vram_free_bytes = g.vram_free_bytes;
+    hw.gddr_bw_gbs = (g.hbm_bw_gbs > 10.0) ? g.hbm_bw_gbs : 500.0;
+    return hw;
+  };
+  auto find_gpu = [&](int dev_id) -> const GpuCandidate* {
+    for (const auto& g : gpus) {
+      if (g.device_id == dev_id) return &g;
+    }
+    return gpus.empty() ? nullptr : &gpus[0];
+  };
+  auto find_link = [&](int a, int b) -> const GpuPairLink* {
+    for (const auto& lk : links) {
+      if ((lk.dev_a == a && lk.dev_b == b) || (lk.dev_a == b && lk.dev_b == a)) return &lk;
+    }
+    return nullptr;
+  };
+
+  // Explicit `--parallel tp` + `--devices auto`: must pick a valid 2-GPU pair FIRST before auto-ctx evaluation!
+  if (base_opts.parallel_pref == ParallelPref::TensorParallel) {
+    if (gpus.size() < 2) {
+      vx::fail("dense_planner: --devices auto --parallel tp requires at least 2 distinct GPUs, found {}", gpus.size());
+    }
+    if (!model_heads_tp2_compatible(model)) {
+      vx::fail("dense_planner: model '{}' attention head geometry is not compatible with --parallel tp (TP=2)",
+               model.name);
+    }
+
+    bool found_any = false;
+    double best_score = -1.0;
+    int best_ctx = 0;
+    TopologySelection best_topo{};
+    std::string last_err;
+
+    for (size_t i = 0; i < gpus.size(); ++i) {
+      for (size_t j = i + 1; j < gpus.size(); ++j) {
+        const auto& ga = gpus[i];
+        const auto& gb = gpus[j];
+        const GpuPairLink* lk = find_link(ga.device_id, gb.device_id);
+        const bool p2p_ok = lk ? lk->p2p_supported : false;
+        const bool nv_ok = lk ? (lk->nvlink_active || lk->p2p_bi_gbs >= 50.0) : false;
+        if (tp_link_force_p2p && !p2p_ok) continue;
+
+        PlanOptions pair_po = base_opts;
+        pair_po.devices = {ga.device_id, gb.device_id};
+        pair_po.device_vram_free_bytes = {ga.vram_free_bytes, gb.vram_free_bytes};
+        pair_po.tp_world = 2;
+        pair_po.tp_nvlink = nv_ok;
+        pair_po.tp_keep_full_head_on_rank0 =
+            (drafter_kind == DrafterTopologyKind::DFlashTp1) ||
+            (drafter_kind == DrafterTopologyKind::DFlashTp2 && !p2p_ok);
+
+        try {
+          const int cand_ctx = recommend_auto_context_length(
+              model, make_hw(ga), pair_po, drafter_vram_for_ctx, preferred_cap, extra_fit_check);
+          const double bw_score = std::min(ga.hbm_bw_gbs, gb.hbm_bw_gbs) * (nv_ok ? 2.0 : (p2p_ok ? 1.85 : 1.75));
+          if (!found_any || bw_score > best_score || (bw_score == best_score && cand_ctx > best_ctx)) {
+            found_any = true;
+            best_score = bw_score;
+            best_ctx = cand_ctx;
+            const uint64_t lo_vram = std::min(ga.vram_free_bytes, gb.vram_free_bytes);
+            best_topo.devices = {ga.device_id, gb.device_id};
+            best_topo.tp_world = 2;
+            best_topo.tp_p2p = p2p_ok;
+            best_topo.tp_nvlink = nv_ok;
+            best_topo.link_label = nv_ok ? "NVLink-LL128" : (p2p_ok ? "PCIe-P2P-LL128" : "PCIe-Host-LL128");
+            best_topo.reason = std::format("2x TP=2 Full-VRAM ({}, {:.1f} GiB free/GPU, auto-ctx={})",
+                                           best_topo.link_label, lo_vram / 1073741824.0, cand_ctx);
+          }
+        } catch (const std::exception& e) {
+          last_err = e.what();
+        }
+      }
+    }
+    if (!found_any) {
+      vx::fail("dense_planner: --devices auto --parallel tp --ctx auto found no fitting 2-GPU TP=2 pair for '{}'{}{}",
+               model.name, last_err.empty() ? "" : ": ", last_err);
+    }
+    return AutoTopologyContextResult{std::move(best_topo), best_ctx};
+  }
+
+  // `ParallelPref::Auto` or `ParallelPref::Pipeline` with `--devices auto`:
+  // Probe topology across compact probe contexts so TP=2 is still discovered when 32K doesn't fit Full-VRAM!
+  TopologySelection sel;
+  bool got_tp2 = false;
+  for (int probe_ctx : {std::min(preferred_cap, 8192), 4096, 1024, 128}) {
+    if (probe_ctx <= 0) continue;
+    PlanOptions probe_po = base_opts;
+    probe_po.max_context = probe_ctx;
+    const uint64_t dr_tp1 = drafter_vram_for_ctx ? drafter_vram_for_ctx(probe_ctx) : base_opts.drafter_vram_bytes;
+    TopologySelection cand = select_optimal_gpu_topology(
+        model, gpus, links, probe_po, dr_tp1, 0, allow_tp2, drafter_kind, tp_link_force_p2p);
+    if (cand.tp_world == 2) {
+      sel = std::move(cand);
+      got_tp2 = true;
+      break;
+    }
+    if (sel.devices.empty()) sel = std::move(cand);
+  }
+  if (sel.devices.empty()) {
+    sel.devices = gpus.empty() ? std::vector<int>{0} : std::vector<int>{gpus[0].device_id};
+    sel.tp_world = 1;
+    sel.link_label = "single-gpu";
+    sel.reason = "single GPU selected";
+  }
+
+  PlanOptions ctx_po = base_opts;
+  ctx_po.devices = sel.devices;
+  ctx_po.device_vram_free_bytes.clear();
+  for (int d : sel.devices) {
+    if (const GpuCandidate* gc = find_gpu(d)) ctx_po.device_vram_free_bytes.push_back(gc->vram_free_bytes);
+  }
+  ctx_po.tp_world = got_tp2 ? 2 : 1;
+  ctx_po.tp_nvlink = sel.tp_nvlink;
+  ctx_po.tp_keep_full_head_on_rank0 =
+      got_tp2 && ((drafter_kind == DrafterTopologyKind::DFlashTp1) ||
+                  (drafter_kind == DrafterTopologyKind::DFlashTp2 && !sel.tp_p2p));
+  const GpuCandidate* primary_gc = find_gpu(sel.devices[0]);
+  const HardwareEnvelope primary_hw = primary_gc ? make_hw(*primary_gc) : HardwareEnvelope{};
+  const int chosen_ctx = recommend_auto_context_length(
+      model, primary_hw, ctx_po, drafter_vram_for_ctx, preferred_cap, extra_fit_check);
+  return AutoTopologyContextResult{std::move(sel), chosen_ctx};
 }
 
 std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p) {

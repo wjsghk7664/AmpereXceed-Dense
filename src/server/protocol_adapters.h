@@ -64,6 +64,7 @@ struct CanonicalChatOutcome {
   std::vector<ToolCall> tool_calls;
   std::vector<ResponseOutputItem> response_items;  // Optional ordered Responses API output items (`Text A -> Tool -> Text B`)
   bool parallel_tool_calls = true;                 // When false, emit at most 1 tool call across all protocol formatters
+  bool hit_max_tokens = false;                     // True whenever token budget was exhausted (even if earlier tool calls were emitted)
   std::string stop_reason;  // "stop", "length", "stop_sequence", "tool_calls"
   std::string matched_stop_seq;
   int prompt_tokens = 0;
@@ -72,6 +73,17 @@ struct CanonicalChatOutcome {
   double prefill_ms = 0.0;
   double gen_ms = 0.0;
 };
+
+struct FinishReasonDerivation {
+  std::string stop_reason;
+  bool hit_max_tokens = false;
+};
+
+// Derives canonical `stop_reason` + `hit_max_tokens` from actual generation termination flags so hitting
+// `max_output_tokens` AFTER an earlier tool call is NEVER masked as clean `"tool_calls"` completion!
+FinishReasonDerivation derive_canonical_finish_reason(bool has_tool_calls,
+                                                      bool hit_stop_sequence,
+                                                      bool hit_stop_token);
 
 // Enforces `parallel_tool_calls` policy on a list of parsed tool calls (at most 1 when false).
 std::vector<ToolCall> apply_parallel_tool_call_limit(const std::vector<ToolCall>& calls, bool parallel_tool_calls);
@@ -118,7 +130,9 @@ class AnthropicSseFormatter {
   std::string emit_thinking_delta(std::string_view delta);
   std::string emit_text_delta(std::string_view delta);
   std::string emit_tool_call(const ToolCall& tc);
-  std::string emit_finish(std::string_view canonical_stop_reason, int output_tokens);
+  std::string emit_finish(std::string_view canonical_stop_reason,
+                          int output_tokens,
+                          std::string_view matched_stop_seq = "");
 
  private:
   std::string close_active_block();

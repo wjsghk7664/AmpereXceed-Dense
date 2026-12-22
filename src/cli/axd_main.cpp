@@ -298,6 +298,73 @@ void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
     devices_list = {primary_device};
   }
 }
+
+void resolve_auto_devices_and_context(const axd::model::DenseModelSpec& model_spec,
+                                      const vx::probe::Result& pr,
+                                      const axd::plan::PlanOptions& base_opts,
+                                      axd::plan::ParallelPref parallel_pref,
+                                      axd::plan::TpLinkMode tp_link_mode,
+                                      const std::function<uint64_t(int)>& drafter_vram_for_ctx,
+                                      bool use_dflash,
+                                      int preferred_cap,
+                                      std::vector<int>& devices_list,
+                                      int& primary_device,
+                                      bool& out_tp_nvlink,
+                                      int& out_max_ctx) {
+  out_tp_nvlink = false;
+  std::vector<int> all_ids;
+  std::vector<double> solo_h2d;
+  std::vector<axd::plan::GpuCandidate> cands;
+  for (const auto& g : pr.gpus) {
+    if (!g.error.empty()) continue;
+    all_ids.push_back(g.index);
+    const auto env = axd::plan::envelope_from_probe(pr, g.index);
+    solo_h2d.push_back(env.pcie_h2d_bw_gbs);
+    axd::plan::GpuCandidate c;
+    c.device_id = g.index;
+    c.name = g.name;
+    c.cc_major = g.cc_major;
+    c.cc_minor = g.cc_minor;
+    c.sm_count = g.sm_count;
+    c.vram_total_bytes = g.vram_total;
+    c.vram_free_bytes = env.vram_free_bytes;
+    c.hbm_bw_gbs = env.gddr_bw_gbs;
+    c.is_wddm = env.is_wddm;
+    cands.push_back(std::move(c));
+  }
+  std::vector<axd::plan::GpuPairLink> links;
+  if (all_ids.size() >= 2) {
+    const auto mp = vx::probe::probe_multi_topology(all_ids, pr.gpus, solo_h2d);
+    for (const auto& pi : mp.pairs) {
+      axd::plan::GpuPairLink lk;
+      lk.dev_a = pi.dev_a;
+      lk.dev_b = pi.dev_b;
+      lk.p2p_supported = pi.p2p_supported;
+      lk.p2p_atomic = pi.p2p_atomic_supported;
+      lk.nvlink_active = pi.nvlink_active;
+      lk.nvlink_lanes = pi.nvlink_lanes;
+      lk.p2p_bi_gbs = pi.p2p_bi_gbs;
+      lk.topo = pi.topo;
+      links.push_back(lk);
+    }
+  }
+  axd::plan::PlanOptions opts = base_opts;
+  opts.parallel_pref = parallel_pref;
+  opts.tp_link_mode = tp_link_mode;
+  const bool allow_tp2 =
+      model_spec.is_fitq1_container && (parallel_pref != axd::plan::ParallelPref::Pipeline);
+  const auto res = axd::plan::resolve_auto_topology_and_context(
+      model_spec, cands, links, opts, drafter_vram_for_ctx, allow_tp2,
+      use_dflash ? axd::plan::DrafterTopologyKind::DFlashTp1 : axd::plan::DrafterTopologyKind::None,
+      tp_link_mode == axd::plan::TpLinkMode::P2P, preferred_cap);
+  devices_list = res.topology.devices;
+  primary_device = devices_list.empty() ? 0 : devices_list[0];
+  out_tp_nvlink = res.topology.tp_nvlink;
+  out_max_ctx = res.max_context;
+  std::printf("[TOPO] --devices auto -> GPUs [");
+  for (size_t i = 0; i < devices_list.size(); ++i) std::printf("%s%d", i ? "," : "", devices_list[i]);
+  std::printf("] (%s)\n", res.topology.reason.c_str());
+}
 std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::string>& specs,
                                                      const axd::model::DenseModelSpec& model_spec) {
   std::vector<axd::model::LoraAdapter> out;
@@ -574,7 +641,7 @@ int cmd_pull(int argc, char** argv) {
   if (!b.mmproj_path.empty()) {
     std::printf("       Vision : %s\n", vx::platform::path_to_utf8(b.mmproj_path).c_str());
   }
-  std::printf("       Run with: axd serve %s\n", vx::platform::path_to_utf8(b.main_path.parent_path()).c_str());
+  std::printf("       Run with: axd serve \"%s\"\n", vx::platform::path_to_utf8(b.main_path).c_str());
   return 0;
 }
 
@@ -759,7 +826,18 @@ int cmd_plan(int argc, char** argv) {
     auto pr = vx::probe::probe_host(o);
 #if defined(AXD_HAVE_CUDA)
     vx::probe::probe_gpus(pr, o);
-    if (plan_devices_auto) {
+    if (plan_devices_auto && auto_ctx) {
+      int pdev = 0;
+      bool nv = false;
+      int resolved_ctx = popts.max_context;
+      resolve_auto_devices_and_context(
+          mspec, pr, popts, popts.parallel_pref, popts.tp_link_mode,
+          {}, popts.drafter_vram_bytes > 0, 65536,
+          popts.devices, pdev, nv, resolved_ctx);
+      popts.tp_nvlink = nv;
+      popts.max_context = resolved_ctx;
+      auto_ctx = false;
+    } else if (plan_devices_auto) {
       int pdev = 0;
       bool nv = false;
       resolve_auto_devices(mspec, pr, popts, popts.parallel_pref, popts.tp_link_mode,
@@ -1774,6 +1852,8 @@ int cmd_run(int argc, char** argv) {
   }
   if (!auto_ctx && min_prefill_ctx > max_ctx) max_ctx = min_prefill_ctx;
 
+  bool resolved_tp_nvlink = false;
+  bool devices_already_resolved = false;
   if (auto_ctx) {
     axd::plan::PlanOptions auto_po;
     auto_po.spec_window_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
@@ -1784,10 +1864,6 @@ int cmd_run(int argc, char** argv) {
     auto_po.devices = devices_list;
     auto_po.device_vram_free_bytes = dev_vram_free;
     auto_po.tensor_split = tensor_split;
-    if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
-      auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
-      auto_po.tp_keep_full_head_on_rank0 = use_dflash;
-    }
     auto_po.vision_vram_bytes = vision_vram_reserve;
     auto_po.wddm_margin_bytes = vram_margin_bytes;
     auto_po.cpu_geglu_skip_ratio = geglu_skip;
@@ -1796,8 +1872,32 @@ int cmd_run(int argc, char** argv) {
       if (use_dflash && draft_mf) return axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, 1);
       return drafter_vram_reserve;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(
-        model_spec, hw, auto_po, drafter_for_ctx, std::max(32768, min_prefill_ctx));
+    if (devices_auto) {
+      resolve_auto_devices_and_context(
+          model_spec, pr, auto_po, parallel_pref, tp_link_mode, drafter_for_ctx, use_dflash,
+          std::max(32768, min_prefill_ctx), devices_list, device, resolved_tp_nvlink, max_ctx);
+      devices_already_resolved = true;
+      hw = axd::plan::envelope_from_probe(pr, device);
+      gpu_pci_id.clear();
+      for (const auto& g : pr.gpus) {
+        if (g.index == device) { gpu_pci_id = g.pci_bus_id; break; }
+      }
+      auto_po.devices = devices_list;
+      auto_po.device_vram_free_bytes.clear();
+      for (int d : devices_list) {
+        auto_po.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+      }
+      auto_po.tp_nvlink = resolved_tp_nvlink;
+      auto_po.tp_keep_full_head_on_rank0 =
+          (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
+    } else {
+      if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+        auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+        auto_po.tp_keep_full_head_on_rank0 = use_dflash;
+      }
+      max_ctx = axd::plan::recommend_auto_context_length(
+          model_spec, hw, auto_po, drafter_for_ctx, std::max(32768, min_prefill_ctx));
+    }
     if (min_prefill_ctx > max_ctx) {
       axd::plan::PlanOptions pf_po = auto_po;
       pf_po.max_context = min_prefill_ctx;
@@ -1833,8 +1933,7 @@ int cmd_run(int argc, char** argv) {
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
-  bool resolved_tp_nvlink = false;
-  if (devices_auto) {
+  if (devices_auto && !devices_already_resolved) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
                          drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
     hw = axd::plan::envelope_from_probe(pr, device);
@@ -2331,6 +2430,13 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   const uint64_t vision_vram_reserve =
       compute_vision_vram_reserve(mmproj_path, lp.vision_mode, model_spec.family);
 
+  axd::plan::HardwareEnvelope eff_hw = hw;
+  int eff_device = lp.device;
+  std::vector<int> eff_devices = lp.devices;
+  std::vector<uint64_t> eff_dev_vram = lp.device_vram_free_bytes;
+  bool resolved_tp_nvlink = false;
+  bool devices_already_resolved = false;
+
   if (lp.auto_ctx) {
     axd::plan::PlanOptions auto_po;
     auto_po.max_slots = lp.max_slots;
@@ -2340,13 +2446,9 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
     auto_po.kv_fp4 = lp.kv_fp4;
     auto_po.parallel_pref = lp.parallel_pref;
     auto_po.tp_link_mode = lp.tp_link_mode;
-    auto_po.devices = lp.devices;
-    auto_po.device_vram_free_bytes = lp.device_vram_free_bytes;
+    auto_po.devices = eff_devices;
+    auto_po.device_vram_free_bytes = eff_dev_vram;
     auto_po.tensor_split = lp.tensor_split;
-    if (!lp.devices_auto && lp.devices.size() == 2 && lp.parallel_pref != axd::plan::ParallelPref::Pipeline) {
-      auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(lp.devices);
-      auto_po.tp_keep_full_head_on_rank0 = use_dflash;
-    }
     auto_po.vision_vram_bytes = vision_vram_reserve;
     auto_po.wddm_margin_bytes = lp.vram_margin_bytes;
     auto_po.cpu_geglu_skip_ratio = lp.geglu_skip;
@@ -2357,20 +2459,31 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
       }
       return drafter_vram_reserve;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(model_spec, hw, auto_po, drafter_for_ctx, 32768);
+    if (lp.devices_auto && lp.probe_res) {
+      resolve_auto_devices_and_context(
+          model_spec, *lp.probe_res, auto_po, lp.parallel_pref, lp.tp_link_mode,
+          drafter_for_ctx, use_dflash, 32768,
+          eff_devices, eff_device, resolved_tp_nvlink, max_ctx);
+      devices_already_resolved = true;
+      eff_hw = axd::plan::envelope_from_probe(*lp.probe_res, eff_device);
+      eff_dev_vram.clear();
+      for (int d : eff_devices) {
+        eff_dev_vram.push_back(axd::plan::envelope_from_probe(*lp.probe_res, d).vram_free_bytes);
+      }
+    } else {
+      if (eff_devices.size() == 2 && lp.parallel_pref != axd::plan::ParallelPref::Pipeline) {
+        auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(eff_devices);
+        auto_po.tp_keep_full_head_on_rank0 = use_dflash;
+      }
+      max_ctx = axd::plan::recommend_auto_context_length(model_spec, eff_hw, auto_po, drafter_for_ctx, 32768);
+    }
     if (use_dflash && draft_mf) {
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots);
     }
     std::printf("[CTX] Auto-selected --ctx %d for '%s' on %s (kv=%s)\n",
-                max_ctx, model_id.c_str(), hw.gpu_name.c_str(),
+                max_ctx, model_id.c_str(), eff_hw.gpu_name.c_str(),
                 lp.kv_fp4 ? "fp4" : (lp.kv_q8 ? "int8" : "fp16"));
   }
-
-  axd::plan::HardwareEnvelope eff_hw = hw;
-  int eff_device = lp.device;
-  std::vector<int> eff_devices = lp.devices;
-  std::vector<uint64_t> eff_dev_vram = lp.device_vram_free_bytes;
-  bool resolved_tp_nvlink = false;
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
@@ -2387,7 +2500,7 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   popts.wddm_margin_bytes = lp.vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = lp.geglu_skip;
   popts.dma_share_override = lp.dma_ratio;
-  if (lp.devices_auto && lp.probe_res) {
+  if (lp.devices_auto && lp.probe_res && !devices_already_resolved) {
     resolve_auto_devices(model_spec, *lp.probe_res, popts, lp.parallel_pref, lp.tp_link_mode,
                          drafter_vram_reserve, use_dflash, eff_devices, eff_device, resolved_tp_nvlink);
     eff_hw = axd::plan::envelope_from_probe(*lp.probe_res, eff_device);
@@ -2395,7 +2508,7 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
     for (int d : eff_devices) {
       eff_dev_vram.push_back(axd::plan::envelope_from_probe(*lp.probe_res, d).vram_free_bytes);
     }
-  } else if (eff_devices.size() == 2 && lp.parallel_pref != axd::plan::ParallelPref::Pipeline) {
+  } else if (!devices_already_resolved && eff_devices.size() == 2 && lp.parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(eff_devices);
   }
   axd::plan::validate_parallel_devices(lp.parallel_pref, eff_devices, "axd serve");
@@ -3203,6 +3316,8 @@ int cmd_chat(int argc, char** argv) {
       compute_vision_vram_reserve(mmproj_path, vision_mode, model_spec.family);
 
   int eff_spec_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
+  bool resolved_tp_nvlink = false;
+  bool devices_already_resolved = false;
   if (auto_ctx) {
     axd::plan::PlanOptions auto_po;
     auto_po.spec_window_m = eff_spec_m;
@@ -3213,17 +3328,26 @@ int cmd_chat(int argc, char** argv) {
     auto_po.devices = devices_list;
     auto_po.device_vram_free_bytes = dev_vram_free;
     auto_po.tensor_split = tensor_split;
-    if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
-      auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
-      auto_po.tp_keep_full_head_on_rank0 = use_dflash;
-    }
     auto_po.vision_vram_bytes = vision_vram_reserve;
     auto_po.wddm_margin_bytes = vram_margin_bytes;
     auto drafter_for_ctx = [&](int cand_ctx) -> uint64_t {
       if (use_dflash && draft_mf) return axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, 1);
       return drafter_vram_reserve;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(model_spec, hw, auto_po, drafter_for_ctx, 32768);
+    if (devices_auto) {
+      resolve_auto_devices_and_context(
+          model_spec, pr, auto_po, parallel_pref, tp_link_mode,
+          drafter_for_ctx, use_dflash, 32768,
+          devices_list, device, resolved_tp_nvlink, max_ctx);
+      devices_already_resolved = true;
+      hw = axd::plan::envelope_from_probe(pr, device);
+    } else {
+      if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+        auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+        auto_po.tp_keep_full_head_on_rank0 = use_dflash;
+      }
+      max_ctx = axd::plan::recommend_auto_context_length(model_spec, hw, auto_po, drafter_for_ctx, 32768);
+    }
     if (use_dflash && draft_mf) {
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
     }
@@ -3242,8 +3366,7 @@ int cmd_chat(int argc, char** argv) {
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
-  bool resolved_tp_nvlink = false;
-  if (devices_auto) {
+  if (devices_auto && !devices_already_resolved) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
                          drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
     hw = axd::plan::envelope_from_probe(pr, device);
@@ -4047,6 +4170,8 @@ int cmd_bench_serve(int argc, char** argv) {
     }
   }
 
+  bool resolved_tp_nvlink = false;
+  bool devices_already_resolved = false;
   if (auto_ctx) {
     axd::plan::PlanOptions auto_po;
     auto_po.max_slots = max_slots;
@@ -4059,16 +4184,25 @@ int cmd_bench_serve(int argc, char** argv) {
     auto_po.devices = devices_list;
     auto_po.device_vram_free_bytes = dev_vram_free;
     auto_po.tensor_split = tensor_split;
-    if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
-      auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
-      auto_po.tp_keep_full_head_on_rank0 = use_dflash;
-    }
     auto_po.wddm_margin_bytes = vram_margin_bytes;
     auto drafter_for_ctx = [&](int cand_ctx) -> uint64_t {
       if (use_dflash && draft_mf) return axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, max_slots);
       return drafter_vram_reserve;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(model_spec, hw, auto_po, drafter_for_ctx, 32768);
+    if (devices_auto) {
+      resolve_auto_devices_and_context(
+          model_spec, pr, auto_po, parallel_pref, tp_link_mode,
+          drafter_for_ctx, use_dflash, 32768,
+          devices_list, device, resolved_tp_nvlink, max_ctx);
+      devices_already_resolved = true;
+      hw = axd::plan::envelope_from_probe(pr, device);
+    } else {
+      if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+        auto_po.tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+        auto_po.tp_keep_full_head_on_rank0 = use_dflash;
+      }
+      max_ctx = axd::plan::recommend_auto_context_length(model_spec, hw, auto_po, drafter_for_ctx, 32768);
+    }
     if (use_dflash && draft_mf) {
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, max_slots);
     }
@@ -4088,8 +4222,7 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.tensor_split = tensor_split;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
-  bool resolved_tp_nvlink = false;
-  if (devices_auto) {
+  if (devices_auto && !devices_already_resolved) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
                          drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
     hw = axd::plan::envelope_from_probe(pr, device);
