@@ -968,7 +968,7 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
           if (allow_cache && shareable_span.size() >= static_cast<size_t>(engine::kKvBlockSize)) {
             for (int j = 0; j < max_slots_; ++j) {
               const std::vector<int32_t>& donor_toks =
-                  (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle)
+                  (j != chosen_sid && slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle)
                       ? slots_[static_cast<size_t>(j)].committed_tokens
                       : slot_last_tokens_[static_cast<size_t>(j)];
               if (donor_toks.empty()) continue;

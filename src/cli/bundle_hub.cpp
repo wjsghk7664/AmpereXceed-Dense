@@ -1712,6 +1712,32 @@ std::string build_hf_metadata_url(const HfRepoSpec& spec) {
 
 namespace {
 
+std::string extract_sidecar_commit_sha(std::string_view sidecar_line, uint64_t actual_file_size) {
+  const std::string s = trim_ws(sidecar_line);
+  if (s.empty()) return {};
+  std::vector<std::string> parts;
+  size_t pos = 0;
+  while (pos <= s.size()) {
+    const size_t sep = s.find('|', pos);
+    if (sep == std::string::npos) {
+      parts.push_back(s.substr(pos));
+      break;
+    }
+    parts.push_back(s.substr(pos, sep - pos));
+    pos = sep + 1;
+  }
+  if (parts.empty() || parts[0].empty()) return {};
+  if (parts.size() >= 3 && !parts[2].empty()) {
+    try {
+      const uint64_t expected_sz = std::stoull(parts[2]);
+      if (expected_sz > 0 && actual_file_size != expected_sz) return {};
+    } catch (const std::exception&) {
+      return {};
+    }
+  }
+  return to_lower_ascii(parts[0]);
+}
+
 bool sidecar_matches_requested_rev(std::string_view sidecar_line,
                                    uint64_t actual_file_size,
                                    std::string_view requested_rev) {
@@ -1766,6 +1792,22 @@ bool same_canonical_file_path(const fs::path& a, const fs::path& b) {
 }
 
 }  // namespace
+
+bool sidecar_needs_provenance_refresh(std::string_view existing_sidecar,
+                                      uint64_t expected_file_size,
+                                      std::string_view resolved_commit_sha,
+                                      bool has_immutable_rev,
+                                      std::string_view requested_rev) {
+  if (!has_immutable_rev || resolved_commit_sha.empty()) return false;
+  const std::string cur_sha = extract_sidecar_commit_sha(existing_sidecar, expected_file_size);
+  if (cur_sha.empty()) return true;
+  // P1 #8: Compare resolved immutable commit SHA directly against sidecar's FIRST field (not just tag match!).
+  if (cur_sha != to_lower_ascii(resolved_commit_sha)) return true;
+  if (!requested_rev.empty() && !sidecar_matches_requested_rev(existing_sidecar, expected_file_size, requested_rev)) {
+    return true;
+  }
+  return false;
+}
 
 std::string effective_offline_revision(std::string_view requested_rev,
                                        std::string_view resolved_commit_sha,
@@ -1824,6 +1866,7 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
   append_companion_files(bundle.mmproj_path, bundle.mmproj_shard_paths);
 
   std::set<std::string> seen_checked;
+  std::string common_commit_sha;
   for (const auto& fp : required_files) {
     const std::string fp_key = vx::platform::path_to_utf8(fp);
     if (!seen_checked.insert(fp_key).second) continue;
@@ -1848,6 +1891,20 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
     if (!sidecar_matches_requested_rev(tok, fsz, requested_rev)) {
       vx::fail("axd pull: offline cache in '{}' does not match requested revision '@{}' (file '{}' provenance mismatch or missing)",
                vx::platform::path_to_utf8(repo_dir), requested_rev, vx::platform::path_to_utf8(fp.filename()));
+    }
+    // P1 #8: Verify EVERY required file in the bundle shares ONE single common commit SHA (so mutable tag
+    // `@main` from commit A main model + `@main` from commit B drafter can NEVER mix offline!).
+    const std::string f_sha = extract_sidecar_commit_sha(tok, fsz);
+    if (f_sha.empty()) {
+      vx::fail("axd pull: offline cache file '{}' in '{}' lacks valid commit SHA provenance",
+               vx::platform::path_to_utf8(fp.filename()), vx::platform::path_to_utf8(repo_dir));
+    }
+    if (common_commit_sha.empty()) {
+      common_commit_sha = f_sha;
+    } else if (f_sha != common_commit_sha) {
+      vx::fail("axd pull: offline cache in '{}' mixes files from different commits '{}' and '{}' for '@{}' (file '{}')",
+               vx::platform::path_to_utf8(repo_dir), common_commit_sha, f_sha, requested_rev,
+               vx::platform::path_to_utf8(fp.filename()));
     }
   }
 }
@@ -2256,6 +2313,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     return trim_ws(saved);
   };
 
+  // P1 #8 & P1 #9: Strictly READ-ONLY cache validation — NEVER mutates `.axd_rev` before acquiring
+  // `RepoPullLock` or before the full bundle transaction is verified and committed!
   auto is_live_file_valid = [&](const RemoteFile& rf, bool announce) -> bool {
     const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
     if (!fs::is_regular_file(dst, ec) || rf.size == 0 || fs::file_size(dst, ec) != rf.size) return false;
@@ -2266,31 +2325,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         std::printf("[HUB] Verifying cached SHA-256: %s...\n", rf.local_name.c_str());
         std::fflush(stdout);
       }
-      if (sha256_file_hex(dst) != exp) return false;
-      // VXD P1-11: On verified SHA-256 cache hit, refresh `.axd_rev` best-effort so explicit `@revision` /
-      // resolved commit SHA provenance is recorded even without re-downloading multi-GB weights!
-      const std::string want_prov = provenance_token_for(rf, exp);
-      if (!want_prov.empty() &&
-          (read_sidecar_token(prov_p).empty() ||
-           (!spec.revision.empty() &&
-            !sidecar_matches_requested_rev(read_sidecar_token(prov_p), rf.size, spec.revision)))) {
-        try {
-          const fs::path tmp_prov = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev.tmp");
-          {
-            std::ofstream pf(tmp_prov, std::ios::binary | std::ios::trunc);
-            if (pf) {
-              pf << want_prov << "\n";
-              pf.flush();
-            }
-          }
-          if (fs::is_regular_file(tmp_prov, ec) && fs::file_size(tmp_prov, ec) > 0) {
-            commit_staged_files_atomic({{tmp_prov, prov_p}});
-          }
-        } catch (const std::exception&) {
-          // Read-only cache mount: SHA-256 already verified cryptographically; proceed cleanly.
-        }
-      }
-      return true;
+      return sha256_file_hex(dst) == exp;
     }
     // No 64-hex cryptographic SHA-256 available (e.g. non-LFS file without SHA256SUMS.txt, or `--no-verify`):
     // NEVER approve a cached file by size alone — require exact provenance sidecar `(rev|oid|size[|tag])` match!
@@ -2305,6 +2340,15 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     return false;
   };
 
+  auto needs_sidecar_refresh = [&](const RemoteFile& rf) -> bool {
+    const std::string exp = expected_sha_for(rf);
+    const std::string want_prov = provenance_token_for(rf, exp);
+    if (want_prov.empty()) return false;
+    const fs::path prov_p = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
+    const std::string saved = read_sidecar_token(prov_p);
+    return sidecar_needs_provenance_refresh(saved, rf.size, pinned_rev, has_immutable_rev, spec.revision);
+  };
+
   auto check_filter_main_model = [&](const std::unordered_map<std::string, fs::path>& paths_map) -> bool {
     if (spec.filter.empty()) return true;
     for (const auto& fn : filter_matched_names) {
@@ -2313,6 +2357,21 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       if (classify_gguf_role(it->second) == GgufRole::MainModel) return true;
     }
     return false;
+  };
+
+  auto write_staged_text_strict = [](const fs::path& tmp_p, std::string_view content, std::string_view label) {
+    std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      vx::fail("axd pull: failed creating staged {} '{}'", label, vx::platform::path_to_utf8(tmp_p));
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    out.close();
+    if (!out) {
+      std::error_code rec;
+      fs::remove(tmp_p, rec);
+      vx::fail("axd pull: failed writing staged {} '{}'", label, vx::platform::path_to_utf8(tmp_p));
+    }
   };
 
   std::vector<fs::path> verified_selected_paths;
@@ -2324,15 +2383,18 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   }
 
   // Read-only fast path: if every selected file is ALREADY cryptographically/provenance-verified on disk,
-  // build the bundle directly from `verified_selected_paths` WITHOUT creating lockfiles or writing to disk!
+  // build the bundle directly from `verified_selected_paths` WITHOUT mutating anything unless a sidecar refresh
+  // is needed (which is committed atomically under `RepoPullLock`, gracefully skipping read-only mounts!).
   if (fs::is_directory(repo_dir, ec)) {
     bool all_cached = true;
+    bool any_sidecar_refresh = false;
     std::unordered_map<std::string, fs::path> cached_paths;
     for (const auto& rf : selected) {
       if (!is_live_file_valid(rf, /*announce=*/true)) {
         all_cached = false;
         break;
       }
+      if (needs_sidecar_refresh(rf)) any_sidecar_refresh = true;
       cached_paths[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
     }
     if (all_cached) {
@@ -2345,6 +2407,33 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         if (!fs::is_regular_file(tok_p, ec) || fs::file_size(tok_p, ec) == 0) {
           vx::fail("axd pull: FITQ bundle in '{}' is missing verified 'tokenizer.json'",
                    vx::platform::path_to_utf8(repo_dir));
+        }
+      }
+      if (any_sidecar_refresh) {
+        // Atomically update all refreshed `.axd_rev` sidecars together under `RepoPullLock` ONLY AFTER
+        // the entire bundle has passed verification! Best-effort on read-only mounts.
+        std::vector<std::pair<fs::path, fs::path>> prov_swaps;
+        try {
+          RepoPullLock prov_lock(repo_dir);
+          for (const auto& rf : selected) {
+            if (!needs_sidecar_refresh(rf)) continue;
+            const std::string exp = expected_sha_for(rf);
+            const std::string want_id = provenance_token_for(rf, exp);
+            if (want_id.empty()) continue;
+            const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
+            const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev.axd_dl");
+            write_staged_text_strict(prov_tmp, want_id + "\n", "provenance sidecar");
+            prov_swaps.emplace_back(prov_tmp, prov_dst);
+          }
+          if (!prov_swaps.empty()) {
+            commit_staged_files_atomic(prov_swaps);
+          }
+        } catch (const std::exception&) {
+          for (const auto& [tmp_p, dst_p] : prov_swaps) {
+            (void)dst_p;
+            std::error_code rec;
+            fs::remove(tmp_p, rec);
+          }
         }
       }
       if (!opts.quiet) {
@@ -2425,25 +2514,21 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     require_verifiable_pull_identity(exp_sha, want_id, rf.local_name);
   }
 
-  auto write_staged_text_strict = [](const fs::path& tmp_p, std::string_view content, std::string_view label) {
-    std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      vx::fail("axd pull: failed creating staged {} '{}'", label, vx::platform::path_to_utf8(tmp_p));
-    }
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    out.close();
-    if (!out) {
-      std::error_code rec;
-      fs::remove(tmp_p, rec);
-      vx::fail("axd pull: failed writing staged {} '{}'", label, vx::platform::path_to_utf8(tmp_p));
-    }
-  };
-
   std::vector<std::pair<fs::path, fs::path>> staged_swaps;
   std::vector<fs::path> staged_removals;
   std::vector<fs::path> temp_meta_files;
   std::unordered_map<std::string, fs::path> staged_or_live_path;
+  auto cleanup_staged_on_error = [&]() {
+    for (const auto& [tmp_p, dst_p] : staged_swaps) {
+      (void)dst_p;
+      std::error_code rec;
+      fs::remove(tmp_p, rec);
+    }
+    for (const auto& mp : temp_meta_files) {
+      std::error_code rec;
+      fs::remove(mp, rec);
+    }
+  };
 
   if (has_sha_file) {
     const fs::path sha_dst = repo_dir / vx::platform::utf8_path(sha_file.local_name);
@@ -2452,101 +2537,110 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     staged_swaps.emplace_back(sha_tmp, sha_dst);
   }
 
-  // Stage & verify EVERY selected file (including all split shards) BEFORE mutating any live cached file!
-  for (const auto& rf : selected) {
-    const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
-    const std::string exp_sha = expected_sha_for(rf);
-    const bool has_expected_sha = !exp_sha.empty();
+  // Stage & verify EVERY selected file (including all split shards) BEFORE mutating any live cached file or `.axd_rev`!
+  try {
+    for (const auto& rf : selected) {
+      const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
+      const std::string exp_sha = expected_sha_for(rf);
+      const bool has_expected_sha = !exp_sha.empty();
+      const std::string want_id = provenance_token_for(rf, exp_sha);
 
-    if (file_valid[rf.local_name]) {
-      if (!opts.quiet) {
-        std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
-      }
-      staged_or_live_path[rf.local_name] = dst;
-      continue;
-    }
-
-    const fs::path dl_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_dl");
-    const fs::path dl_meta = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_dl.meta");
-    const std::string want_id = provenance_token_for(rf, exp_sha);
-
-    // NEVER resume an unverified partial `.axd_dl` from a different/unknown revision!
-    // Resume ONLY when immutable revision + content OID + size sidecar matches AND final SHA-256 will be verified.
-    const bool meta_matches = !want_id.empty() && (read_sidecar_token(dl_meta) == want_id);
-
-    bool already_staged_ok = false;
-    bool can_resume = false;
-    if (fs::is_regular_file(dl_tmp, ec)) {
-      const uint64_t tmp_sz = fs::file_size(dl_tmp, ec);
-      if (rf.size > 0 && tmp_sz == rf.size && has_expected_sha && sha256_file_hex(dl_tmp) == exp_sha) {
-        already_staged_ok = true;
-      } else if (meta_matches && has_expected_sha && rf.size > 0 && tmp_sz > 0 && tmp_sz < rf.size) {
-        can_resume = true;
-      } else {
-        fs::remove(dl_tmp, ec);
-        fs::remove(dl_meta, ec);
-      }
-    }
-
-    if (!already_staged_ok) {
-      if (!want_id.empty()) {
-        std::ofstream mf(dl_meta, std::ios::binary | std::ios::trunc);
-        if (mf) {
-          mf << want_id << "\n";
-          mf.flush();
-          mf.close();
-        }
-        if (!mf) fs::remove(dl_meta, ec);
-      } else {
-        fs::remove(dl_meta, ec);
-      }
-      fetch_to_temp(rf, dl_tmp, /*allow_resume=*/can_resume);
-      if (rf.size > 0) {
-        const uint64_t got_sz = fs::file_size(dl_tmp, ec);
-        if (ec || got_sz != rf.size) {
-          fs::remove(dl_tmp, ec);
-          fs::remove(dl_meta, ec);
-          vx::fail("axd pull: size mismatch on '{}' (expected {} bytes, got {}); previous cached files preserved",
-                   rf.local_name, rf.size, got_sz);
-        }
-      }
-      if (has_expected_sha) {
+      if (file_valid[rf.local_name]) {
         if (!opts.quiet) {
-          std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
-          std::fflush(stdout);
+          std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
         }
-        const std::string got = sha256_file_hex(dl_tmp);
-        if (got != exp_sha) {
+        // P1 #9: Defer `.axd_rev` sidecar update for unchanged SHA-hit files into `staged_swaps` so a failed
+        // companion download NEVER corrupts existing `@v1` sidecars on disk!
+        if (!want_id.empty() && needs_sidecar_refresh(rf)) {
+          const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
+          const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev.axd_dl");
+          write_staged_text_strict(prov_tmp, want_id + "\n", "provenance sidecar");
+          staged_swaps.emplace_back(prov_tmp, prov_dst);
+        }
+        staged_or_live_path[rf.local_name] = dst;
+        continue;
+      }
+
+      const fs::path dl_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_dl");
+      const fs::path dl_meta = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_dl.meta");
+
+      // NEVER resume an unverified partial `.axd_dl` from a different/unknown revision!
+      // Resume ONLY when immutable revision + content OID + size sidecar matches AND final SHA-256 will be verified.
+      const bool meta_matches = !want_id.empty() && (read_sidecar_token(dl_meta) == want_id);
+
+      bool already_staged_ok = false;
+      bool can_resume = false;
+      if (fs::is_regular_file(dl_tmp, ec)) {
+        const uint64_t tmp_sz = fs::file_size(dl_tmp, ec);
+        if (rf.size > 0 && tmp_sz == rf.size && has_expected_sha && sha256_file_hex(dl_tmp) == exp_sha) {
+          already_staged_ok = true;
+        } else if (meta_matches && has_expected_sha && rf.size > 0 && tmp_sz > 0 && tmp_sz < rf.size) {
+          can_resume = true;
+        } else {
           fs::remove(dl_tmp, ec);
           fs::remove(dl_meta, ec);
-          vx::fail("axd pull: SHA-256 mismatch on '{}' (expected {}, got {}); previous cached files preserved",
-                   rf.local_name, exp_sha, got);
         }
       }
+
+      if (!already_staged_ok) {
+        if (!want_id.empty()) {
+          std::ofstream mf(dl_meta, std::ios::binary | std::ios::trunc);
+          if (mf) {
+            mf << want_id << "\n";
+            mf.flush();
+            mf.close();
+          }
+          if (!mf) fs::remove(dl_meta, ec);
+        } else {
+          fs::remove(dl_meta, ec);
+        }
+        fetch_to_temp(rf, dl_tmp, /*allow_resume=*/can_resume);
+        if (rf.size > 0) {
+          const uint64_t got_sz = fs::file_size(dl_tmp, ec);
+          if (ec || got_sz != rf.size) {
+            fs::remove(dl_tmp, ec);
+            fs::remove(dl_meta, ec);
+            vx::fail("axd pull: size mismatch on '{}' (expected {} bytes, got {}); previous cached files preserved",
+                     rf.local_name, rf.size, got_sz);
+          }
+        }
+        if (has_expected_sha) {
+          if (!opts.quiet) {
+            std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
+            std::fflush(stdout);
+          }
+          const std::string got = sha256_file_hex(dl_tmp);
+          if (got != exp_sha) {
+            fs::remove(dl_tmp, ec);
+            fs::remove(dl_meta, ec);
+            vx::fail("axd pull: SHA-256 mismatch on '{}' (expected {}, got {}); previous cached files preserved",
+                     rf.local_name, exp_sha, got);
+          }
+        }
+      }
+      staged_swaps.emplace_back(dl_tmp, dst);
+      // Keep `.axd_rev` strictly synchronized with the weight swap in the EXACT same atomic transaction:
+      // either write+validate the new provenance sidecar (failing before commit on any I/O error) OR
+      // atomically invalidate/remove any pre-existing stale `.axd_rev` when `want_id` is unavailable!
+      const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
+      if (!want_id.empty()) {
+        const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev.axd_dl");
+        write_staged_text_strict(prov_tmp, want_id + "\n", "provenance sidecar");
+        staged_swaps.emplace_back(prov_tmp, prov_dst);
+      } else {
+        staged_removals.push_back(prov_dst);
+      }
+      temp_meta_files.push_back(dl_meta);
+      staged_or_live_path[rf.local_name] = dl_tmp;
     }
-    staged_swaps.emplace_back(dl_tmp, dst);
-    // Keep `.axd_rev` strictly synchronized with the weight swap in the EXACT same atomic transaction:
-    // either write+validate the new provenance sidecar (failing before commit on any I/O error) OR
-    // atomically invalidate/remove any pre-existing stale `.axd_rev` when `want_id` is unavailable!
-    const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
-    if (!want_id.empty()) {
-      const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev.axd_dl");
-      write_staged_text_strict(prov_tmp, want_id + "\n", "provenance sidecar");
-      staged_swaps.emplace_back(prov_tmp, prov_dst);
-    } else {
-      staged_removals.push_back(prov_dst);
-    }
-    temp_meta_files.push_back(dl_meta);
-    staged_or_live_path[rf.local_name] = dl_tmp;
+  } catch (...) {
+    cleanup_staged_on_error();
+    throw;
   }
 
   // Verify via REAL GGUF / FITQ header metadata (before committing!) that `:filter` includes a genuine MainModel!
   if (!check_filter_main_model(staged_or_live_path)) {
-    for (const auto& [tmp_p, dst_p] : staged_swaps) {
-      (void)dst_p;
-      fs::remove(tmp_p, ec);
-    }
-    for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
+    cleanup_staged_on_error();
     vx::fail("axd pull: files matching ':{}' in '{}' do not include a main GGUF / FITQ model (header check failed)",
              spec.filter, spec.repo_id());
   }
@@ -3042,13 +3136,23 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       throw;
     }
 
+    std::string unlink_err;
     for (const auto& [orig, staged] : staged_rm) {
       std::error_code rec;
       const bool removed = fs::remove(staged, rec);
-      if (rec || !removed) {
-        vx::fail("axd rm: failed deleting staged file for '{}' ({})",
-                 vx::platform::path_to_utf8(orig), rec ? rec.message() : "remove returned false");
+      if ((rec || !removed) && unlink_err.empty()) {
+        unlink_err = std::format("axd rm: failed deleting staged file for '{}' ({})",
+                                 vx::platform::path_to_utf8(orig), rec ? rec.message() : "remove returned false");
       }
+    }
+    if (!unlink_err.empty()) {
+      // Best-effort cleanup of any residual `.axd_rm_*` temp files before reporting failure.
+      for (const auto& [orig, staged] : staged_rm) {
+        (void)orig;
+        std::error_code cec;
+        if (fs::exists(staged, cec)) (void)fs::remove(staged, cec);
+      }
+      vx::fail("{}", unlink_err);
     }
     const bool removed_any = !staged_rm.empty();
     if (removed_any && is_direct_child_of_canonical_root(sd, root) &&

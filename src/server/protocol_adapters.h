@@ -79,11 +79,22 @@ struct FinishReasonDerivation {
   bool hit_max_tokens = false;
 };
 
-// Derives canonical `stop_reason` + `hit_max_tokens` from actual generation termination flags so hitting
-// `max_output_tokens` AFTER an earlier tool call is NEVER masked as clean `"tool_calls"` completion!
+// Derives canonical `stop_reason` + `hit_max_tokens` from actual generation termination flags so:
+// 1) Intentional live callback stop on single tool (`stopped_on_single_tool == true`) counts as clean `"tool_calls"`.
+// 2) Exhausting `max_output_tokens` AFTER an earlier tool call (or post-generation fallback parse) is NEVER masked!
 FinishReasonDerivation derive_canonical_finish_reason(bool has_tool_calls,
                                                       bool hit_stop_sequence,
-                                                      bool hit_stop_token);
+                                                      bool hit_stop_token,
+                                                      bool stopped_on_single_tool = false);
+
+// Filters & caps a chunk of parsed tool calls using `existing_count + accepted.size()` for both the
+// single-tool cap (`parallel_tool_calls == false`) and sequential fallback call IDs (`<id_prefix><seq>`).
+std::vector<ToolCall> accept_chunk_tool_calls(
+    const std::vector<ToolCall>& incoming,
+    size_t existing_count,
+    bool parallel_tool_calls,
+    std::string_view id_prefix,
+    const std::function<bool(const std::string&)>& is_permitted = {});
 
 // Enforces `parallel_tool_calls` policy on a list of parsed tool calls (at most 1 when false).
 std::vector<ToolCall> apply_parallel_tool_call_limit(const std::vector<ToolCall>& calls, bool parallel_tool_calls);

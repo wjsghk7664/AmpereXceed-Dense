@@ -5960,6 +5960,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     std::vector<spec::TokenLogprobInfo> acc_logprobs;
     bool in_thinking = false;
     bool use_think_parser = false;
+    bool stopped_on_single_tool = false;
     ThinkTagStreamParser think_parser{false};
     tok::StreamDecoder content_dec;
     tok::StreamDecoder reasoning_dec;
@@ -5972,15 +5973,14 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   };
 
   auto emit_choice_tool_calls = [&](ChoiceState& cs, std::vector<ToolCall>& parsed_tcs) -> bool {
-    for (auto& tc : parsed_tcs) {
-      if (!fmt_opts.parallel_tool_calls && !cs.acc_tool_calls.empty()) break;
-      if (!is_tool_call_permitted(tc.name, fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name)) {
-        continue;
-      }
+    const std::string id_prefix = "call_axd_" + std::to_string(req_num) + "_" + std::to_string(cs.index) + "_";
+    auto accepted = accept_chunk_tool_calls(
+        parsed_tcs, cs.acc_tool_calls.size(), fmt_opts.parallel_tool_calls, id_prefix,
+        [&](const std::string& name) {
+          return is_tool_call_permitted(name, fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name);
+        });
+    for (auto& tc : accepted) {
       const size_t tc_idx = cs.acc_tool_calls.size();
-      if (tc.id.empty()) {
-        tc.id = "call_axd_" + std::to_string(req_num) + "_" + std::to_string(cs.index) + "_" + std::to_string(tc_idx);
-      }
       cs.acc_tool_calls.push_back(tc);
       if (stream) {
         std::lock_guard<std::mutex> slk(sse_mu);
@@ -6099,7 +6099,10 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         }
         if (!chunk.tool_calls.empty()) {
           if (!emit_choice_tool_calls(*csp, chunk.tool_calls)) return false;
-          if (!fmt_opts.parallel_tool_calls && !csp->acc_tool_calls.empty()) return false;
+          if (!fmt_opts.parallel_tool_calls && !csp->acc_tool_calls.empty()) {
+            csp->stopped_on_single_tool = true;
+            return false;
+          }
         }
         return true;
       }
@@ -6122,7 +6125,10 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         }
         if (!chunk.tool_calls.empty()) {
           if (!emit_choice_tool_calls(*csp, chunk.tool_calls)) return false;
-          if (!fmt_opts.parallel_tool_calls && !csp->acc_tool_calls.empty()) return false;
+          if (!fmt_opts.parallel_tool_calls && !csp->acc_tool_calls.empty()) {
+            csp->stopped_on_single_tool = true;
+            return false;
+          }
         }
         return true;
       }
@@ -6327,9 +6333,10 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
 
     const int comp_toks = std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
     total_completion_tokens += comp_toks;
-    const bool natural_stop = (res.hit_stop_token || cs.stop_filter.hit_stop());
+    const FinishReasonDerivation c_fr = derive_canonical_finish_reason(
+        !cs.acc_tool_calls.empty(), cs.stop_filter.hit_stop(), res.hit_stop_token, cs.stopped_on_single_tool);
     finish_reasons[static_cast<size_t>(ci)] =
-        !natural_stop ? "length" : (!cs.acc_tool_calls.empty() ? "tool_calls" : "stop");
+        (c_fr.stop_reason == "stop_sequence") ? "stop" : c_fr.stop_reason;
   }
 
   const auto& res0 = results[0].spec;
@@ -7139,7 +7146,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   const bool buffer_non_muse_forced_tool = (!is_muse && constrained_tool_grammar);
   bool stopped_on_single_tool = false;
 
-  auto dispatch_chunk = [&](MuseParsedChunk& chunk) -> bool {
+  auto dispatch_chunk = [&](MuseParsedChunk& chunk, bool from_live_generation) -> bool {
     std::string emit_text;
     bool matched_stop = false;
     if (!chunk.content_delta.empty()) {
@@ -7147,17 +7154,14 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       if (!emit_text.empty()) acc_content += emit_text;
     }
 
-    std::vector<ToolCall> accepted_tcs;
-    for (auto& tc : chunk.tool_calls) {
-      if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) break;
-      if (!is_tool_call_permitted(tc.name, fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name)) {
-        continue;
-      }
-      if (tc.id.empty()) {
-        tc.id = "toolu_axd_" + std::to_string(req_num) + "_" + std::to_string(acc_tool_calls.size());
-      }
-      accepted_tcs.push_back(std::move(tc));
-    }
+    // P1 #4: Cap and assign unique sequential IDs using `acc_tool_calls.size() + accepted.size()` so
+    // multi-tool chunks NEVER get duplicate IDs or exceed the single-tool cap across any protocol!
+    const std::string id_prefix = "toolu_axd_" + std::to_string(req_num) + "_";
+    std::vector<ToolCall> accepted_tcs = accept_chunk_tool_calls(
+        chunk.tool_calls, acc_tool_calls.size(), fmt_opts.parallel_tool_calls, id_prefix,
+        [&](const std::string& name) {
+          return is_tool_call_permitted(name, fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name);
+        });
 
     // Flush any pending partial stop-sequence suffix of Text A BEFORE emitting an inline tool call so
     // bytes belonging to Message 0 never drift across the tool call boundary into Message 2!
@@ -7187,7 +7191,8 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       if (!emit_delta_locked(chunk.reasoning_delta, text_to_stream, accepted_tcs)) return false;
     }
     if (matched_stop) return false;
-    if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) {
+    // P1 #3: Record `stopped_on_single_tool` ONLY during live generation callbacks (NEVER during post-gen fallback parsing!).
+    if (from_live_generation && !fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) {
       stopped_on_single_tool = true;
       return false;
     }
@@ -7233,12 +7238,12 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
     if (muse_parser) {
       MuseParsedChunk chunk;
       muse_parser->push_token(tok_id, chunk);
-      return dispatch_chunk(chunk);
+      return dispatch_chunk(chunk, /*from_live_generation=*/true);
     }
     if (gemma4_parser) {
       MuseParsedChunk chunk;
       gemma4_parser->push_token(tok_id, chunk);
-      return dispatch_chunk(chunk);
+      return dispatch_chunk(chunk, /*from_live_generation=*/true);
     }
     if (in_thinking) {
       if (tok_id == rt.thought_end_tok_id) {
@@ -7247,7 +7252,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
         if (!tail.empty()) {
           MuseParsedChunk chunk;
           chunk.reasoning_delta = tail;
-          return dispatch_chunk(chunk);
+          return dispatch_chunk(chunk, /*from_live_generation=*/true);
         }
         return true;
       }
@@ -7255,7 +7260,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       if (!piece.empty()) {
         MuseParsedChunk chunk;
         chunk.reasoning_delta = piece;
-        return dispatch_chunk(chunk);
+        return dispatch_chunk(chunk, /*from_live_generation=*/true);
       }
       return true;
     }
@@ -7263,7 +7268,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       MuseParsedChunk chunk;
       think_parser.push_token(tok_id, rt.think_ids, content_dec, chunk.reasoning_delta, chunk.content_delta);
       if (!chunk.reasoning_delta.empty() || !chunk.content_delta.empty()) {
-        return dispatch_chunk(chunk);
+        return dispatch_chunk(chunk, /*from_live_generation=*/true);
       }
       return true;
     }
@@ -7271,7 +7276,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
     if (piece.empty()) return true;
     MuseParsedChunk chunk;
     chunk.content_delta = piece;
-    return dispatch_chunk(chunk);
+    return dispatch_chunk(chunk, /*from_live_generation=*/true);
   };
 
   if (stream) {
@@ -7290,38 +7295,38 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
   }
   if (client_disconnected.load() || job_res.cancelled) return false;
 
-  // Flush parser & stop filter tails
+  // Flush parser & stop filter tails (post-generation: `from_live_generation = false`)
   if (muse_parser) {
     MuseParsedChunk tail;
     muse_parser->finish(tail);
-    (void)dispatch_chunk(tail);
+    (void)dispatch_chunk(tail, /*from_live_generation=*/false);
   } else if (gemma4_parser) {
     MuseParsedChunk tail;
     gemma4_parser->finish(tail);
-    (void)dispatch_chunk(tail);
+    (void)dispatch_chunk(tail, /*from_live_generation=*/false);
   } else if (in_thinking) {
     const std::string rtail = reasoning_dec.flush();
     if (!rtail.empty()) {
       MuseParsedChunk ch;
       ch.reasoning_delta = rtail;
-      (void)dispatch_chunk(ch);
+      (void)dispatch_chunk(ch, /*from_live_generation=*/false);
     }
   } else if (use_think_parser) {
     const std::string ctail = content_dec.flush();
     if (!ctail.empty() && !stop_filter.hit_stop()) {
       MuseParsedChunk ch;
       think_parser.push(ctail, ch.reasoning_delta, ch.content_delta);
-      (void)dispatch_chunk(ch);
+      (void)dispatch_chunk(ch, /*from_live_generation=*/false);
     }
     MuseParsedChunk fin;
     think_parser.finish(fin.reasoning_delta, fin.content_delta);
-    (void)dispatch_chunk(fin);
+    (void)dispatch_chunk(fin, /*from_live_generation=*/false);
   } else {
     const std::string ctail = content_dec.flush();
     if (!ctail.empty() && !stop_filter.hit_stop()) {
       MuseParsedChunk ch;
       ch.content_delta = ctail;
-      (void)dispatch_chunk(ch);
+      (void)dispatch_chunk(ch, /*from_live_generation=*/false);
     }
   }
   const std::string held = stop_filter.flush();
@@ -7346,7 +7351,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       }
       MuseParsedChunk tc_ch;
       tc_ch.tool_calls = std::move(generic_tcs);
-      (void)dispatch_chunk(tc_ch);
+      (void)dispatch_chunk(tc_ch, /*from_live_generation=*/false);
     }
   }
 
@@ -7366,7 +7371,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
     outcome.response_items = std::move(ordered_resp_items);
   }
   const FinishReasonDerivation frd = derive_canonical_finish_reason(
-      !outcome.tool_calls.empty(), stop_filter.hit_stop(), res.hit_stop_token || stopped_on_single_tool);
+      !outcome.tool_calls.empty(), stop_filter.hit_stop(), res.hit_stop_token, stopped_on_single_tool);
   outcome.stop_reason = frd.stop_reason;
   outcome.hit_max_tokens = frd.hit_max_tokens;
   if (stop_filter.hit_stop()) {

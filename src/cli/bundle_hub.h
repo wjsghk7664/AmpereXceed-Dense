@@ -141,6 +141,14 @@ std::string effective_offline_revision(std::string_view requested_rev,
                                        std::string_view resolved_commit_sha,
                                        bool has_immutable_rev);
 
+// Returns true if an existing `.axd_rev` sidecar needs to be updated atomically under the repo lock:
+// checks BOTH first-field commit SHA against `resolved_commit_sha` (when immutable) AND explicit tag match.
+bool sidecar_needs_provenance_refresh(std::string_view existing_sidecar,
+                                      uint64_t expected_file_size,
+                                      std::string_view resolved_commit_sha,
+                                      bool has_immutable_rev,
+                                      std::string_view requested_rev);
+
 // Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`
 // (or resolved commit SHA). When `requested_rev` is empty, validates FITQ tokenizer presence only.
 // When non-empty, requires every main weight shard, FITQ `tokenizer.json`, AND every auto-selected

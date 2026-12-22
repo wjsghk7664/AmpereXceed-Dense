@@ -5699,10 +5699,141 @@ void test_v080_usability_hub_protocols_and_webui() {
       }
     }
 
+    // 10) Codex Round 3 (All 9 P1 Items) Regression Suite
+    {
+      // R3 P1 #2: Manual `--tensor-split 90,10` on 2x RTX 3090 (Qwen3-32B, FP16 KV, 3 slots, spec-m=1, ctx=auto)
+      // excludes automatic TP=2 candidates, picks PP `ctx=8192`, AND succeeds in final `build_split_plan`!
+      {
+        auto q32_fitq = axd::model::make_preset_spec("qwen3-32b");
+        q32_fitq.is_fitq1_container = true;
+        const auto r3090 = axd::plan::make_preset_card("rtx3090-24g");
+        axd::plan::GpuCandidate g0;
+        g0.device_id = 0; g0.name = r3090.gpu_name; g0.cc_major = 8; g0.cc_minor = 6;
+        g0.vram_total_bytes = r3090.vram_total_bytes; g0.vram_free_bytes = r3090.vram_free_bytes;
+        g0.hbm_bw_gbs = r3090.gddr_bw_gbs; g0.is_wddm = r3090.is_wddm;
+        axd::plan::GpuCandidate g1 = g0;
+        g1.device_id = 1;
+        axd::plan::GpuPairLink lk;
+        lk.dev_a = 0; lk.dev_b = 1; lk.p2p_supported = true; lk.nvlink_active = true; lk.p2p_bi_gbs = 100.0;
+
+        axd::plan::PlanOptions ts_po;
+        ts_po.max_slots = 3;
+        ts_po.kv_fp8_or_q8 = false;  // FP16 KV
+        ts_po.kv_fp4 = false;
+        ts_po.spec_window_m = 1;
+        ts_po.tensor_split = {90.0f, 10.0f};
+        ts_po.parallel_pref = axd::plan::ParallelPref::Auto;
+
+        const auto res_pp = axd::plan::resolve_auto_topology_and_context(
+            q32_fitq, {g0, g1}, {lk}, ts_po, {}, /*allow_tp2=*/true,
+            axd::plan::DrafterTopologyKind::None, false, 32768);
+        axd::plan::PlanOptions final_po = ts_po;
+        final_po.devices = res_pp.topology.devices;
+        final_po.device_vram_free_bytes = {g0.vram_free_bytes, g1.vram_free_bytes};
+        final_po.tp_world = res_pp.topology.tp_world;
+        final_po.max_context = res_pp.max_context;
+        const auto sp_final = axd::plan::build_split_plan(q32_fitq, r3090, final_po);
+        AXD_EXPECT(res_pp.topology.devices.size() == 2 && res_pp.topology.tp_world == 1 &&
+                       res_pp.max_context == 8192 && sp_final.tp_world == 1 &&
+                       sp_final.per_gpu_vram_used_bytes.size() == 2 &&
+                       sp_final.per_gpu_vram_used_bytes[0] <= sp_final.per_gpu_vram_budget_bytes[0] &&
+                       sp_final.per_gpu_vram_used_bytes[1] <= sp_final.per_gpu_vram_budget_bytes[1],
+                   "R3 P1 #2: --devices auto + manual --tensor-split 90,10 excludes TP=2, picks PP ctx=8192, and succeeds in final plan");
+      }
+
+      // R3 P1 #3: Single-tool live callback stop -> `"tool_calls"` (NOT `"length"`), while post-gen fallback parse
+      // after exhausting max_output_tokens MUST remain `"length"` (`hit_max_tokens=true` -> `response.incomplete`)!
+      {
+        const auto fr_live_single = axd::server::derive_canonical_finish_reason(
+            /*has_tool_calls=*/true, /*hit_stop_sequence=*/false, /*hit_stop_token=*/false,
+            /*stopped_on_single_tool=*/true);
+        const auto fr_postgen_trunc = axd::server::derive_canonical_finish_reason(
+            /*has_tool_calls=*/true, /*hit_stop_sequence=*/false, /*hit_stop_token=*/false,
+            /*stopped_on_single_tool=*/false);
+        AXD_EXPECT(fr_live_single.stop_reason == "tool_calls" && !fr_live_single.hit_max_tokens &&
+                       fr_postgen_trunc.stop_reason == "length" && fr_postgen_trunc.hit_max_tokens,
+                   "R3 P1 #3: live stopped_on_single_tool -> tool_calls; post-gen fallback after max_tokens -> length/incomplete");
+      }
+
+      // R3 P1 #4: Multi-tool single chunk (2 `<tool_call>` blocks in ONE chunk) gets unique sequential IDs
+      // when `parallel_tool_calls=true` AND strictly capped at 1 when `parallel_tool_calls=false`!
+      {
+        std::vector<axd::server::ToolCall> two_tcs;
+        two_tcs.push_back({"", "get_weather", R"({"city":"Seoul"})"});
+        two_tcs.push_back({"", "get_time", R"({"tz":"Asia/Seoul"})"});
+        const auto acc_par = axd::server::accept_chunk_tool_calls(
+            two_tcs, /*existing_count=*/0, /*parallel_tool_calls=*/true, "toolu_axd_7_");
+        const auto acc_seq = axd::server::accept_chunk_tool_calls(
+            two_tcs, /*existing_count=*/0, /*parallel_tool_calls=*/false, "toolu_axd_7_");
+        const auto acc_already1 = axd::server::accept_chunk_tool_calls(
+            two_tcs, /*existing_count=*/1, /*parallel_tool_calls=*/false, "toolu_axd_7_");
+        AXD_EXPECT(acc_par.size() == 2 &&
+                       acc_par[0].id == "toolu_axd_7_0" && acc_par[1].id == "toolu_axd_7_1" &&
+                       acc_seq.size() == 1 && acc_seq[0].id == "toolu_axd_7_0" &&
+                       acc_already1.empty(),
+                   "R3 P1 #4: accept_chunk_tool_calls assigns unique sequential IDs for multi-tool chunks and enforces parallel_tool_calls=false cap=1");
+      }
+
+      // R3 P1 #5/#6/#7: WebUI Web Locks, parentUserMsgId, buildApiMessagesForTurn, and structured quota/deleted result
+      {
+        const auto& html = axd::server::webui_playground_html();
+        AXD_EXPECT(html.find("navigator.locks.request") != std::string::npos &&
+                       html.find("function withChatLock(") != std::string::npos &&
+                       html.find("parentUserMsgId") != std::string::npos &&
+                       html.find("function buildApiMessagesForTurn(") != std::string::npos &&
+                       html.find("reason: \"deleted\"") != std::string::npos &&
+                       html.find("reason: \"quota\"") != std::string::npos,
+                   "R3 P1 #5/#6/#7: WebUI serializes saves with Web Locks, links parentUserMsgId, orders API prompt last, and distinguishes deleted vs quota");
+      }
+
+      // R3 P1 #8 & P1 #9: Same-tag different-commit offline rejection + first-field commit SHA refresh detection
+      {
+        const std::string sha_a = "1111111111111111111111111111111111111111";
+        const std::string sha_b = "2222222222222222222222222222222222222222";
+        const std::string sidecar_a_main = sha_a + "|oid_x|1234|main";
+        // P1 #8: Tag `main` matches, but commit SHA moved `sha_a -> sha_b` -> MUST need provenance refresh!
+        AXD_EXPECT(axd::cli::sidecar_needs_provenance_refresh(sidecar_a_main, 1234, sha_b, true, "main") &&
+                       !axd::cli::sidecar_needs_provenance_refresh(sidecar_a_main, 1234, sha_a, true, "main"),
+                   "R3 P1 #8: sidecar_needs_provenance_refresh compares first-field commit SHA even when mutable tag matches");
+
+        // P1 #8: Offline cache with `@main` commit A main model + `@main` commit B drafter MUST be rejected!
+        const fs::path r3_mix_dir = reg_dir / "r3_p18_mixed_commits";
+        fs::create_directories(r3_mix_dir, ec);
+        const fs::path m_p = r3_mix_dir / "gemma4-main.gguf";
+        const fs::path d_p = r3_mix_dir / "gemma4-dflash.gguf";
+        write_meta_gguf(m_p, "gemma4", 32, 4096, true);
+        write_meta_gguf(d_p, "dflash", 5, 4096, false);
+        const uint64_t msz = fs::file_size(m_p, ec);
+        const uint64_t dsz = fs::file_size(d_p, ec);
+        {
+          std::ofstream o(r3_mix_dir / "gemma4-main.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_m|" << msz << "|main\n";
+        }
+        {
+          std::ofstream o(r3_mix_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_b << "|oid_d|" << dsz << "|main\n";
+        }
+        const auto mb = axd::cli::discover_model_bundle(r3_mix_dir, 0);
+        AXD_EXPECT(!mb.drafter_path.empty(), "R3 P1 #8: fixture auto-selected dflash drafter");
+        bool threw_mixed_commits = false;
+        try { axd::cli::validate_offline_cached_revision(r3_mix_dir, mb, "main"); }
+        catch (const std::exception&) { threw_mixed_commits = true; }
+        AXD_EXPECT(threw_mixed_commits,
+                   "R3 P1 #8: validate_offline_cached_revision rejects bundle mixing commit A main + commit B drafter under same @main tag");
+
+        // Align drafter to commit A -> now single common commit SHA passes cleanly!
+        {
+          std::ofstream o(r3_mix_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_d|" << dsz << "|main\n";
+        }
+        axd::cli::validate_offline_cached_revision(r3_mix_dir, mb, "main");
+      }
+    }
+
     fs::remove_all(reg_dir, ec);
   }
 
-  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 + R1/R2 Regressions)\n");
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 + R1/R2/R3 Regressions)\n");
 }
 
 }  // namespace

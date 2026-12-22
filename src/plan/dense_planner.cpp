@@ -1035,7 +1035,34 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   sel.link_label = "single-gpu";
   sel.reason = "single GPU selected";
 
-  if (!allow_tp2 || gpus.size() < 2 || !model_heads_tp2_compatible(model)) return sel;
+  // P1 #2: Manual `--tensor-split` explicitly requests multi-GPU Pipeline Parallelism (PP),
+  // so NEVER consider automatic TP=2 candidates when `tensor_split` is non-empty!
+  if (!base_opts.tensor_split.empty()) {
+    const size_t want_n = base_opts.tensor_split.size();
+    if (gpus.size() >= want_n && want_n >= 2) {
+      std::vector<size_t> order(gpus.size());
+      for (size_t i = 0; i < gpus.size(); ++i) order[i] = i;
+      std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (gpus[a].vram_free_bytes != gpus[b].vram_free_bytes) {
+          return gpus[a].vram_free_bytes > gpus[b].vram_free_bytes;
+        }
+        return gpus[a].hbm_bw_gbs > gpus[b].hbm_bw_gbs;
+      });
+      sel.devices.clear();
+      for (size_t k = 0; k < want_n; ++k) sel.devices.push_back(gpus[order[k]].device_id);
+      sel.tp_world = 1;
+      sel.tp_p2p = false;
+      sel.tp_nvlink = false;
+      sel.link_label = "multi-gpu-pp";
+      sel.reason = std::format("{}x Pipeline Parallelism (--tensor-split)", want_n);
+    }
+    return sel;
+  }
+
+  if (!allow_tp2 || base_opts.parallel_pref == ParallelPref::Pipeline ||
+      gpus.size() < 2 || !model_heads_tp2_compatible(model)) {
+    return sel;
+  }
 
   auto find_link = [&](int a, int b) -> const GpuPairLink* {
     for (const auto& lk : links) {
@@ -1299,7 +1326,10 @@ AutoTopologyContextResult resolve_auto_topology_and_context(
   }
 
   // `ParallelPref::Auto` or `ParallelPref::Pipeline` with `--devices auto`:
-  // Probe topology across compact probe contexts so TP=2 is still discovered when 32K doesn't fit Full-VRAM!
+  // P1 #2: Manual `--tensor-split` excludes automatic TP=2 candidates and runs both topology selection
+  // AND auto-context recommendation in Pipeline Parallelism (`tp_world = 1`) matching final `build_split_plan`!
+  const bool eff_allow_tp2 =
+      allow_tp2 && base_opts.tensor_split.empty() && (base_opts.parallel_pref != ParallelPref::Pipeline);
   TopologySelection sel;
   bool got_tp2 = false;
   for (int probe_ctx : {std::min(preferred_cap, 8192), 4096, 1024, 128}) {
@@ -1308,13 +1338,14 @@ AutoTopologyContextResult resolve_auto_topology_and_context(
     probe_po.max_context = probe_ctx;
     const uint64_t dr_tp1 = drafter_vram_for_ctx ? drafter_vram_for_ctx(probe_ctx) : base_opts.drafter_vram_bytes;
     TopologySelection cand = select_optimal_gpu_topology(
-        model, gpus, links, probe_po, dr_tp1, 0, allow_tp2, drafter_kind, tp_link_force_p2p);
+        model, gpus, links, probe_po, dr_tp1, 0, eff_allow_tp2, drafter_kind, tp_link_force_p2p);
     if (cand.tp_world == 2) {
       sel = std::move(cand);
       got_tp2 = true;
       break;
     }
     if (sel.devices.empty()) sel = std::move(cand);
+    if (!eff_allow_tp2) break;
   }
   if (sel.devices.empty()) {
     sel.devices = gpus.empty() ? std::vector<int>{0} : std::vector<int>{gpus[0].device_id};
@@ -1330,6 +1361,9 @@ AutoTopologyContextResult resolve_auto_topology_and_context(
     if (const GpuCandidate* gc = find_gpu(d)) ctx_po.device_vram_free_bytes.push_back(gc->vram_free_bytes);
   }
   ctx_po.tp_world = got_tp2 ? 2 : 1;
+  if (!got_tp2 && sel.devices.size() > 1) {
+    ctx_po.parallel_pref = ParallelPref::Pipeline;
+  }
   ctx_po.tp_nvlink = sel.tp_nvlink;
   ctx_po.tp_keep_full_head_on_rank0 =
       got_tp2 && ((drafter_kind == DrafterTopologyKind::DFlashTp1) ||

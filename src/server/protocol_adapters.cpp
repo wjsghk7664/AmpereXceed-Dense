@@ -388,11 +388,13 @@ std::string format_anthropic_message_response(const CanonicalChatOutcome& o) {
 
 FinishReasonDerivation derive_canonical_finish_reason(bool has_tool_calls,
                                                       bool hit_stop_sequence,
-                                                      bool hit_stop_token) {
+                                                      bool hit_stop_token,
+                                                      bool stopped_on_single_tool) {
   FinishReasonDerivation d{};
-  // P1 #6: If generation neither hit an EOS/stop token nor a user stop sequence, it exhausted `max_output_tokens`.
-  // Preserve `hit_max_tokens = true` and `stop_reason = "length"` even if an earlier tool call was already emitted!
-  if (!hit_stop_sequence && !hit_stop_token) {
+  // P1 #3 & P1 #6: Only live callback stop on single tool (`stopped_on_single_tool`), EOS/stop token,
+  // or stop sequence counts as a clean stop. Exhausting `max_output_tokens` is NEVER masked by post-gen parsing!
+  const bool clean_stop = hit_stop_sequence || hit_stop_token || stopped_on_single_tool;
+  if (!clean_stop) {
     d.stop_reason = "length";
     d.hit_max_tokens = true;
     return d;
@@ -407,6 +409,25 @@ FinishReasonDerivation derive_canonical_finish_reason(bool has_tool_calls,
   }
   d.stop_reason = "stop";
   return d;
+}
+
+std::vector<ToolCall> accept_chunk_tool_calls(
+    const std::vector<ToolCall>& incoming,
+    size_t existing_count,
+    bool parallel_tool_calls,
+    std::string_view id_prefix,
+    const std::function<bool(const std::string&)>& is_permitted) {
+  std::vector<ToolCall> accepted;
+  for (ToolCall tc : incoming) {
+    const size_t total_so_far = existing_count + accepted.size();
+    if (!parallel_tool_calls && total_so_far >= 1) break;
+    if (is_permitted && !is_permitted(tc.name)) continue;
+    if (tc.id.empty()) {
+      tc.id = std::string(id_prefix) + std::to_string(total_so_far);
+    }
+    accepted.push_back(std::move(tc));
+  }
+  return accepted;
 }
 
 std::vector<ToolCall> apply_parallel_tool_call_limit(const std::vector<ToolCall>& calls, bool parallel_tool_calls) {
