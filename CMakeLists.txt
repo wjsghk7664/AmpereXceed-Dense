@@ -94,6 +94,8 @@ add_library(axdhost STATIC
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
   src/server/openai_server.cpp
+  src/server/protocol_adapters.cpp
+  src/cli/bundle_hub.cpp
   src/ref/dense_ref.cpp
   src/vision/vision_image.cpp
 )

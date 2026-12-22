@@ -302,7 +302,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     vx::fail("dense_planner: --parallel tp requires even n_head and even n_head_kv (or MQA n_head_kv=1) across all layers");
   }
   const bool auto_try_tp2 = (!explicit_tp2 && distinct_pair && m.is_fitq1_container &&
-                             heads_tp2_ok && opts.parallel_pref == ParallelPref::Auto);
+                             heads_tp2_ok && opts.parallel_pref == ParallelPref::Auto &&
+                             opts.tensor_split.empty());
   bool use_tp2 = explicit_tp2;
 
   if (auto_try_tp2) {
@@ -385,26 +386,37 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       total_multi_vram += dev_avail[g];
     }
     p.usable_vram_budget = total_multi_vram;
-    // Account for LM Head + workspace weight on last GPU when apportioning layers:
+    // Account for manual `--tensor-split` weights if provided, else apportion proportionally to VRAM (reserving head on last GPU):
     std::vector<double> w_share(ng, 0.0);
     double w_sum = 0.0;
-    for (size_t g = 0; g < ng; ++g) {
-      uint64_t eff = dev_avail[g];
-      if (g + 1 == ng) {
-        const uint64_t head_res = m.bytes_head + m.bytes_norms;
-        eff = (eff > head_res) ? (eff - head_res) : (eff / 4);
+    if (!opts.tensor_split.empty()) {
+      for (size_t g = 0; g < ng; ++g) {
+        const float raw_w = (g < opts.tensor_split.size()) ? opts.tensor_split[g] : opts.tensor_split.back();
+        w_share[g] = std::max(1e-3, static_cast<double>(raw_w));
+        w_sum += w_share[g];
       }
-      w_share[g] = static_cast<double>(std::max<uint64_t>(1ull, eff));
-      w_sum += w_share[g];
+    } else {
+      for (size_t g = 0; g < ng; ++g) {
+        uint64_t eff = dev_avail[g];
+        if (g + 1 == ng) {
+          const uint64_t head_res = m.bytes_head + m.bytes_norms;
+          eff = (eff > head_res) ? (eff - head_res) : (eff / 4);
+        }
+        w_share[g] = static_cast<double>(std::max<uint64_t>(1ull, eff));
+        w_sum += w_share[g];
+      }
     }
     int assigned = 0;
     for (size_t g = 0; g < ng; ++g) {
-      const int end_l = (g + 1 == ng)
-                            ? m.n_layer
-                            : std::clamp(assigned + std::max(1, static_cast<int>(std::llround(
-                                            static_cast<double>(m.n_layer) * (w_share[g] / w_sum)))),
-                                         assigned + 1,
-                                         m.n_layer - static_cast<int>(ng - 1 - g));
+      int end_l = m.n_layer;
+      if (g + 1 < ng) {
+        const int remain_devs = static_cast<int>(ng - 1 - g);
+        const int max_end = std::max(assigned, m.n_layer - remain_devs);
+        const int min_end = std::min(assigned + 1, max_end);
+        const int want = assigned + std::max(1, static_cast<int>(std::llround(
+                                                    static_cast<double>(m.n_layer) * (w_share[g] / w_sum))));
+        end_l = std::clamp(want, min_end, max_end);
+      }
       for (int l = assigned; l < end_l; ++l) {
         p.layer_device[static_cast<size_t>(l)] = opts.devices[g];
       }
@@ -964,6 +976,54 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   }
   if (best_pair_score > 0.0) return best_pair;
   return sel;
+}
+
+int recommend_auto_context_length(const model::DenseModelSpec& m,
+                                  const HardwareEnvelope& hw,
+                                  const PlanOptions& base_opts,
+                                  const std::function<uint64_t(int)>& drafter_vram_for_ctx,
+                                  int preferred_cap) {
+  const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
+  uint64_t eff_vram_total = hw.vram_total_bytes;
+  if (base_opts.devices.size() > 1) {
+    if (base_opts.device_vram_free_bytes.size() >= base_opts.devices.size()) {
+      uint64_t sum = 0;
+      for (size_t i = 0; i < base_opts.devices.size(); ++i) sum += base_opts.device_vram_free_bytes[i];
+      if (sum > eff_vram_total) eff_vram_total = sum;
+    } else {
+      eff_vram_total = hw.vram_total_bytes * static_cast<uint64_t>(base_opts.devices.size());
+    }
+  }
+  const int hw_cap = (eff_vram_total >= (20ull << 30)) ? 65536 : 32768;
+  const int upper = std::min({model_max, std::max(4096, preferred_cap), hw_cap});
+  const uint64_t safety_headroom = hw.is_wddm ? (512ull << 20) : (384ull << 20);
+  auto fits_ctx = [&](int cand, bool require_full_vram) -> bool {
+    PlanOptions po = base_opts;
+    po.max_context = cand;
+    if (drafter_vram_for_ctx) {
+      po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
+    }
+    try {
+      const SplitPlan sp = build_split_plan(m, hw, po);
+      if (po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) return false;
+      if (require_full_vram && (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0)) return false;
+      return (sp.total_vram_used_bytes + safety_headroom) <= sp.usable_vram_budget;
+    } catch (...) {
+      return false;
+    }
+  };
+  static constexpr int kCtxTiers[] = {262144, 131072, 65536, 32768, 16384, 8192, 4096};
+  // Pass 1: largest 100% Full-VRAM context tier within `upper`.
+  for (int c : kCtxTiers) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/true)) return c;
+  }
+  // Pass 2: if model requires hybrid offload (e.g. 12 GB GPU), pick a clean hybrid tier without KV OOM.
+  for (int c : {16384, 8192, 4096}) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+  }
+  return std::min(4096, model_max);
 }
 
 std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p) {

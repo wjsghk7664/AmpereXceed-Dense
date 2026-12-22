@@ -11,6 +11,7 @@
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -95,6 +96,7 @@ struct PlanOptions {
   bool unified_global_kv = true;
   std::vector<int> devices;              // Multi-GPU CUDA ordinals (empty/1 = single GPU, 2 = TP=2 or PP, >2 = PP)
   std::vector<uint64_t> device_vram_free_bytes; // Optional per-device usable VRAM for multi-GPU sharding
+  std::vector<float> tensor_split;       // Optional manual multi-GPU PP layer split weights (e.g. {75, 25}; empty = auto)
   ParallelPref parallel_pref = ParallelPref::Auto;
   TpLinkMode tp_link_mode = TpLinkMode::Auto;
   int tp_world = 1;                      // 1 = single GPU or PP, 2 = 2-GPU Tensor Parallelism (`TP=2`)
@@ -229,6 +231,11 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
+int recommend_auto_context_length(const model::DenseModelSpec& model,
+                                  const HardwareEnvelope& hw,
+                                  const PlanOptions& base_opts,
+                                  const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
+                                  int preferred_cap = 65536);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan
