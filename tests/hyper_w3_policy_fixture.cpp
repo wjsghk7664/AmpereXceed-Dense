@@ -468,6 +468,31 @@ void test_ple_host_worker() {
       const auto rg = worker.wait_generation(0, g);
       CHECK(rg.ran && rg.err == nullptr, "R3 P1-4: intermediate generation preserved until consumed");
     }
+    CHECK(worker.retained_completed_count() == 0u,
+          "R3 P1-4: completed map empty after consuming all delayed generations");
+
+    // R4 Item 6 (bxd R3 P1-4): Repeated `submit()+submit()+wait_all()` MUST reclaim all completed entries!
+    for (int iter = 0; iter < 100; ++iter) {
+      HostRamPleWorker::Job w1;
+      w1.ids.push_back(3);
+      w1.dsts.push_back(dst1.data());
+      w1.ple_tab = table.data();
+      w1.ple_table_rows = kVocab;
+      w1.ple_row_bytes = kRowBytes;
+      (void)worker.submit(0, std::move(w1));
+
+      HostRamPleWorker::Job w2;
+      w2.ids.push_back(5);
+      w2.dsts.push_back(dst1.data());
+      w2.ple_tab = table.data();
+      w2.ple_table_rows = kVocab;
+      w2.ple_row_bytes = kRowBytes;
+      (void)worker.submit(0, std::move(w2));
+
+      worker.wait_all();
+    }
+    CHECK(worker.retained_completed_count() == 0u,
+          "R4 Item 6: wait_all() drains all completed entries with zero unbounded map growth");
   }
 
   worker.stop();
@@ -950,18 +975,47 @@ void test_r1_numerical_invariants() {
           "R2 6A: symmetric `r + (a + b)` bit-identical on both TP2 ranks (eliminating `(r+a)+b` divergence)");
   }
 
-  // R3 Item 6 (bxd P0-4): PagedAttention SWA tree ring safety guard rejects insufficient ring slack.
+  // R3 Item 6 / R4 Item 1 (axd R4 P1-1, bxd R3 P0-1): Direct SWA ring safety for BOTH linear & tree verify!
   {
-    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+    // Tree mode short prefixes (no wrap overlap) MUST be allowed:
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
               /*is_tree=*/true, /*has_cur_kv_slots=*/false, /*has_block_table=*/false,
-              /*is_sliding=*/true, /*sliding_window=*/2048, /*kv_ring_cap=*/2048, /*M=*/3, /*prefix_len=*/2048),
-          "R3 Item 6: direct SWA ring (2048) with tree M=3 rejected (would overwrite live root history)");
+              /*is_sliding=*/true, /*sliding_window=*/2048, /*kv_ring_cap=*/2048, /*M=*/3, /*prefix_len=*/16),
+          "R4 Item 1: tree M=3 at short prefix=16 on 2048 SWA ring allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 128),
+          "R4 Item 1: tree M=3 at prefix=128 on 2048 SWA ring allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 2045),
+          "R4 Item 1: tree M=3 at exact boundary prefix=2045 (2045+3=2048) allowed");
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 2046),
+          "R4 Item 1: tree M=3 at prefix=2046 (2046+3=2049 > 2048) rejected");
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 2048),
+          "R3 Item 6: direct SWA ring (2048) with tree M=3 at prefix=2048 rejected");
     CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
               true, false, false, true, 2048, 2050, 3, 2048),
-          "R3 Item 6: direct SWA ring (2050 >= 2048+3-1) accepted");
+          "R3 Item 6: direct SWA ring (2050 >= 2047+3) accepted");
     CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
               true, /*has_cur_kv_slots=*/true, false, true, 2048, 2048, 3, 2048),
           "R3 Item 6: explicit scratch d_cur_kv_slots accepted on 2048 SWA ring");
+    // Linear speculative verify (`is_tree=false`) on direct SWA ring (`M > 1`) MUST enforce identical bound!
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              /*is_tree=*/false, false, false, true, 2048, 2048, /*M=*/2, /*prefix_len=*/2048),
+          "R4 Item 1 (bxd P0-1): linear verify M=2 at prefix=2048 on 2048 SWA ring rejected");
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 2, 2047),
+          "R4 Item 1: linear verify M=2 at prefix=2047 (2047+2=2049 > 2048) rejected");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 2, 2046),
+          "R4 Item 1: linear verify M=2 at prefix=2046 (2046+2=2048) allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 1, 2048),
+          "R4 Item 1: single-token decode M=1 at prefix=2048 on 2048 SWA ring allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2049, 2, 2048),
+          "R4 Item 1: linear verify M=2 with ring_cap=2049 (>= 2047+2) allowed");
   }
 
   // R3 Item 7 (axd P0-2 / bxd P0-1): Heterogeneous SM consensus CTA count preserves bit-identical RMSNorm sum!
