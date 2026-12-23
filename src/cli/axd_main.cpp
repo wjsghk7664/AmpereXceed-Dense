@@ -432,17 +432,25 @@ axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
   if (model_arg.empty()) return b;
   const std::filesystem::path lp = vx::platform::utf8_path(model_arg);
   std::error_code ec;
+  const bool eff_auto_drafter = (!no_drafter && !explicit_drafter);
+  const bool eff_auto_vision = (!no_vision && !explicit_mmproj);
   if (std::filesystem::exists(lp, ec)) {
-    b = axd::cli::discover_model_bundle(
-        lp, avail_vram_bytes, "", /*auto_drafter=*/(!no_drafter && !explicit_drafter),
-        /*auto_vision=*/(!no_vision && !explicit_mmproj));
+    b = axd::cli::discover_model_bundle(lp, avail_vram_bytes, "", eff_auto_drafter, eff_auto_vision);
   } else {
     const auto spec = axd::cli::parse_hf_spec(model_arg, /*allow_bare=*/true);
     if (spec.valid) {
       axd::cli::PullOptions popts;
+      popts.auto_drafter = eff_auto_drafter;
+      popts.auto_vision = eff_auto_vision;
       b = axd::cli::pull_hf_model(spec, popts);
-      if (no_drafter) b.drafter_path.clear();
-      if (no_vision) b.mmproj_path.clear();
+      if (no_drafter) {
+        b.drafter_path.clear();
+        b.drafter_shard_paths.clear();
+      }
+      if (no_vision) {
+        b.mmproj_path.clear();
+        b.mmproj_shard_paths.clear();
+      }
     } else {
       vx::fail("Model path '{}' does not exist and is not a valid HuggingFace repo spec (use local path, directory, or hf:org/repo)",
                model_arg);
@@ -459,6 +467,30 @@ axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
     mmproj_path.clear();
   } else if (!explicit_mmproj && !b.mmproj_path.empty()) {
     mmproj_path = vx::platform::path_to_utf8(b.mmproj_path);
+  }
+
+  // R18 P1-1: Enforce unified managed-cache commit consistency on the EXACT active files being loaded
+  // (covering local managed-cache paths, FITQ auxiliary configs, and same-dir explicit/auto companions;
+  // plain unmanaged local directories with no `.axd_rev`/`.vx_rev` provenance pass untouched!).
+  {
+    axd::cli::DiscoveredBundle eff_b = b;
+    const bool has_drafter_file =
+        (!no_drafter && !drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+    if (!has_drafter_file) {
+      eff_b.drafter_path.clear();
+      eff_b.drafter_shard_paths.clear();
+    } else if (explicit_drafter) {
+      eff_b.drafter_path = vx::platform::utf8_path(drafter_arg);
+      eff_b.drafter_shard_paths.clear();
+    }
+    if (no_vision || mmproj_path.empty()) {
+      eff_b.mmproj_path.clear();
+      eff_b.mmproj_shard_paths.clear();
+    } else if (explicit_mmproj) {
+      eff_b.mmproj_path = vx::platform::utf8_path(mmproj_path);
+      eff_b.mmproj_shard_paths.clear();
+    }
+    axd::cli::validate_managed_cache_bundle_consistency(eff_b, /*require_fitq_tokenizer=*/true);
   }
   const std::string draft_label =
       (!no_drafter && !drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none")
@@ -814,10 +846,14 @@ int cmd_plan(int argc, char** argv) {
   if (!model_path.empty()) {
     std::filesystem::path mfs = vx::platform::utf8_path(model_path);
     std::error_code ec;
+    axd::cli::DiscoveredBundle plan_b;
     if (std::filesystem::is_directory(mfs, ec)) {
-      const auto db = axd::cli::discover_model_bundle(mfs, 0, "", true, true);
-      mfs = db.main_path;
+      plan_b = axd::cli::discover_model_bundle(mfs, 0, "", false, false);
+      mfs = plan_b.main_path;
+    } else {
+      plan_b.main_path = mfs;
     }
+    axd::cli::validate_managed_cache_bundle_consistency(plan_b, /*require_fitq_tokenizer=*/false);
     if (vx::fitq::FitqFile::is_fitq_path(mfs)) {
       mspec = axd::fitq::bind_dense_fitq(mfs).spec;
     } else {
@@ -1784,7 +1820,7 @@ int cmd_run(int argc, char** argv) {
     avail_vram_for_bundle = 0;
     for (uint64_t v : dev_vram_free) avail_vram_for_bundle += v;
   }
-  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
+  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter || (spec_m == 1),
                                 mmproj_path, explicit_mmproj, no_vision, avail_vram_for_bundle);
   std::string gpu_pci_id;
   for (const auto& g : pr.gpus) {
@@ -2409,6 +2445,20 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   const auto model_fs_path = vx::platform::utf8_path(model_path);
   const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
 
+  const int default_spec_w = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
+  const bool has_drafter_path = has_companion_drafter_path(drafter_arg);
+  const bool use_companion = should_load_companion_drafter(drafter_arg, default_spec_w);
+
+  // R18 P1-1: Validate managed-cache commit consistency for ALL server loads (default cache router,
+  // `--models-dir` hot-swap, and direct local paths) across the exact active files being loaded!
+  {
+    axd::cli::DiscoveredBundle eff_b;
+    eff_b.main_path = model_fs_path;
+    if (use_companion) eff_b.drafter_path = vx::platform::utf8_path(drafter_arg);
+    if (!mmproj_path.empty()) eff_b.mmproj_path = vx::platform::utf8_path(mmproj_path);
+    axd::cli::validate_managed_cache_bundle_consistency(eff_b, /*require_fitq_tokenizer=*/true);
+  }
+
   std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
   std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
   std::unique_ptr<axd::fitq::Fitq1DenseWeights> fitq1_weights;
@@ -2431,14 +2481,11 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   bundle->tok = std::make_unique<axd::tok::Tokenizer>(std::move(vocab_cfg));
 
   int max_ctx = lp.max_ctx;
-  const int default_spec_w = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
   bool use_dflash = false;
   uint64_t drafter_vram_reserve = 0;
-  const bool has_drafter_path = has_companion_drafter_path(drafter_arg);
-  const bool use_companion = should_load_companion_drafter(drafter_arg, default_spec_w);
   if (has_drafter_path && !use_companion) {
     std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
   }
@@ -2945,7 +2992,7 @@ int cmd_serve(int argc, char** argv) {
   axd::cli::DiscoveredBundle primary_bundle;
   bool primary_matched_catalog = false;
   if (!model_path.empty()) {
-    primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
+    primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter || (lp.spec_m == 1),
                                              mmproj_path, explicit_mmproj, no_vision, avail_vram_for_bundle);
     primary_bundle.main_path = vx::platform::utf8_path(model_path);
     if (srv_cfg.router_mode) {
@@ -3302,7 +3349,7 @@ int cmd_chat(int argc, char** argv) {
     avail_vram_for_bundle = 0;
     for (uint64_t v : dev_vram_free) avail_vram_for_bundle += v;
   }
-  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
+  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter || (spec_m == 1),
                                 mmproj_path, explicit_mmproj, no_vision, avail_vram_for_bundle);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);

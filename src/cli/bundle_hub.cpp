@@ -1819,42 +1819,52 @@ std::string effective_offline_revision(std::string_view requested_rev,
   return std::string(requested_rev);
 }
 
-void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
-                                      const DiscoveredBundle& bundle,
-                                      std::string_view requested_rev) {
+namespace {
+
+// Validates provenance consistency across all active files actually loaded for `bundle` inside `repo_dir`:
+// - Main weights / split shards
+// - For FITQ: `tokenizer.json` (required when `require_fitq_tokenizer` is true) PLUS every present optional
+//   loader config JSON (`config.json`, `tokenizer_config.json`, `generation_config.json`) read by `bind_dense_fitq()`
+// - Enabled companions (`drafter_path`, `mmproj_path` + split shards); when `only_same_dir_companions` is true,
+//   explicit user-provided companions from an unrelated external directory are skipped.
+void validate_cache_bundle_provenance_impl(const fs::path& repo_dir,
+                                           const DiscoveredBundle& bundle,
+                                           std::string_view requested_rev,
+                                           bool require_fitq_tokenizer,
+                                           bool only_same_dir_companions) {
   std::error_code ec;
+  if (bundle.main_path.empty()) return;
   const bool is_fitq = to_lower_ascii(vx::platform::path_to_utf8(bundle.main_path.filename())).ends_with(".fitq");
-  if (is_fitq) {
-    const fs::path tok_p = repo_dir / "tokenizer.json";
+  const fs::path tok_p = repo_dir / "tokenizer.json";
+  if (is_fitq && require_fitq_tokenizer) {
     if (!fs::is_regular_file(tok_p, ec) || fs::file_size(tok_p, ec) == 0) {
-      vx::fail("axd pull: offline cached FITQ bundle in '{}' is missing 'tokenizer.json'",
+      vx::fail("FITQ bundle in '{}' is missing 'tokenizer.json'",
                vx::platform::path_to_utf8(repo_dir));
     }
   }
 
-  std::vector<fs::path> required_files = bundle.shard_paths;
-  if (required_files.empty() && !bundle.main_path.empty()) {
-    required_files.push_back(bundle.main_path);
-  }
-  if (is_fitq) {
-    required_files.push_back(repo_dir / "tokenizer.json");
-  }
-
-  // P1 #9 + R17 P1-3: Always validate intra-bundle commit consistency across main weights, FITQ `tokenizer.json`,
-  // and auto-selected companion models (drafter, mmproj + all split shards) — EVEN WHEN `requested_rev.empty()` —
-  // so pulling `@v1:Q4` then `@v2:Q8` can NEVER mix v1 weights with v2 `tokenizer.json` offline!
   std::vector<ScannedModelEntry> dir_entries;
   bool dir_scanned = false;
-  auto append_companion_files = [&](const fs::path& primary, const std::vector<fs::path>& shards) {
-    if (!shards.empty()) {
-      for (const auto& sp : shards) required_files.push_back(sp);
-      return;
-    }
-    if (primary.empty()) return;
+  auto ensure_dir_scanned = [&]() {
     if (!dir_scanned) {
       dir_entries = scan_model_entries_in_dir(repo_dir);
       dir_scanned = true;
     }
+  };
+
+  std::vector<fs::path> required_files;
+  auto append_model_files = [&](const fs::path& primary, const std::vector<fs::path>& shards, bool check_same_dir) {
+    if (!shards.empty()) {
+      for (const auto& sp : shards) {
+        if (!check_same_dir || same_canonical_file_path(sp.parent_path(), repo_dir)) {
+          required_files.push_back(sp);
+        }
+      }
+      return;
+    }
+    if (primary.empty()) return;
+    if (check_same_dir && !same_canonical_file_path(primary.parent_path(), repo_dir)) return;
+    ensure_dir_scanned();
     for (const auto& ent : dir_entries) {
       if (same_canonical_file_path(ent.path, primary) && !ent.shard_paths.empty()) {
         for (const auto& sp : ent.shard_paths) required_files.push_back(sp);
@@ -1863,8 +1873,23 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
     }
     required_files.push_back(primary);
   };
-  append_companion_files(bundle.drafter_path, bundle.drafter_shard_paths);
-  append_companion_files(bundle.mmproj_path, bundle.mmproj_shard_paths);
+
+  append_model_files(bundle.main_path, bundle.shard_paths, /*check_same_dir=*/false);
+  if (is_fitq) {
+    if (require_fitq_tokenizer || fs::is_regular_file(tok_p, ec)) {
+      required_files.push_back(tok_p);
+    }
+    // R18 P1-1: Also check EVERY optional FITQ companion config JSON actually read by `bind_dense_fitq()`
+    // (`config.json`, `tokenizer_config.json`, `generation_config.json`) when present on disk!
+    for (const char* cfg_name : {"config.json", "tokenizer_config.json", "generation_config.json"}) {
+      const fs::path cp = repo_dir / cfg_name;
+      if (fs::is_regular_file(cp, ec)) {
+        required_files.push_back(cp);
+      }
+    }
+  }
+  append_model_files(bundle.drafter_path, bundle.drafter_shard_paths, only_same_dir_companions);
+  append_model_files(bundle.mmproj_path, bundle.mmproj_shard_paths, only_same_dir_companions);
 
   std::set<std::string> seen_checked;
   std::string common_commit_sha;
@@ -1877,7 +1902,7 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
         vx::fail("axd pull: offline cached file '{}' is missing for requested revision '@{}'",
                  vx::platform::path_to_utf8(fp), requested_rev);
       }
-      vx::fail("axd pull: offline cached file '{}' is missing in '{}'; re-pull to restore bundle",
+      vx::fail("axd pull: cached file '{}' is missing in '{}'; re-pull to restore bundle",
                vx::platform::path_to_utf8(fp), vx::platform::path_to_utf8(repo_dir));
     }
     const uint64_t fsz = fs::file_size(fp, ec);
@@ -1907,7 +1932,7 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
       }
     } else {
       if (!tok.empty() && f_sha.empty()) {
-        vx::fail("axd pull: offline cache file '{}' in '{}' has stale or invalid provenance; re-pull to restore a consistent bundle",
+        vx::fail("axd: cached file '{}' in '{}' has stale or invalid provenance; re-pull to restore a consistent bundle",
                  vx::platform::path_to_utf8(fp.filename()), vx::platform::path_to_utf8(repo_dir));
       }
       if (f_sha.empty()) {
@@ -1924,16 +1949,46 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
                  vx::platform::path_to_utf8(repo_dir), common_commit_sha, f_sha, requested_rev,
                  vx::platform::path_to_utf8(fp.filename()));
       }
-      vx::fail("axd pull: offline cache in '{}' mixes files from different commits '{}' and '{}' (file '{}'); re-pull to restore a consistent bundle",
+      vx::fail("axd: managed cache in '{}' mixes files from different commits '{}' and '{}' (file '{}'); re-pull to restore a consistent bundle",
                vx::platform::path_to_utf8(repo_dir), common_commit_sha, f_sha,
                vx::platform::path_to_utf8(fp.filename()));
     }
   }
 
   if (requested_rev.empty() && !common_commit_sha.empty() && !missing_prov_file.empty()) {
-    vx::fail("axd pull: offline cache file '{}' in '{}' is missing commit provenance while sibling bundle files are pinned to '{}'; re-pull to restore a consistent bundle",
+    vx::fail("axd: managed cache file '{}' in '{}' is missing commit provenance while sibling bundle files are pinned to '{}'; re-pull to restore a consistent bundle",
              missing_prov_file, vx::platform::path_to_utf8(repo_dir), common_commit_sha);
   }
+}
+
+}  // namespace
+
+void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
+                                      const DiscoveredBundle& bundle,
+                                      std::string_view requested_rev) {
+  validate_cache_bundle_provenance_impl(repo_dir, bundle, requested_rev,
+                                        /*require_fitq_tokenizer=*/true,
+                                        /*only_same_dir_companions=*/false);
+}
+
+DiscoveredBundle discover_and_validate_offline_bundle(const std::filesystem::path& repo_dir,
+                                                      std::string_view preferred_filter,
+                                                      std::string_view requested_rev,
+                                                      bool auto_drafter,
+                                                      bool auto_vision) {
+  DiscoveredBundle cached = discover_model_bundle(repo_dir, 0, preferred_filter, auto_drafter, auto_vision);
+  validate_offline_cached_revision(repo_dir, cached, requested_rev);
+  return cached;
+}
+
+void validate_managed_cache_bundle_consistency(const DiscoveredBundle& bundle,
+                                               bool require_fitq_tokenizer) {
+  if (bundle.main_path.empty()) return;
+  const fs::path repo_dir = bundle.main_path.parent_path();
+  if (repo_dir.empty()) return;
+  validate_cache_bundle_provenance_impl(repo_dir, bundle, /*requested_rev=*/"",
+                                        require_fitq_tokenizer,
+                                        /*only_same_dir_companions=*/true);
 }
 
 std::string resolve_router_primary_model_id(const std::vector<DiscoveredBundle>& catalog,
@@ -1982,7 +2037,9 @@ bool is_hex_str_of_len(std::string_view s, size_t expected_len) {
 
 DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
                                                   const std::vector<fs::path>& verified_paths,
-                                                  std::string_view preferred_filter) {
+                                                  std::string_view preferred_filter,
+                                                  bool auto_drafter = true,
+                                                  bool auto_vision = true) {
   // Build candidates directly from the exact verified file paths (never re-enumerating unrelated stale shards
   // and avoiding Windows case-preserving directory enumeration vs remote case mismatches!).
   const auto entries = scan_model_entries_from_paths(verified_paths);
@@ -1994,8 +2051,8 @@ DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
     }
     vx::fail("No runnable MainModel GGUF / FITQ found in '{}'", vx::platform::path_to_utf8(dir));
   }
-  const ScannedModelEntry* dr = pick_best_drafter(entries, *main_e, 0);
-  const ScannedModelEntry* vi = pick_best_vision(entries, *main_e);
+  const ScannedModelEntry* dr = auto_drafter ? pick_best_drafter(entries, *main_e, 0) : nullptr;
+  const ScannedModelEntry* vi = auto_vision ? pick_best_vision(entries, *main_e) : nullptr;
 
   DiscoveredBundle b;
   b.id = main_e->base_name;
@@ -2127,8 +2184,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     if (!fs::is_directory(repo_dir, ec)) return {false, {}};
     const auto existing = scan_model_entries_in_dir(repo_dir);
     if (existing.empty()) return {false, {}};
-    DiscoveredBundle cached = discover_model_bundle(repo_dir, 0, spec.filter);
-    validate_offline_cached_revision(repo_dir, cached, effective_rev);
+    DiscoveredBundle cached = discover_and_validate_offline_bundle(
+        repo_dir, spec.filter, effective_rev, opts.auto_drafter, opts.auto_vision);
     if (!opts.quiet) {
       std::fprintf(stderr, "[HUB] Offline fallback: using cached bundle in '%s'%s%s\n",
                    vx::platform::path_to_utf8(repo_dir).c_str(),
@@ -2279,10 +2336,11 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       const bool is_main_preset =
           (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
            low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
-      const bool likely_comp = ((!is_main_preset && (low.find("dflash") != std::string::npos ||
-                                                     low.find("drafter") != std::string::npos)) ||
-                                low.find("mmproj") != std::string::npos ||
-                                low.find("vision") != std::string::npos);
+      const bool likely_drafter =
+          (!is_main_preset && (low.find("dflash") != std::string::npos || low.find("drafter") != std::string::npos));
+      const bool likely_vision =
+          (low.find("mmproj") != std::string::npos || low.find("vision") != std::string::npos);
+      const bool likely_comp = (opts.auto_drafter && likely_drafter) || (opts.auto_vision && likely_vision);
       if (matches_filter) {
         initial_sel_names.push_back(rf.local_name);
         filter_matched_names.insert(rf.local_name);
@@ -2463,20 +2521,41 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   }
 
+  // R18 P1-1: Collect any stale leftover FITQ loader config JSONs (`config.json`, `tokenizer_config.json`,
+  // `generation_config.json`) on disk in `repo_dir` that were removed in the target revision so an older
+  // `@v1` `generation_config.json` never poisons a `@v2` FITQ pull!
+  auto find_stale_fitq_configs = [&]() -> std::vector<fs::path> {
+    std::vector<fs::path> stale;
+    if (!selected_has_fitq || !fs::is_directory(repo_dir, ec)) return stale;
+    std::set<std::string> sel_low;
+    for (const auto& rf : selected) sel_low.insert(to_lower_ascii(rf.local_name));
+    for (const char* cfg_name : {"config.json", "tokenizer_config.json", "generation_config.json"}) {
+      if (sel_low.count(cfg_name) > 0) continue;
+      std::error_code cec;
+      const fs::path cp = repo_dir / cfg_name;
+      if (fs::is_regular_file(cp, cec)) {
+        stale.push_back(cp);
+      }
+    }
+    return stale;
+  };
+
   // Read-only fast path: if every selected file is ALREADY cryptographically/provenance-verified on disk,
   // build the bundle directly from `verified_selected_paths` WITHOUT mutating anything unless a sidecar refresh
-  // is needed (which is committed atomically under `RepoPullLock`, gracefully skipping read-only mounts!).
+  // or stale FITQ config removal is needed (committed atomically under `RepoPullLock`!).
   if (fs::is_directory(repo_dir, ec)) {
-    bool all_cached = true;
+    bool all_cached = find_stale_fitq_configs().empty();
     bool any_sidecar_refresh = false;
     std::unordered_map<std::string, fs::path> cached_paths;
-    for (const auto& rf : selected) {
-      if (!is_live_file_valid(rf, /*announce=*/true)) {
-        all_cached = false;
-        break;
+    if (all_cached) {
+      for (const auto& rf : selected) {
+        if (!is_live_file_valid(rf, /*announce=*/true)) {
+          all_cached = false;
+          break;
+        }
+        if (needs_sidecar_refresh(rf)) any_sidecar_refresh = true;
+        cached_paths[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
       }
-      if (needs_sidecar_refresh(rf)) any_sidecar_refresh = true;
-      cached_paths[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
     }
     if (all_cached) {
       if (!check_filter_main_model(cached_paths)) {
@@ -2530,7 +2609,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
             std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
           }
         }
-        return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+        return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter,
+                                                opts.auto_drafter, opts.auto_vision);
       }
     }
   }
@@ -2735,6 +2815,17 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
              spec.filter, spec.repo_id());
   }
 
+  // Stage removal of any stale FITQ config JSONs (and their sidecars) removed in the target revision:
+  for (const auto& sp : find_stale_fitq_configs()) {
+    staged_removals.push_back(sp);
+    for (const char* sfx : {".axd_rev", ".vx_rev"}) {
+      fs::path mp = sp;
+      mp += sfx;
+      std::error_code rec;
+      if (fs::exists(mp, rec)) staged_removals.push_back(mp);
+    }
+  }
+
   // Atomically commit all verified staged files (all split shards + companions + SHA256SUMS.txt + provenance updates/invalidations)!
   commit_staged_files_atomic(staged_swaps, staged_removals);
   for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
@@ -2747,7 +2838,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   }
 
-  return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+  return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter,
+                                          opts.auto_drafter, opts.auto_vision);
 }
 
 std::vector<DiscoveredBundle> list_cached_bundles(const std::filesystem::path& cache_dir) {

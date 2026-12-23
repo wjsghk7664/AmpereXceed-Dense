@@ -6677,10 +6677,186 @@ void test_v080_usability_hub_protocols_and_webui() {
       }
     }
 
+    // 12) Codex Round 18 Regression Suite (Unified Managed-Cache Consistency + Disabled Companion Bypass)
+    {
+      auto write_min_fitq_r18 = [](const fs::path& p) {
+        const std::string hdr = R"({"model_type":"llama","hidden_size":4096,"num_hidden_layers":32})";
+        const uint32_t ver = 1;
+        const uint64_t hlen = hdr.size();
+        std::ofstream fo(p, std::ios::binary | std::ios::trunc);
+        fo.write("FITQ", 4);
+        fo.write(reinterpret_cast<const char*>(&ver), 4);
+        fo.write(reinterpret_cast<const char*>(&hlen), 8);
+        fo.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      };
+      const std::string sha_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const std::string sha_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+      // R18 P1-1: FITQ `@v1` leftover `generation_config.json` / `config.json` / `tokenizer_config.json`
+      // alongside `@v2` FITQ weight & `tokenizer.json` MUST be rejected in BOTH offline pull AND local/router loads,
+      // while plain unmanaged local directories (no `.axd_rev` sidecars) still load cleanly!
+      {
+        const fs::path fitq_cfg_dir = reg_dir / "r18_p1_1_fitq_cfg_mix";
+        fs::create_directories(fitq_cfg_dir, ec);
+        const fs::path fw_p = fitq_cfg_dir / "model-v2.fitq";
+        const fs::path ftok_p = fitq_cfg_dir / "tokenizer.json";
+        const fs::path fgen_p = fitq_cfg_dir / "generation_config.json";
+        write_min_fitq_r18(fw_p);
+        {
+          std::ofstream o(ftok_p, std::ios::binary | std::ios::trunc);
+          o << R"({"version":"1.0","model":{"vocab":{"a":0}}})";
+        }
+        {
+          std::ofstream o(fgen_p, std::ios::binary | std::ios::trunc);
+          o << R"({"eos_token_id":[2,999]})";
+        }
+        const uint64_t fwsz = fs::file_size(fw_p, ec);
+        const uint64_t ftsz = fs::file_size(ftok_p, ec);
+        const uint64_t fgsz = fs::file_size(fgen_p, ec);
+        {
+          std::ofstream o(fitq_cfg_dir / "model-v2.fitq.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_w|" << fwsz << "|v2\n";
+        }
+        {
+          std::ofstream o(fitq_cfg_dir / "tokenizer.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_t|" << ftsz << "|v2\n";
+        }
+        {
+          // Stale leftover `@v1` generation_config.json!
+          std::ofstream o(fitq_cfg_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v1 << "|oid_g|" << fgsz << "|v1\n";
+        }
+
+        const auto fb = axd::cli::discover_model_bundle(fitq_cfg_dir, 0);
+        bool threw_off_gen = false, threw_local_gen = false, threw_router_gen = false;
+        try { axd::cli::validate_offline_cached_revision(fitq_cfg_dir, fb, ""); }
+        catch (const std::exception&) { threw_off_gen = true; }
+        try { axd::cli::validate_managed_cache_bundle_consistency(fb, true); }
+        catch (const std::exception&) { threw_local_gen = true; }
+        {
+          // Router load constructs single-file DiscoveredBundle from `main_path` only:
+          axd::cli::DiscoveredBundle router_b;
+          router_b.main_path = fw_p;
+          try { axd::cli::validate_managed_cache_bundle_consistency(router_b, true); }
+          catch (const std::exception&) { threw_router_gen = true; }
+        }
+        AXD_EXPECT(threw_off_gen && threw_local_gen && threw_router_gen,
+                   "R18 P1-1: stale @v1 generation_config.json rejected in offline pull, local managed path, and router load");
+
+        // Also test `config.json` & `tokenizer_config.json` mismatch!
+        fs::remove(fgen_p, ec);
+        fs::remove(fitq_cfg_dir / "generation_config.json.axd_rev", ec);
+        const fs::path fcfg_p = fitq_cfg_dir / "config.json";
+        {
+          std::ofstream o(fcfg_p, std::ios::binary | std::ios::trunc);
+          o << R"({"model_type":"llama","hidden_size":4096,"num_hidden_layers":32})";
+        }
+        const uint64_t fcsz = fs::file_size(fcfg_p, ec);
+        {
+          std::ofstream o(fitq_cfg_dir / "config.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v1 << "|oid_c|" << fcsz << "|v1\n";
+        }
+        bool threw_cfg_mix = false;
+        try { axd::cli::validate_managed_cache_bundle_consistency(fb, true); }
+        catch (const std::exception&) { threw_cfg_mix = true; }
+        AXD_EXPECT(threw_cfg_mix, "R18 P1-1: mismatched config.json rejected in managed cache");
+
+        // Align config.json to v2 -> passes cleanly!
+        {
+          std::ofstream o(fitq_cfg_dir / "config.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_c|" << fcsz << "|v2\n";
+        }
+        axd::cli::validate_offline_cached_revision(fitq_cfg_dir, fb, "");
+        axd::cli::validate_managed_cache_bundle_consistency(fb, true);
+
+        // Plain unmanaged local directory (zero `.axd_rev` sidecars) -> MUST pass untouched!
+        const fs::path unmg_dir = reg_dir / "r18_p1_1_unmanaged_local";
+        fs::create_directories(unmg_dir, ec);
+        write_min_fitq_r18(unmg_dir / "local.fitq");
+        {
+          std::ofstream o(unmg_dir / "tokenizer.json", std::ios::binary | std::ios::trunc);
+          o << R"({"version":"1.0","model":{"vocab":{"a":0}}})";
+        }
+        {
+          std::ofstream o(unmg_dir / "generation_config.json", std::ios::binary | std::ios::trunc);
+          o << R"({"eos_token_id":[2]})";
+        }
+        const auto ub = axd::cli::discover_model_bundle(unmg_dir, 0);
+        axd::cli::validate_managed_cache_bundle_consistency(ub, true);
+      }
+
+      // R18 P1-2: `PullOptions` `auto_vision=false` (`--no-vision`) and `auto_drafter=false` (`--no-drafter`)
+      // MUST skip disabled companions during offline discovery & revision check, while still rejecting enabled ones!
+      {
+        const fs::path comp_dir = reg_dir / "r18_p1_2_disabled_comp";
+        fs::create_directories(comp_dir, ec);
+        const fs::path main_p = comp_dir / "gemma4-main.gguf";
+        const fs::path vis_p = comp_dir / "gemma4-mmproj.gguf";
+        const fs::path df_p = comp_dir / "gemma4-dflash.gguf";
+        write_meta_gguf(main_p, "gemma4", 32, 4096, true);
+        write_meta_gguf(vis_p, "gemma4_vision", 16, 1152, false, 4096);
+        write_meta_gguf(df_p, "dflash", 5, 4096, false);
+        const uint64_t msz = fs::file_size(main_p, ec);
+        const uint64_t vsz = fs::file_size(vis_p, ec);
+        const uint64_t dsz = fs::file_size(df_p, ec);
+        {
+          std::ofstream o(comp_dir / "gemma4-main.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_m|" << msz << "|v2\n";
+        }
+        {
+          std::ofstream o(comp_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_d|" << dsz << "|v2\n";
+        }
+        {
+          // Mismatched `@v1` mmproj!
+          std::ofstream o(comp_dir / "gemma4-mmproj.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v1 << "|oid_v|" << vsz << "|v1\n";
+        }
+
+        // Enabled vision (`auto_vision=true`) MUST reject offline!
+        bool threw_vis_on = false;
+        try {
+          (void)axd::cli::discover_and_validate_offline_bundle(comp_dir, "", "", /*auto_drafter=*/true, /*auto_vision=*/true);
+        } catch (const std::exception&) {
+          threw_vis_on = true;
+        }
+        // Disabled vision (`auto_vision=false`, `--no-vision`) MUST succeed offline & leave mmproj empty!
+        const auto b_novis = axd::cli::discover_and_validate_offline_bundle(
+            comp_dir, "", "", /*auto_drafter=*/true, /*auto_vision=*/false);
+        AXD_EXPECT(threw_vis_on && b_novis.mmproj_path.empty() && !b_novis.drafter_path.empty(),
+                   "R18 P1-2: --no-vision (auto_vision=false) bypasses mismatched mmproj offline while auto_vision=true rejects");
+
+        // Now align mmproj to v2 and mismatch drafter to v1:
+        {
+          std::ofstream o(comp_dir / "gemma4-mmproj.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_v|" << vsz << "|v2\n";
+        }
+        {
+          std::ofstream o(comp_dir / "gemma4-dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v1 << "|oid_d|" << dsz << "|v1\n";
+        }
+        bool threw_dr_on = false;
+        try {
+          (void)axd::cli::discover_and_validate_offline_bundle(comp_dir, "", "", /*auto_drafter=*/true, /*auto_vision=*/true);
+        } catch (const std::exception&) {
+          threw_dr_on = true;
+        }
+        const auto b_nodr = axd::cli::discover_and_validate_offline_bundle(
+            comp_dir, "", "", /*auto_drafter=*/false, /*auto_vision=*/true);
+        AXD_EXPECT(threw_dr_on && b_nodr.drafter_path.empty() && !b_nodr.mmproj_path.empty(),
+                   "R18 P1-2: --no-drafter (auto_drafter=false) bypasses mismatched drafter offline while auto_drafter=true rejects");
+
+        // PullOptions exposes auto_drafter & auto_vision defaulting to true:
+        axd::cli::PullOptions def_po;
+        AXD_EXPECT(def_po.auto_drafter && def_po.auto_vision,
+                   "R18 P1-2: PullOptions defaults auto_drafter and auto_vision to true");
+      }
+    }
+
     fs::remove_all(reg_dir, ec);
   }
 
-  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R17 Regressions)\n");
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R18 Regressions)\n");
 }
 
 }  // namespace

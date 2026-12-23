@@ -52,6 +52,8 @@ struct HfRepoSpec {
 struct PullOptions {
   bool verify_sha256 = true;
   bool quiet = false;
+  bool auto_drafter = true;
+  bool auto_vision = true;
   std::filesystem::path cache_dir;  // Empty -> `default_axd_cache_dir()`
   std::string hf_token;             // Empty -> reads `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`
 };
@@ -168,11 +170,28 @@ SidecarRefreshStatus refresh_cached_sidecars_under_lock(
 
 // Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`
 // (or resolved commit SHA), and verifies intra-bundle commit consistency across main weights, FITQ
-// `tokenizer.json`, and auto-selected companions (drafter & mmproj + their shards) even when
-// `requested_rev` is empty (preventing offline mixing of `@v1` weights with `@v2` tokenizer/companions).
+// `tokenizer.json` + present loader configs (`config.json`, `tokenizer_config.json`, `generation_config.json`),
+// and enabled companions (drafter & mmproj + their shards) even when `requested_rev` is empty.
 void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
                                       const DiscoveredBundle& bundle,
                                       std::string_view requested_rev);
+
+// Shared offline discovery + revision validation used by `pull_hf_model()` offline fallback (honoring
+// `auto_drafter` / `auto_vision` so disabled companions like `--no-vision` / `--no-drafter` are not selected
+// or checked for revision consistency).
+DiscoveredBundle discover_and_validate_offline_bundle(const std::filesystem::path& repo_dir,
+                                                      std::string_view preferred_filter,
+                                                      std::string_view requested_rev,
+                                                      bool auto_drafter = true,
+                                                      bool auto_vision = true);
+
+// Validates intra-bundle revision consistency for a bundle loaded from a local path or Router Mode catalog.
+// Plain unmanaged local directories (no `.axd_rev`/`.vx_rev` provenance sidecars on active bundle files) pass
+// untouched; managed HF cache directories require every active loaded file in that same directory (main
+// weights/shards, FITQ `tokenizer.json` + present `config.json`/`tokenizer_config.json`/`generation_config.json`,
+// and enabled same-directory companions + their shards) to share one identical commit SHA.
+void validate_managed_cache_bundle_consistency(const DiscoveredBundle& bundle,
+                                               bool require_fitq_tokenizer = true);
 
 // Resolves the startup default model's catalog ID in Router Mode (`--models-dir`):
 // 1) Matches `primary_bundle.main_path` against `catalog` by OS canonical path FIRST, reusing its
