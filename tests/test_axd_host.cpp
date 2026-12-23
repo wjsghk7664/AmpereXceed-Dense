@@ -5831,12 +5831,14 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("function reclaimUnreferencedImageBlobs(") != std::string::npos &&
                        html.find("function purgeRecoveredDraftsForChat(") != std::string::npos &&
                        html.find("existingHasBetterImages") != std::string::npos &&
-                       html.find("PENDING_IMG_GC_KEY") != std::string::npos &&
+                       html.find("GC_CLAIM_PREFIX") != std::string::npos &&
                        html.find("inCallContentToKey") != std::string::npos &&
                        html.find("idb_read_error") != std::string::npos &&
                        html.find("hadMissingImagesAtStart") != std::string::npos &&
                        html.find("fullDeletedSet") != std::string::npos &&
-                       html.find("DEFERRED_HYDRATION_KEY") != std::string::npos &&
+                       html.find("DEF_HYDR_PREFIX") != std::string::npos &&
+                       html.find("_needsIdbBaseChatIds") != std::string::npos &&
+                       html.find("hasGcClaim") != std::string::npos &&
                        html.find("hasUnresolvedLocalHydration") != std::string::npos &&
                        html.find("reconstructImageSlotMap") != std::string::npos &&
                        html.find("reconcileEditMessageImages") != std::string::npos &&
