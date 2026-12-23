@@ -239,6 +239,7 @@ let storageQuotaExceeded = false;
 let _fbSeq = 0;
 let _globalSubmitEpochSeq = 1;
 const _locallyDeletedChatIds = new Set();
+const _pendingDeleteChatIds = new Set();
 const _syncedIdbDeletedIds = new Set();
 const chatDrafts = new Map();
 const chatSubmitEpochs = new Map();
@@ -299,24 +300,31 @@ function hashString64(s){
   }
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0") + "_" + s.length.toString(36);
 }
-function externalizeChatImages(toStore){
-  const newlyWrittenImgKeys = [];
+// R8 P1-2 + R9 P1-3/P1-5: Per-chat/per-message scoped image blob externalization (`axd_img_<chatId>__<msgId>__<idx>`)
+// with immediate caller-tracked partial-write rollback (zero orphan blobs on multi-image QuotaExceededError!)
+// and zero cross-chat lockless GC races!
+function externalizeChatImages(toStore, newlyWrittenImgKeys){
+  const tracked = Array.isArray(newlyWrittenImgKeys) ? newlyWrittenImgKeys : [];
   const usedImgMap = new Map();
+  const cid = String(toStore && toStore.id ? toStore.id : "chat");
   let changed = false;
-  const outMsgs = toStore.messages.map(m => {
+  const outMsgs = toStore.messages.map((m, mIdx) => {
     if (!m || !Array.isArray(m.images) || !m.images.length) return m;
+    const mid = (typeof m.id === "string" && m.id) ? m.id : ("m" + mIdx);
     let msgChanged = false;
-    const nextImgs = m.images.map(img => {
+    const nextImgs = m.images.map((img, imgIdx) => {
       if (typeof img === "string" && img.length >= 256) {
-        let imgKey = FB_IMG_PREFIX + hashString64(img);
+        let imgKey = FB_IMG_PREFIX + cid + "__" + mid + "__" + imgIdx;
         const cur = localStorage.getItem(imgKey);
         if (cur === null) {
           localStorage.setItem(imgKey, img);
-          newlyWrittenImgKeys.push(imgKey);
+          tracked.push(imgKey);
         } else if (cur !== img) {
-          imgKey = imgKey + "_" + (++_fbSeq);
-          localStorage.setItem(imgKey, img);
-          newlyWrittenImgKeys.push(imgKey);
+          imgKey = imgKey + "_" + hashString64(img);
+          if (localStorage.getItem(imgKey) !== img) {
+            localStorage.setItem(imgKey, img);
+            tracked.push(imgKey);
+          }
         }
         usedImgMap.set(imgKey, img);
         msgChanged = true;
@@ -330,24 +338,35 @@ function externalizeChatImages(toStore){
   });
   return {
     record: changed ? Object.assign({}, toStore, { messages: outMsgs }) : toStore,
-    newlyWrittenImgKeys,
+    newlyWrittenImgKeys: tracked,
     usedImgMap
   };
 }
 function hydrateChatImages(chatObj){
   if (!chatObj || !Array.isArray(chatObj.messages)) return chatObj;
+  let missingCount = 0;
   for (const m of chatObj.messages) {
     if (!m || !Array.isArray(m.images) || !m.images.length) continue;
-    m.images = m.images.map(entry => {
+    const resolved = [];
+    for (const entry of m.images) {
       if (entry && typeof entry === "object" && typeof entry.__imgRef === "string") {
-        try {
-          const raw = localStorage.getItem(entry.__imgRef);
-          if (raw !== null) return raw;
-        } catch {}
-        return "";
+        let raw = null;
+        try { raw = localStorage.getItem(entry.__imgRef); } catch {}
+        if (raw !== null) {
+          resolved.push(raw);
+        } else {
+          missingCount++;
+          m._missingImages = (m._missingImages || 0) + 1;
+        }
+      } else if (typeof entry === "string" && entry.length > 0) {
+        resolved.push(entry);
       }
-      return entry;
-    }).filter(x => typeof x === "string" && x.length > 0);
+    }
+    m.images = resolved;
+  }
+  if (missingCount > 0) {
+    chatObj._hydrationFailed = true;
+    try { showTransientNotice("Some cached image attachments could not be restored from browser storage."); } catch {}
   }
   return chatObj;
 }
@@ -467,7 +486,8 @@ function chatContentSig(c){
     const tcLen = Array.isArray(m.tool_calls) ? m.tool_calls.length : 0;
     const imgLen = Array.isArray(m.images) ? m.images.length : 0;
     return (m.id || "") + ":" + (m.role || "") + ":" + hashString64(m.text || "") + ":" +
-           (m.reasoning || "").length + ":" + tcLen + ":" + imgLen + ":" + (m.replacesMsgId || "");
+           (m.reasoning || "").length + ":" + tcLen + ":" + imgLen + ":" +
+           (m.replacesMsgId || "") + ":" + (m.regenRootId || "");
   }).join("|");
   const dSig = Array.isArray(c.deletedMsgIds) ? c.deletedMsgIds.slice().sort().join(",") : "";
   return (c.title || "") + "#" + mSig + "#" + dSig;
@@ -692,10 +712,12 @@ function removeLocalChatPayloads(chatId){
       localStorage.removeItem(CHAT_PREFIX + chatId);
     }
     const fbPref = FB_CHAT_PREFIX + chatId + "__";
+    const imgPref = FB_IMG_PREFIX + chatId + "__";
     const toRm = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (k && k.startsWith(fbPref)) toRm.push(k);
+      else if (k && k.startsWith(imgPref)) removedRefs.add(k);
     }
     for (const k of toRm) {
       extractImgRefsFromRaw(localStorage.getItem(k), removedRefs);
@@ -1039,6 +1061,18 @@ function ensureStoreReady(){
               const fc = mergeStoredVersions(recs, cid);
               if (!fc) continue;
               const prev = idbById.get(cid);
+              if (fc._hydrationFailed && prev && Array.isArray(prev.messages)) {
+                const prevMap = new Map(prev.messages.map(m => [m && m.id, m]));
+                for (const fm of fc.messages) {
+                  if (fm && fm._missingImages > 0 && (!fm.images || !fm.images.length)) {
+                    const pm = prevMap.get(fm.id);
+                    if (pm && Array.isArray(pm.images) && pm.images.length) {
+                      fm.images = pm.images.slice();
+                      delete fm._missingImages;
+                    }
+                  }
+                }
+              }
               let outRec;
               if (prev) {
                 const delUnion = new Set([...(prev.deletedMsgIds || []), ...(fc.deletedMsgIds || [])]);
@@ -1306,13 +1340,18 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds, deletedIds){
   }
   return dedupeConcurrentReplacements(merged, delSet);
 }
-// R8 P1-5: Deterministically keep strictly ONE replacement when two concurrent lockless regens
-// replaced the same original message (`replacesMsgId`), tombstoning all losers in `delSet`!
+// R8 P1-5 + R9 P1-1/P1-6: Deterministically keep strictly ONE replacement per
+// `(parentUserMsgId, regenRootId || replacesMsgId)` group across concurrent AND multi-step chained regens,
+// NEVER touching unrelated assistant replies on different parent questions!
 function dedupeConcurrentReplacements(msgs, delSet){
   const winners = new Map();
   for (const m of msgs) {
-    if (!m || m.role !== "assistant" || typeof m.replacesMsgId !== "string" || !m.replacesMsgId) continue;
-    const key = m.replacesMsgId;
+    if (!m || m.role !== "assistant") continue;
+    const rootKey = (typeof m.regenRootId === "string" && m.regenRootId)
+        ? m.regenRootId
+        : ((typeof m.replacesMsgId === "string" && m.replacesMsgId) ? m.replacesMsgId : "");
+    if (!rootKey) continue;
+    const key = (typeof m.parentUserMsgId === "string" ? m.parentUserMsgId : "") + "::" + rootKey;
     const cur = winners.get(key);
     if (!cur) {
       winners.set(key, m);
@@ -1388,14 +1427,33 @@ function computeChatMutation(existing, idx, chat, opts){
       mustSurviveIds.push(opts.newAssistantMsg.id);
     }
   }
-  // R8 P1-1 & P1-5: For any touched assistant reply whose parent question is NOT tombstoned (e.g., parent
-  // was saved to IDB right before IDB outage!), include the non-deleted parent question in `effTouched`
-  // so neither the parent nor the reply is dropped during fallback merge; also tag `replacesMsgId` on regens!
+  // R8 P1-1 + R9 P1-1/P1-6: Scope `replacesMsgId` / `regenRootId` STRICTLY to the single newly generated
+  // regen assistant message (NEVER stamping unrelated unsaved assistant replies in `effTouched`!),
+  // and include non-tombstoned parent user questions on normal assistant saves across IDB outage!
+  let regenTargetNewId = null;
+  if (typeof opts.replaceAsstMsgId === "string" && opts.replaceAsstMsgId) {
+    if (opts.newAssistantMsg && opts.newAssistantMsg.id) {
+      regenTargetNewId = opts.newAssistantMsg.id;
+    } else if (opts.touchedMsgIds instanceof Set && opts.touchedMsgIds.size === 1) {
+      regenTargetNewId = Array.from(opts.touchedMsgIds)[0];
+    }
+  }
+  let resolvedRegenRootId = (typeof opts.regenRootId === "string" && opts.regenRootId) ? opts.regenRootId : null;
+  if (!resolvedRegenRootId && typeof opts.replaceAsstMsgId === "string" && opts.replaceAsstMsgId) {
+    const origRec = (existing && existing.messages.find(m => m && m.id === opts.replaceAsstMsgId)) ||
+                    chat.messages.find(m => m && m.id === opts.replaceAsstMsgId);
+    resolvedRegenRootId = (origRec && typeof origRec.regenRootId === "string" && origRec.regenRootId)
+        ? origRec.regenRootId
+        : ((origRec && typeof origRec.replacesMsgId === "string" && origRec.replacesMsgId)
+            ? origRec.replacesMsgId
+            : opts.replaceAsstMsgId);
+  }
   for (const tid of Array.from(effTouched)) {
     const lm = chat.messages.find(m => m && m.id === tid);
     if (!lm || lm.role !== "assistant") continue;
-    if (typeof opts.replaceAsstMsgId === "string" && opts.replaceAsstMsgId && !lm.replacesMsgId) {
-      lm.replacesMsgId = opts.replaceAsstMsgId;
+    if (regenTargetNewId && tid === regenTargetNewId) {
+      if (!lm.replacesMsgId) lm.replacesMsgId = opts.replaceAsstMsgId;
+      if (!lm.regenRootId && resolvedRegenRootId) lm.regenRootId = resolvedRegenRootId;
       if (!lm.createdAt) lm.createdAt = Date.now();
     }
     const pId = lm.parentUserMsgId || opts.parentUserMsgId || null;
@@ -1414,7 +1472,8 @@ function computeChatMutation(existing, idx, chat, opts){
   let candidateTitle = chat.title || (existing ? existing.title : "") || "";
 
   if (typeof opts.editTargetMsgId === "string" && opts.editTargetMsgId) {
-    // R4 P1-3: Re-resolve edit target strictly by `msgId` against the latest store state inside lock!
+    // R4 P1-3 + R9 P1-2: Re-resolve edit target strictly by `msgId` against latest store state inside lock,
+    // AND abort if any message that appeared BEFORE the edited message in user's UI would be sliced off!
     const baseMsgs = existing
         ? (chat.unsavedMsgIds.size > 0
             ? mergeConcurrentMessages(existing.messages, chat.messages, chat.unsavedMsgIds, delSet)
@@ -1423,6 +1482,14 @@ function computeChatMutation(existing, idx, chat, opts){
     const editIdx = baseMsgs.findIndex(m => m && m.id === opts.editTargetMsgId);
     if (editIdx === -1) {
       return { abort: "edit_missing" };
+    }
+    if (Array.isArray(opts.editExpectedBeforeIds) && opts.editExpectedBeforeIds.length > 0) {
+      const beforeSet = new Set(opts.editExpectedBeforeIds);
+      for (let k = editIdx + 1; k < baseMsgs.length; k++) {
+        if (baseMsgs[k] && baseMsgs[k].id && beforeSet.has(baseMsgs[k].id)) {
+          return { abort: "edit_order_conflict" };
+        }
+      }
     }
     for (let k = editIdx; k < baseMsgs.length; k++) {
       if (baseMsgs[k] && baseMsgs[k].id) {
@@ -1587,10 +1654,10 @@ function saveChat(chat, optsOrMove = false){
       }
       return { ok: false, reason: mut.abort };
     }
-    // R7 P1-2 + R8 P1-2: Externalize multi-byte image Data URLs once into content-addressed `axd_img_*`
-    // blobs so immutable `axd_fb_<id>__<tok>` chat snapshots stay tiny and never duplicate 3 MiB payloads!
-    const ext = externalizeChatImages(mut.toStore);
-    newlyWrittenImgKeys = ext.newlyWrittenImgKeys;
+    // R7 P1-2 + R8 P1-2 + R9 P1-3/P1-5: Externalize images into per-(chatId, msgId, idx) blobs with
+    // immediate partial-write rollback tracking; if full write hits quota while a pre-existing base record
+    // holds heavy legacy inline images (R9 P1-4), fall back to a lightweight immutable delta record!
+    const ext = externalizeChatImages(mut.toStore, newlyWrittenImgKeys);
     itemKey = FB_CHAT_PREFIX + chat.id + "__" + mut.candidateRev + "_" + Date.now() + "_" +
               (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 8);
     localStorage.setItem(itemKey, JSON.stringify(ext.record));
@@ -1620,8 +1687,62 @@ function saveChat(chat, optsOrMove = false){
     if (wroteItemKey && itemKey) {
       try { localStorage.removeItem(itemKey); } catch {}
     }
-    for (const ik of newlyWrittenImgKeys) {
-      try { localStorage.removeItem(ik); } catch {}
+    if (newlyWrittenImgKeys.length > 0) {
+      gcLocalImageBlobs(new Set(newlyWrittenImgKeys));
+    }
+    // R9 P1-4: Lightweight immutable delta fallback when an existing localStorage base record already
+    // holds older heavy inline-image messages (preserving base untouched while persisting new turns!).
+    if (mut && existing && supersededKeys.length > 0) {
+      let wroteDeltaKey = false;
+      let deltaKey = "";
+      const deltaImgKeys = [];
+      try {
+        const existById = new Map();
+        for (const em of (existing.messages || [])) {
+          if (em && em.id) existById.set(em.id, em);
+        }
+        const msgEq = (a, b) => {
+          if (!a || !b) return false;
+          if ((a.role || "") !== (b.role || "") || (a.text || "") !== (b.text || "") ||
+              (a.reasoning || "") !== (b.reasoning || "") ||
+              (a.parentUserMsgId || "") !== (b.parentUserMsgId || "") ||
+              (a.replacesMsgId || "") !== (b.replacesMsgId || "") ||
+              (a.regenRootId || "") !== (b.regenRootId || "")) return false;
+          const ai = Array.isArray(a.images) ? a.images : [];
+          const bi = Array.isArray(b.images) ? b.images : [];
+          if (ai.length !== bi.length) return false;
+          for (let k = 0; k < ai.length; k++) if (ai[k] !== bi[k]) return false;
+          if (JSON.stringify(a.tool_calls || []) !== JSON.stringify(b.tool_calls || [])) return false;
+          return true;
+        };
+        const deltaMsgs = mut.toStore.messages.filter(m => !m || !m.id || !msgEq(m, existById.get(m.id)));
+        const deltaStore = {
+          id: mut.toStore.id,
+          title: mut.toStore.title,
+          messages: deltaMsgs,
+          rev: mut.toStore.rev,
+          updatedAt: mut.toStore.updatedAt,
+          _isDelta: true
+        };
+        if (mut.toStore.deletedMsgIds) deltaStore.deletedMsgIds = mut.toStore.deletedMsgIds;
+        const dExt = externalizeChatImages(deltaStore, deltaImgKeys);
+        deltaKey = FB_CHAT_PREFIX + chat.id + "__" + mut.candidateRev + "_" + Date.now() + "_" +
+                   (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 8);
+        localStorage.setItem(deltaKey, JSON.stringify(dExt.record));
+        wroteDeltaKey = true;
+        writeChatIndex(mut.nextIdx);
+        const fbWarn = (IDB_FACTORY && !idbActive && !recordFallbackDirty(chat.id));
+        commitMutationSuccess(chat, mut);
+        if (fbWarn) showStorageFullBanner();
+        return { ok: true };
+      } catch {
+        if (wroteDeltaKey && deltaKey) {
+          try { localStorage.removeItem(deltaKey); } catch {}
+        }
+        if (deltaImgKeys.length > 0) {
+          gcLocalImageBlobs(new Set(deltaImgKeys));
+        }
+      }
     }
     applyQuotaFallback(chat, mut, existing);
     return { ok: false, reason: "quota" };
@@ -1678,15 +1799,17 @@ function saveChatLocked(chat, optsOrMove = false){
   }));
 }
 function deleteChatFromStorage(chatId){
-  _locallyDeletedChatIds.add(chatId);
+  // R9 P1-7: Track in-flight deletion in `_pendingDeleteChatIds` (NOT `_locallyDeletedChatIds`!)
+  // until durable persistence actually succeeds, so mid-delete syncs NEVER wipe unsaved turns or drafts!
+  _pendingDeleteChatIds.add(chatId);
   const delTs = Date.now();
   const runFallbackDelete = () => {
     const durable = persistLocalTombstone(chatId, delTs);
     if (!durable) {
-      _locallyDeletedChatIds.delete(chatId);
       showStorageFullBanner();
       return false;
     }
+    _locallyDeletedChatIds.add(chatId);
     if (IDB_FACTORY) {
       const j = readFallbackJournal();
       if (!j.deleted[chatId]) showStorageFullBanner();
@@ -1713,6 +1836,7 @@ function deleteChatFromStorage(chatId){
         chatsStore.delete(chatId);
       };
     }).then(() => {
+      _locallyDeletedChatIds.add(chatId);
       _syncedIdbDeletedIds.add(chatId);
       // Mirror deletion tombstone & purge any stale localStorage payload (no journal dirty entry needed since IDB succeeded!)
       mergeTombstoneMirror({ [chatId]: delTs });
@@ -1731,9 +1855,8 @@ function deleteChatFromStorage(chatId){
       notifyStorageSync(chatId);
       return true;
     }).catch(err => {
-      // R6 P1-6 & R7 P1-3: If IDB delete fails (even on `QuotaExceededError`!), persist a durable fallback
-      // tombstone in localStorage AND schedule IDB reconciliation retry so delayed responses CANNOT resurrect it!
-      // If BOTH IDB and localStorage fail, preserve original records & return `false` so UI keeps the chat!
+      // R6 P1-6 & R7 P1-3 & R9 P1-7: If IDB delete fails, persist durable fallback tombstone;
+      // if BOTH IDB and localStorage fail, return `false` without ever marking `_locallyDeletedChatIds`!
       const qErr = isQuotaError(err);
       idbActive = false;
       if (!qErr) _idbPromise = null;
@@ -1741,13 +1864,15 @@ function deleteChatFromStorage(chatId){
       const durable = persistLocalTombstone(chatId, delTs);
       if (qErr || !durable) showStorageFullBanner();
       if (!durable) {
-        _locallyDeletedChatIds.delete(chatId);
         return false;
       }
+      _locallyDeletedChatIds.add(chatId);
       notifyStorageSync(chatId);
       return true;
     });
-  }));
+  })).finally(() => {
+    _pendingDeleteChatIds.delete(chatId);
+  });
 }
 async function deleteChat(chatId){
   const ok = await deleteChatFromStorage(chatId);
@@ -1791,7 +1916,7 @@ async function deleteChat(chatId){
   const orderIds = [...idx.order];
   for (const c of remoteList) if (!orderIds.includes(c.id)) orderIds.push(c.id);
   for (const c of chats) if (!orderIds.includes(c.id)) orderIds.push(c.id);
-  const isPinned = (id) => Boolean((abortCtrl || turnBusy) && id === activeTurnChatId);
+  const isPinned = (id) => Boolean(((abortCtrl || turnBusy) && id === activeTurnChatId) || _pendingDeleteChatIds.has(id));
 
   const mirrorDel = IDB_FACTORY ? readTombstoneMirror() : {};
   const perChatDel = readPerChatDeletedMap();
@@ -1802,12 +1927,18 @@ async function deleteChat(chatId){
     const lc = localMap.get(id);
     if (rc && lc) {
       if (isPinned(id)) {
-        // R4 P1-1: Keep pinned turn object in-place while waiting on lock or streaming!
+        // R4 P1-1 + R9 P1-7: Keep pinned turn / in-flight delete object in-place with all unsaved turns intact!
         merged.push(lc);
       } else if (transientFallback) {
-        // R8 P1-4: On transient IDB read failure, merge fallback state non-destructively with in-memory IDB chat!
+        // R8 P1-4 + R9 P1-2: On transient IDB fallback, adopt remote canonical order FIRST and append
+        // local-only non-deleted messages deterministically so ALL tabs converge to the EXACT same order!
         const rDel = new Set([...(rc.deletedMsgIds || []), ...(lc.deletedMsgIds || []), ...lc.unsavedDeletedMsgIds]);
-        lc.messages = mergeConcurrentMessages(lc.messages, rc.messages, null, rDel);
+        const nextMsgs = mergeConcurrentMessages(rc.messages, lc.messages, null, rDel);
+        if (editingState && editingState.chatId === id && editingState.msgId &&
+            !nextMsgs.some(m => m && m.id === editingState.msgId)) {
+          clearEditMode(true);
+        }
+        lc.messages = nextMsgs;
         lc.deletedMsgIds = Array.from(rDel).slice(-512);
         lc.rev = Math.max(lc.rev || 0, rc.rev || 0);
         lc.baseRev = lc.rev;
@@ -1913,7 +2044,10 @@ function showEditMode(chatId, idxOrMsgId, maybeMsgId = null){
   const msgId = (typeof maybeMsgId === "string" && maybeMsgId)
       ? maybeMsgId
       : ((typeof idxOrMsgId === "string" && idxOrMsgId) ? idxOrMsgId : null);
-  editingState = { chatId, msgId };
+  const c = chats.find(x => x.id === chatId);
+  const eIdx = (c && msgId) ? c.messages.findIndex(m => m && m.id === msgId) : -1;
+  const beforeIds = (c && eIdx >= 0) ? c.messages.slice(0, eIdx).map(m => m && m.id).filter(Boolean) : [];
+  editingState = { chatId, msgId, beforeIds };
   $("editBannerTxt").textContent = t("editingMsg");
   $("cancelEditBtn").textContent = t("cancelEdit");
   $("editBanner").style.display = "flex";
@@ -2451,6 +2585,22 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
     excludeMsgId: replaceAsstMsgId
   });
 
+  let oldAsstBackup = null;
+  let oldAsstIdx = -1;
+  if (replaceAsstMsgId) {
+    oldAsstIdx = c.messages.findIndex(m => m && m.id === replaceAsstMsgId);
+    if (oldAsstIdx >= 0) {
+      oldAsstBackup = c.messages[oldAsstIdx];
+    }
+  }
+  const regenRootId = replaceAsstMsgId
+      ? ((oldAsstBackup && typeof oldAsstBackup.regenRootId === "string" && oldAsstBackup.regenRootId)
+          ? oldAsstBackup.regenRootId
+          : ((oldAsstBackup && typeof oldAsstBackup.replacesMsgId === "string" && oldAsstBackup.replacesMsgId)
+              ? oldAsstBackup.replacesMsgId
+              : replaceAsstMsgId))
+      : null;
+
   const chosenModel = $("modelSelect").value || serverInfo.model || "default";
   const turnBaseRev = (typeof c.baseRev === "number") ? c.baseRev : (c.rev || 0);
   const aMsg = {
@@ -2465,14 +2615,13 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
     meta: null,
     createdAt: Date.now()
   };
-  if (replaceAsstMsgId) aMsg.replacesMsgId = replaceAsstMsgId;
-
-  let oldAsstBackup = null;
-  let oldAsstIdx = -1;
   if (replaceAsstMsgId) {
-    oldAsstIdx = c.messages.findIndex(m => m && m.id === replaceAsstMsgId);
+    aMsg.replacesMsgId = replaceAsstMsgId;
+    if (regenRootId) aMsg.regenRootId = regenRootId;
+  }
+
+  if (replaceAsstMsgId) {
     if (oldAsstIdx >= 0) {
-      oldAsstBackup = c.messages[oldAsstIdx];
       c.messages.splice(oldAsstIdx, 1, aMsg);
     } else {
       insertAssistantNearParent(c.messages, aMsg, targetUserId);
@@ -2655,6 +2804,7 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
         touchedMsgIds: new Set([aMsg.id]),
         removedMsgIds: [replaceAsstMsgId],
         replaceAsstMsgId,
+        regenRootId,
         newAssistantMsg: aMsg,
         parentUserMsgId: targetUserId
       });
@@ -2742,6 +2892,7 @@ async function sendOrStop(){
   const isNewUnsaved = !c.persisted;
   const wasEdit = Boolean(editingState && editingState.chatId === targetChatId && editingState.msgId);
   const editTargetMsgId = wasEdit ? editingState.msgId : null;
+  const editBeforeIds = (wasEdit && Array.isArray(editingState.beforeIds)) ? editingState.beforeIds.slice() : null;
   const prevTitle = c.title;
   const draftImgs = pendingImages.slice();
   const uMsg = { id: newMsgId(), role: "user", text, images: draftImgs };
@@ -2771,15 +2922,21 @@ async function sendOrStop(){
     };
     if (wasEdit) {
       saveOpts.editTargetMsgId = editTargetMsgId;
+      if (editBeforeIds) saveOpts.editExpectedBeforeIds = editBeforeIds;
     }
     const saveRes = await saveChatLocked(c, saveOpts);
-    if (!saveRes.ok && (saveRes.reason === "deleted" || saveRes.reason === "edit_missing")) {
+    if (!saveRes.ok && (saveRes.reason === "deleted" || saveRes.reason === "edit_missing" ||
+                        saveRes.reason === "edit_order_conflict")) {
       if (!wasEdit) c.messages = c.messages.filter(m => m && m.id !== uMsg.id);
       c.title = prevTitle;
-      if (saveRes.reason === "edit_missing" && activeChatId === targetChatId && !promptEl.value && !pendingImages.length) {
+      if ((saveRes.reason === "edit_missing" || saveRes.reason === "edit_order_conflict") &&
+          activeChatId === targetChatId && !promptEl.value && !pendingImages.length) {
         promptEl.value = rawPromptText;
         pendingImages = draftImgs.slice();
         renderImageStrip();
+      }
+      if (saveRes.reason === "edit_order_conflict") {
+        showTransientNotice("Conversation order changed in another tab; view synced before edit.");
       }
       turnBusy = false;
       activeTurnChatId = null;
