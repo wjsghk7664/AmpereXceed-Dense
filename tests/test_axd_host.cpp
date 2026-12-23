@@ -6945,6 +6945,24 @@ void test_v080_usability_hub_protocols_and_webui() {
               p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
           AXD_EXPECT(aud_bad_cid.managed_stale.empty() && aud_bad_cid.unmanaged_conflicts.size() == 1,
                      "R19 P0-1(f): sidecar lacking verifiable 40-hex/64-hex digest is preserved as unmanaged conflict");
+
+          // R20 P2-1: Sidecar missing size field OR with size=0 MUST be preserved as unmanaged conflict even if digest matches!
+          { std::ofstream o(gen_p, std::ios::binary | std::ios::trunc); o << "hello\n"; }
+          {
+            std::ofstream o(p0_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+            o << sha_a << "|ce013625030ba8dba906f756967f9e9ca394464a\n";
+          }
+          const auto aud_nosz = axd::cli::audit_stale_fitq_configs(
+              p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+          {
+            std::ofstream o(p0_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+            o << sha_a << "|ce013625030ba8dba906f756967f9e9ca394464a|0|v1\n";
+          }
+          const auto aud_zerosz = axd::cli::audit_stale_fitq_configs(
+              p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+          AXD_EXPECT(aud_nosz.managed_stale.empty() && aud_nosz.unmanaged_conflicts.size() == 1 &&
+                         aud_zerosz.managed_stale.empty() && aud_zerosz.unmanaged_conflicts.size() == 1,
+                     "R20 P2-1: sidecar with missing or zero size is preserved as unmanaged conflict");
         }
       }
 
@@ -7059,8 +7077,9 @@ void test_v080_usability_hub_protocols_and_webui() {
                    "R19 P1-3: is_drafter_disabled_by_cli disables drafter on --no-drafter or --spec-m 1 only");
       }
 
-      // R19 P2: Online remote file selection skips disabled companions (`auto_vision=false` / `auto_drafter=false`)
-      // both with empty filter AND when a substring filter matches a companion filename!
+      // R19 P2 + R20 P1-2, P1-3, P2-2: Online remote file selection separates `.fitq` main models,
+      // active companion auto-inclusion, unambiguous disabled-companion exclusion, and never pulls back
+      // disabled companions on fallback!
       {
         const std::vector<std::string> remote = {
             "gemma4-q4.gguf", "gemma4-mmproj.gguf", "gemma4-dflash.gguf"};
@@ -7080,6 +7099,48 @@ void test_v080_usability_hub_protocols_and_webui() {
                        !has(sel_filt_novis, "gemma4-mmproj.gguf") && has(sel_filt_novis, "gemma4-q4.gguf") &&
                        sel_vlm_main.size() == 1 && sel_vlm_main[0] == "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
                    "R19 P2: select_remote_weight_filenames skips disabled companions while preserving VLM main models");
+
+        // R20 P1-2: `.fitq` is ALWAYS MainModel (and ambiguous VLM GGUFs like `gemma4-vision-Q4.gguf` are preserved)
+        // even with `auto_vision=false`!
+        const auto sel_fitq_vis = axd::cli::select_remote_weight_filenames(
+            {"gemma4-vision-Q4.fitq", "gemma4-dflash.gguf", "mmproj-f16.gguf"}, "", true, false, "org/fitq-vis");
+        const auto sel_gguf_vis_ambig = axd::cli::select_remote_weight_filenames(
+            {"gemma4-vision-Q4.gguf", "mmproj-f16.gguf"}, "", true, false, "org/gguf-vis");
+        AXD_EXPECT(sel_fitq_vis.size() == 2 && has(sel_fitq_vis, "gemma4-vision-Q4.fitq") &&
+                       has(sel_fitq_vis, "gemma4-dflash.gguf") && !has(sel_fitq_vis, "mmproj-f16.gguf") &&
+                       sel_gguf_vis_ambig.size() == 1 && sel_gguf_vis_ambig[0] == "gemma4-vision-Q4.gguf",
+                   "R20 P1-2: .fitq main models (and ambiguous vision GGUFs) are never excluded by --no-vision");
+
+        // R20 P1-3: Active vision companion inclusion (`auto_vision=true` with `:filter`) includes
+        // `gemma4-instruct-vision-f16.gguf` alongside `gemma4-instruct-Q4.gguf` (no instruct/chat exclusion!),
+        // while `auto_vision=false` with `:Q4` skips it!
+        const std::vector<std::string> inst_vis_repo = {
+            "gemma4-instruct-Q4.gguf", "gemma4-instruct-vision-f16.gguf"};
+        const auto sel_inst_vis_on = axd::cli::select_remote_weight_filenames(
+            inst_vis_repo, "Q4", true, true, "org/inst-vis");
+        const auto sel_inst_vis_off = axd::cli::select_remote_weight_filenames(
+            inst_vis_repo, "Q4", true, false, "org/inst-vis");
+        AXD_EXPECT(sel_inst_vis_on.size() == 2 && has(sel_inst_vis_on, "gemma4-instruct-Q4.gguf") &&
+                       has(sel_inst_vis_on, "gemma4-instruct-vision-f16.gguf") &&
+                       sel_inst_vis_off.size() == 1 && sel_inst_vis_off[0] == "gemma4-instruct-Q4.gguf",
+                   "R20 P1-3: active vision auto-inclusion preserves gemma4-instruct-vision-f16.gguf with :Q4");
+
+        // R20 P2-2: Fallback NEVER pulls back definitely-disabled companions (both filtered & unfiltered)!
+        bool threw_filt_dis = false, threw_unfilt_dis = false;
+        try {
+          (void)axd::cli::select_remote_weight_filenames(
+              {"gemma4-q4.gguf", "mmproj-f16.gguf"}, "mmproj", true, false, "org/repo");
+        } catch (const std::exception&) {
+          threw_filt_dis = true;
+        }
+        try {
+          (void)axd::cli::select_remote_weight_filenames(
+              {"mmproj-f16.gguf", "gemma4-dflash.gguf"}, "", false, false, "org/comps-only");
+        } catch (const std::exception&) {
+          threw_unfilt_dis = true;
+        }
+        AXD_EXPECT(threw_filt_dis && threw_unfilt_dis,
+                   "R20 P2-2: selection refuses rather than restoring definitely-disabled companions on fallback");
       }
     }
 

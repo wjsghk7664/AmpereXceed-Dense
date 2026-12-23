@@ -4112,7 +4112,6 @@ int cmd_chat(int argc, char** argv) {
 int cmd_bench_serve(int argc, char** argv) {
   std::string model_path;
   std::string drafter_arg = "none";
-  bool explicit_drafter = false;
   bool no_drafter = false;
   std::string prompt_file;
   std::vector<int> concurrencies = {1, 4, 8, 16};
@@ -4160,8 +4159,8 @@ int cmd_bench_serve(int argc, char** argv) {
       return 0;
     }
     if (a == "--model") model_path = std::string(next());
-    else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
-    else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    else if (a == "--drafter") { drafter_arg = std::string(next()); no_drafter = (drafter_arg == "none"); }
+    else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; }
     else if (a == "--prompt-file") prompt_file = std::string(next());
     else if (a == "--concurrency") concurrencies = parse_int_csv(next(), "--concurrency", 1, axd::cli::kMaxBenchServeConcurrency);
     else if (a == "--max-slots") max_slots = axd::cli::parse_int_flag(next(), "--max-slots", 1, axd::engine::kMaxBatchSlots);

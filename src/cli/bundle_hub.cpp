@@ -1831,6 +1831,27 @@ std::string extract_sidecar_content_id(std::string_view sidecar_line) {
   return to_lower_ascii(s.substr(p1 + 1, p2 - p1 - 1));
 }
 
+// Extracts field 2 (`size`) from a sidecar token `commit_sha|content_id|size[|tags]`.
+// Returns 0 if field 2 is absent, empty, non-numeric, or zero.
+uint64_t extract_sidecar_recorded_size(std::string_view sidecar_line) {
+  const std::string s = trim_ws(sidecar_line);
+  const size_t p1 = s.find('|');
+  if (p1 == std::string::npos) return 0;
+  const size_t p2 = s.find('|', p1 + 1);
+  if (p2 == std::string::npos) return 0;
+  const size_t p3 = s.find('|', p2 + 1);
+  const std::string sz_str = (p3 == std::string::npos) ? s.substr(p2 + 1) : s.substr(p2 + 1, p3 - p2 - 1);
+  if (sz_str.empty()) return 0;
+  for (char c : sz_str) {
+    if (c < '0' || c > '9') return 0;
+  }
+  try {
+    return std::stoull(sz_str);
+  } catch (const std::exception&) {
+    return 0;
+  }
+}
+
 // Computes exact Git blob SHA-1 OID (`SHA1("blob <size>\0<file_bytes>")`) in lowercase 40-hex
 // so non-LFS HuggingFace JSON config files stored in Git are cryptographically verified against
 // their `.axd_rev` sidecar `git_oid` even on same-byte-length local user edits!
@@ -2180,13 +2201,16 @@ FitqStaleConfigAudit audit_stale_fitq_configs(const std::filesystem::path& repo_
     const fs::path cp = repo_dir / cfg_name;
     if (!fs::is_regular_file(cp, cec)) continue;
 
-    // R19 P0-1: NEVER classify a local FITQ config JSON as auto-deletable unless a `.axd_rev`/`.vx_rev`
-    // sidecar proves it is an unmodified artifact of a previous pull (valid commit SHA + exact byte size
-    // + matching SHA-256 when field 1 is a 64-hex digest). Preserve all user-authored or user-modified configs!
+    // R19 P0-1 & R20 P2-1: NEVER classify a local FITQ config JSON as auto-deletable unless a `.axd_rev`/`.vx_rev`
+    // sidecar proves it is an unmodified artifact of a previous pull: valid 40-hex commit SHA (`!= target`),
+    // explicit non-zero recorded byte size matching `fsz`, AND exact cryptographic content digest match
+    // (64-hex SHA-256 or 40-hex Git blob SHA-1). Preserve all user-authored or user-modified configs!
     const uint64_t fsz = fs::file_size(cp, cec);
     const std::string tok = read_rev_sidecar_first_line(cp);
+    const uint64_t rec_sz = (!cec && !tok.empty()) ? extract_sidecar_recorded_size(tok) : 0;
     const std::string f_sha = (!cec && !tok.empty()) ? extract_sidecar_commit_sha(tok, fsz) : std::string();
-    bool confirmed_pull_managed = !f_sha.empty() && is_hex_str_of_len_local(f_sha, 40);
+    bool confirmed_pull_managed =
+        !cec && fsz > 0 && rec_sz > 0 && rec_sz == fsz && !f_sha.empty() && is_hex_str_of_len_local(f_sha, 40);
     if (confirmed_pull_managed && !target_sha_low.empty() && f_sha == target_sha_low) {
       // Sidecar claims the target revision itself even though remote tree does not contain this file -> do not auto-delete.
       confirmed_pull_managed = false;
@@ -2226,15 +2250,44 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
                                                         std::string_view repo_id,
                                                         std::vector<std::string>* out_filter_matched) {
   if (out_filter_matched) out_filter_matched->clear();
-  auto classify_comp_hint = [](std::string_view fname, bool& is_drafter, bool& is_vision) {
+
+  // R20 P1-2 & P1-3: Separate three distinct filename policies cleanly:
+  // 1. `.fitq` is ALWAYS a MainModel (matches `classify_gguf_role()`) — never classified as a companion.
+  // 2. Active companion auto-inclusion (when `:filter` is used and `auto_vision`/`auto_drafter` is enabled):
+  //    use broad `.gguf` candidate discovery (including e.g. `gemma4-instruct-vision-f16.gguf`) and let
+  //    post-download GGUF header metadata decide exact compatibility.
+  // 3. Disabled companion exclusion (when `--no-vision`/`--no-drafter` is set): ONLY exclude unambiguous
+  //    companion `.gguf` files (`mmproj`, `projector`, `vision_encoder`/`vision-encoder`, `vision_tower`/
+  //    `vision-tower`, `dflash`, `drafter`) so ambiguous VLM main GGUFs (`gemma4-vision-Q4.gguf`,
+  //    `Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf`) are NEVER dropped before header inspection!
+  struct RemoteRoleHints {
+    bool active_drafter_cand = false;
+    bool active_vision_cand = false;
+    bool definite_drafter_comp = false;
+    bool definite_vision_comp = false;
+  };
+  auto classify_remote_hints = [](std::string_view fname) -> RemoteRoleHints {
+    RemoteRoleHints h{};
     const std::string low = to_lower_ascii(fname);
-    const bool is_main_preset =
+    if (low.ends_with(".fitq")) {
+      return h;  // `.fitq` is always MainModel.
+    }
+    const bool is_main_dflash_preset =
         (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
          low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
-    is_drafter = (!is_main_preset && (low.find("dflash") != std::string::npos || low.find("drafter") != std::string::npos));
-    is_vision = (low.find("mmproj") != std::string::npos ||
-                 (low.find("vision") != std::string::npos && low.find("instruct") == std::string::npos &&
-                  low.find("chat") == std::string::npos));
+    const bool has_drafter_cue =
+        (!is_main_dflash_preset &&
+         (low.find("dflash") != std::string::npos || low.find("drafter") != std::string::npos));
+    h.active_drafter_cand = has_drafter_cue;
+    h.definite_drafter_comp = has_drafter_cue;
+
+    const bool has_definite_vision_cue =
+        (low.find("mmproj") != std::string::npos || low.find("projector") != std::string::npos ||
+         low.find("vision_encoder") != std::string::npos || low.find("vision-encoder") != std::string::npos ||
+         low.find("vision_tower") != std::string::npos || low.find("vision-tower") != std::string::npos);
+    h.definite_vision_comp = has_definite_vision_cue;
+    h.active_vision_cand = has_definite_vision_cue || (low.find("vision") != std::string::npos);
+    return h;
   };
 
   std::vector<std::string> initial_sel_names;
@@ -2244,7 +2297,7 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
     const std::string fstem_low = to_lower_ascii(fsi.base_stem);
     std::string avail_files;
     std::vector<std::string> matched_enabled;
-    std::vector<std::string> matched_all;
+    std::vector<std::string> matched_disabled;
     std::vector<std::string> auto_comps;
     for (const auto& fn : all_weight_names) {
       if (!avail_files.empty()) avail_files += ", ";
@@ -2258,33 +2311,46 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
       } else {
         matches_filter = (low.find(fl) != std::string::npos);
       }
-      bool likely_drafter = false, likely_vision = false;
-      classify_comp_hint(fn, likely_drafter, likely_vision);
-      const bool disabled_comp = (!auto_drafter && likely_drafter) || (!auto_vision && likely_vision);
-      const bool enabled_comp = (auto_drafter && likely_drafter) || (auto_vision && likely_vision);
+      const RemoteRoleHints h = classify_remote_hints(fn);
+      const bool disabled_comp = (!auto_drafter && h.definite_drafter_comp) || (!auto_vision && h.definite_vision_comp);
+      const bool enabled_comp =
+          !disabled_comp && ((auto_drafter && h.active_drafter_cand) || (auto_vision && h.active_vision_cand));
       if (matches_filter) {
-        matched_all.push_back(fn);
-        if (!disabled_comp) matched_enabled.push_back(fn);
+        if (disabled_comp) matched_disabled.push_back(fn);
+        else matched_enabled.push_back(fn);
       } else if (enabled_comp) {
         auto_comps.push_back(fn);
       }
     }
-    const auto& chosen_matches = !matched_enabled.empty() ? matched_enabled : matched_all;
-    if (chosen_matches.empty()) {
+    // R20 P2-2: Never pull definitely-disabled companions back in when filter matched only disabled companions!
+    if (matched_enabled.empty()) {
+      if (!matched_disabled.empty()) {
+        std::string dis_list;
+        for (const auto& d : matched_disabled) {
+          if (!dis_list.empty()) dis_list += ", ";
+          dis_list += d;
+        }
+        vx::fail("axd pull: ':{}' in '{}' only matched disabled companion file(s) ({}); "
+                 "remove --no-vision/--no-drafter or select a main model",
+                 filter, repo_id, dis_list);
+      }
       vx::fail("axd pull: no GGUF / FITQ file matching ':{}' in '{}' (available: {})",
                filter, repo_id, avail_files.empty() ? "none" : avail_files);
     }
-    initial_sel_names = chosen_matches;
-    if (out_filter_matched) *out_filter_matched = chosen_matches;
+    initial_sel_names = matched_enabled;
+    if (out_filter_matched) *out_filter_matched = matched_enabled;
     for (const auto& c : auto_comps) initial_sel_names.push_back(c);
   } else {
     for (const auto& fn : all_weight_names) {
-      bool likely_drafter = false, likely_vision = false;
-      classify_comp_hint(fn, likely_drafter, likely_vision);
-      const bool disabled_comp = (!auto_drafter && likely_drafter) || (!auto_vision && likely_vision);
+      const RemoteRoleHints h = classify_remote_hints(fn);
+      const bool disabled_comp = (!auto_drafter && h.definite_drafter_comp) || (!auto_vision && h.definite_vision_comp);
       if (!disabled_comp) initial_sel_names.push_back(fn);
     }
-    if (initial_sel_names.empty()) initial_sel_names = all_weight_names;
+    if (initial_sel_names.empty()) {
+      vx::fail("axd pull: repository '{}' contains no enabled main GGUF / FITQ files "
+               "(all candidate files are disabled companions)",
+               repo_id);
+    }
   }
   return initial_sel_names;
 }
