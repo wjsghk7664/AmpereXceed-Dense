@@ -5803,8 +5803,15 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("storageQuotaExceeded") != std::string::npos &&
                        html.find("function isChatRecordKey(") != std::string::npos &&
                        html.find("const FB_CHAT_PREFIX = \"axd_fb_\"") != std::string::npos &&
+                       html.find("const FB_IMG_PREFIX = \"axd_img_\"") != std::string::npos &&
+                       html.find("const FB_DEL_PREFIX = \"axd_del_\"") != std::string::npos &&
                        html.find("function isFallbackChatKey(") != std::string::npos &&
                        html.find("function getChatSubmitEpoch(") != std::string::npos &&
+                       html.find("_globalSubmitEpochSeq") != std::string::npos &&
+                       html.find("function externalizeChatImages(") != std::string::npos &&
+                       html.find("function dedupeConcurrentReplacements(") != std::string::npos &&
+                       html.find("function chatContentSig(") != std::string::npos &&
+                       html.find("replacesMsgId") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
