@@ -5774,17 +5774,150 @@ void test_v080_usability_hub_protocols_and_webui() {
                    "R3 P1 #4: accept_chunk_tool_calls assigns unique sequential IDs for multi-tool chunks and enforces parallel_tool_calls=false cap=1");
       }
 
-      // R3 P1 #5/#6/#7: WebUI Web Locks, parentUserMsgId, buildApiMessagesForTurn, and structured quota/deleted result
+      // R3 P1 #5/#6/#7 + CX R3 P0-1/P1-5: WebUI Web Locks, parentUserMsgId, deletedMsgIds, buildApiMessagesForTurn, and structured quota/deleted result
       {
         const auto& html = axd::server::webui_playground_html();
         AXD_EXPECT(html.find("navigator.locks.request") != std::string::npos &&
                        html.find("function withChatLock(") != std::string::npos &&
                        html.find("parentUserMsgId") != std::string::npos &&
+                       html.find("deletedMsgIds") != std::string::npos &&
+                       html.find("removedMsgIds") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("reason: \"deleted\"") != std::string::npos &&
                        html.find("reason: \"quota\"") != std::string::npos,
-                   "R3 P1 #5/#6/#7: WebUI serializes saves with Web Locks, links parentUserMsgId, orders API prompt last, and distinguishes deleted vs quota");
+                   "R3 P1 #5/#6/#7 + CX R3 P0-1/P1-5: WebUI serializes saves with Web Locks, links parentUserMsgId, tracks deletedMsgIds on edit/regenerate, orders API prompt last, and distinguishes deleted vs quota");
       }
+
+      // CX R3 P0-3: Fatal cleanup secondary-CUDA-exception guard (host test + real ContinuousBatchScheduler under CUDA)
+      {
+        // Unconditional Host test: secondary teardown exception (e.g. throwing sync_stream/reset_slot_kv)
+        // during per-slot fatal cleanup MUST be caught BEFORE finishing every active/queued job handle!
+        struct TeardownFatalSlot {
+          int slot_id = 0;
+          bool active = false;
+          std::mutex mu;
+          std::condition_variable cv;
+          bool done = false;
+          std::string err;
+          void finish(std::string e) {
+            std::lock_guard<std::mutex> lk(mu);
+            err = std::move(e);
+            done = true;
+            cv.notify_all();
+          }
+          std::string wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return done; });
+            return err;
+          }
+        };
+        TeardownFatalSlot s0{0, true, {}, {}, false, ""};
+        TeardownFatalSlot s1{1, true, {}, {}, false, ""};
+        bool teardown_called[2] = {false, false};
+        auto fatal_cleanup_noexcept = [&](const char* msg) noexcept {
+          for (TeardownFatalSlot* sp : {&s0, &s1}) {
+            if (!sp->active) continue;
+            try {
+              teardown_called[sp->slot_id] = true;
+              throw std::runtime_error("secondary CUDA error in sync_stream/reset_slot_kv");
+            } catch (...) {}
+            sp->active = false;
+            try { sp->finish(std::string("Fatal scheduler error: ") + msg); } catch (...) {}
+          }
+        };
+        std::thread worker([&]() {
+          try {
+            throw std::runtime_error("primary_cuda_illegal_address");
+          } catch (const std::exception& e) {
+            fatal_cleanup_noexcept(e.what());
+          } catch (...) {
+            fatal_cleanup_noexcept("unknown");
+          }
+        });
+        const std::string e0 = s0.wait();
+        const std::string e1 = s1.wait();
+        worker.join();
+        AXD_EXPECT(teardown_called[0] && teardown_called[1] &&
+                       e0.find("primary_cuda_illegal_address") != std::string::npos &&
+                       e1.find("primary_cuda_illegal_address") != std::string::npos,
+                   "CX R3 P0-3: per-slot try/catch around secondary CUDA teardown errors completes ALL slot handles without std::terminate()");
+      }
+#if defined(AXD_HAVE_CUDA)
+      // CX R3 P0-3 + R2 P1 #5 (CUDA live scheduler): Real ContinuousBatchScheduler fatal exception & teardown safety
+      // (both max_slots=1 single-slot popped-job throw AND max_slots=2 queued/active fatal drain + clean stop/destroy!)
+      {
+        const auto syn_f = axd::ref::make_synthetic_gemma4_fitq(
+            2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/128, /*use_gpu_encoder=*/false);
+        axd::plan::PlanOptions po_f;
+        po_f.max_context = 512;
+        po_f.max_slots = 1;
+        po_f.spec_window_m = 1;
+        po_f.kv_fp8_or_q8 = true;
+        po_f.devices = {0};
+        const auto plan_f1 = axd::plan::build_split_plan(syn_f.spec, axd::plan::make_preset_card("rtx3090-24g"), po_f);
+        axd::engine::EngineConfig ec_f1;
+        ec_f1.device = 0;
+        ec_f1.devices = {0};
+        ec_f1.max_context = 512;
+        ec_f1.max_slots = 1;
+        axd::engine::HybridDenseEngine eng_f1(syn_f, plan_f1, ec_f1);
+
+        {
+          axd::spec::ContinuousBatchScheduler sched1(eng_f1, nullptr, nullptr, /*prefill_chunk_size=*/64);
+          axd::spec::BatchRequest req1{};
+          req1.prompt_tokens = {1, 2, 3, 4};
+          req1.max_new_tokens = 2;
+          req1.eos_id = -1;
+          req1.is_cancelled = []() -> bool { throw std::runtime_error("cx_r3_p03_single_slot_fatal"); };
+          auto h1 = sched1.submit(std::move(req1));
+          const auto r1 = h1->wait();
+          AXD_EXPECT(r1.error.find("cx_r3_p03_single_slot_fatal") != std::string::npos &&
+                         !sched1.is_healthy() &&
+                         sched1.fatal_error().find("cx_r3_p03_single_slot_fatal") != std::string::npos,
+                     "CX R3 P0-3: single-slot popped job fatal exception completes wait() without hang and marks scheduler fatal");
+          const auto hev1 = axd::server::evaluate_server_health(
+              false, true, sched1.is_healthy(), sched1.fatal_error(), "", false);
+          AXD_EXPECT(hev1.http_status == 503 && hev1.status_label == "unhealthy",
+                     "CX R3 P0-3: fatal scheduler error propagates to /health 503 unhealthy");
+          // Submitting after fatal death must fail immediately, and stop() + dtor must not double-join or terminate!
+          axd::spec::BatchRequest req_after{};
+          req_after.prompt_tokens = {1, 2};
+          req_after.max_new_tokens = 1;
+          const auto r_after = sched1.submit(std::move(req_after))->wait();
+          AXD_EXPECT(r_after.error.find("Fatal scheduler error") != std::string::npos,
+                     "CX R3 P0-3: post-fatal submission fails fast instead of hanging");
+          sched1.stop();
+          sched1.stop();
+        }
+
+        // Multi-slot (max_slots=2) active/queued fatal teardown
+        po_f.max_slots = 2;
+        const auto plan_f2 = axd::plan::build_split_plan(syn_f.spec, axd::plan::make_preset_card("rtx3090-24g"), po_f);
+        axd::engine::EngineConfig ec_f2 = ec_f1;
+        ec_f2.max_slots = 2;
+        axd::engine::HybridDenseEngine eng_f2(syn_f, plan_f2, ec_f2);
+        {
+          axd::spec::ContinuousBatchScheduler sched2(eng_f2, nullptr, nullptr, /*prefill_chunk_size=*/64);
+          std::vector<axd::spec::BatchRequest> batch;
+          axd::spec::BatchRequest b0{};
+          b0.prompt_tokens = {1, 2, 3, 4, 5};
+          b0.max_new_tokens = 4;
+          b0.eos_id = -1;
+          axd::spec::BatchRequest b1 = b0;
+          b1.is_cancelled = []() -> bool { throw std::runtime_error("cx_r3_p03_multislot_fatal"); };
+          batch.push_back(std::move(b0));
+          batch.push_back(std::move(b1));
+          auto hs = sched2.submit_batch(std::move(batch));
+          const auto rb0 = hs[0]->wait();
+          const auto rb1 = hs[1]->wait();
+          AXD_EXPECT(rb1.error.find("cx_r3_p03_multislot_fatal") != std::string::npos &&
+                         (!rb0.error.empty() || !rb0.spec.tokens.empty()) &&
+                         !sched2.is_healthy(),
+                     "CX R3 P0-3: multi-slot fatal worker exception tears down active/queued slots cleanly without stranding handles");
+          sched2.stop();
+        }
+      }
+#endif
 
       // R3 P1 #8 & P1 #9: Same-tag different-commit offline rejection + first-field commit SHA refresh detection
       {

@@ -408,65 +408,115 @@ std::string ContinuousBatchScheduler::fatal_error() const {
   return fatal_error_msg_;
 }
 
-void ContinuousBatchScheduler::handle_fatal_exception(const std::string& msg) {
-  std::fprintf(stderr, "[SCHEDULER] FATAL worker exception: %s\n", msg.c_str());
-  std::fflush(stderr);
-  {
-    std::lock_guard<std::mutex> lk(snap_mu_);
-    if (fatal_error_msg_.empty()) fatal_error_msg_ = msg;
-    metrics_.active_slots = 0;
-    metrics_.prefilling_slots = 0;
-    metrics_.decoding_slots = 0;
-    for (auto& ss : cached_slots_) {
-      ss.active = false;
-      ss.state = "error";
-    }
-  }
+void ContinuousBatchScheduler::handle_fatal_exception(const char* msg) noexcept {
+  // CX R3 P0-3: Set fatal_error_ FIRST (noexcept) and wrap EVERY cleanup/teardown operation
+  // in try/catch so a secondary CUDA error (e.g. sync_stream() or reset_slot_kv()) or allocation
+  // failure can NEVER escape worker_loop() into std::terminate()!
   fatal_error_.store(true, std::memory_order_release);
+  const char* safe_msg = (msg && msg[0] != '\0') ? msg : "Unknown fatal exception";
+  std::fprintf(stderr, "[SCHEDULER] FATAL worker exception: %s\n", safe_msg);
+  std::fflush(stderr);
 
-  const std::string err_txt = "Fatal scheduler error: " + msg;
+  std::string err_txt;
+  try {
+    {
+      std::lock_guard<std::mutex> lk(snap_mu_);
+      if (fatal_error_msg_.empty()) fatal_error_msg_ = safe_msg;
+      metrics_.active_slots = 0;
+      metrics_.prefilling_slots = 0;
+      metrics_.decoding_slots = 0;
+      for (auto& ss : cached_slots_) {
+        ss.active = false;
+        ss.state = "error";
+      }
+    }
+    err_txt = std::string("Fatal scheduler error: ") + safe_msg;
+  } catch (...) {}
+
   // P1 #5: Fail any job/embedding already popped from queues (e.g. single-slot fast path, pre-admission,
   // or pre-embedding check) so NO caller handle can ever hang permanently in `wait()`!
   if (popped_job_handle_) {
-    BatchJobResult r;
-    r.error = err_txt;
-    popped_job_handle_->finish(std::move(r));
-    popped_job_handle_.reset();
+    auto h = std::move(popped_job_handle_);
+    try {
+      BatchJobResult r;
+      r.error = err_txt.empty() ? std::string("Fatal scheduler error") : err_txt;
+      h->finish(std::move(r));
+    } catch (...) {}
   }
   if (popped_emb_handle_) {
-    EmbeddingResult r;
-    r.error = err_txt;
-    popped_emb_handle_->finish(std::move(r));
-    popped_emb_handle_.reset();
+    auto h = std::move(popped_emb_handle_);
+    try {
+      EmbeddingResult r;
+      r.error = err_txt.empty() ? std::string("Fatal scheduler error") : err_txt;
+      h->finish(std::move(r));
+    } catch (...) {}
   }
-  // Fail all active slots without invoking potentially-corrupted GPU state.
+
+  // CX R3 P0-3: Tear down each active slot with per-slot try/catch BEFORE completing its job handle
+  // so a secondary CUDA/GPU error on sync_stream() or slot KV cleanup can NEVER strand any handle
+  // or escape into std::terminate()!
   for (auto& s : slots_) {
-    if (s.phase != SlotPhase::Idle && s.handle) {
-      s.res.error = err_txt;
-      s.handle->finish(std::move(s.res));
-      s.handle.reset();
-      s.phase = SlotPhase::Idle;
+    if (s.phase == SlotPhase::Idle && !s.handle) continue;
+    const int sid = s.slot_id;
+    try {
+      if (target_.uses_paged_kv()) {
+        target_.release_slot_kv(sid);
+      } else {
+        ensure_dflash_ingest_synced();
+        target_.reset_slot_kv(sid);
+        if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
+      }
+    } catch (...) {
+      dflash_ingest_pending_ = false;
+    }
+    try {
+      if (sid >= 0 && static_cast<size_t>(sid) < slot_last_tokens_.size()) {
+        slot_last_tokens_[static_cast<size_t>(sid)].clear();
+      }
+      if (sid >= 0 && static_cast<size_t>(sid) < slot_last_had_mm_.size()) {
+        slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+      }
+    } catch (...) {}
+    auto h = std::move(s.handle);
+    auto res = std::move(s.res);
+    s = ActiveSlot{};
+    s.slot_id = sid;
+    s.phase = SlotPhase::Idle;
+    if (h) {
+      try {
+        res.error = err_txt.empty() ? std::string("Fatal scheduler error") : err_txt;
+        h->finish(std::move(res));
+      } catch (...) {}
     }
   }
 
   std::deque<PendingJob> rem_jobs;
   std::deque<PendingEmbedding> rem_embs;
-  {
-    std::lock_guard<std::mutex> lk(q_mu_);
-    stop_ = true;
-    rem_jobs.swap(pending_jobs_);
-    rem_embs.swap(pending_embeddings_);
-  }
-  q_cv_.notify_all();
+  try {
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      stop_ = true;
+      rem_jobs.swap(pending_jobs_);
+      rem_embs.swap(pending_embeddings_);
+    }
+    q_cv_.notify_all();
+  } catch (...) {}
+
   for (auto& j : rem_jobs) {
-    BatchJobResult r;
-    r.error = err_txt;
-    j.handle->finish(std::move(r));
+    if (!j.handle) continue;
+    try {
+      BatchJobResult r;
+      r.error = err_txt.empty() ? std::string("Fatal scheduler error") : err_txt;
+      j.handle->finish(std::move(r));
+    } catch (...) {}
   }
   for (auto& e : rem_embs) {
-    EmbeddingResult r;
-    r.error = err_txt;
-    e.handle->finish(std::move(r));
+    if (!e.handle) continue;
+    try {
+      EmbeddingResult r;
+      r.error = err_txt.empty() ? std::string("Fatal scheduler error") : err_txt;
+      e.handle->finish(std::move(r));
+    } catch (...) {}
   }
 }
 
@@ -817,7 +867,9 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     metrics_.requests_failed += 1;
   }
 
-  publish_snapshots();
+  try {
+    publish_snapshots();
+  } catch (...) {}
   job.handle->finish(std::move(out));
 }
 
@@ -1954,12 +2006,25 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
   }
 
   // Release paged KV active references (blocks stay sealed in LRU Radix Prefix Cache!)
-  if (target_.uses_paged_kv()) {
-    target_.release_slot_kv(sid);
-  } else if (!error_msg.empty()) {
-    ensure_dflash_ingest_synced();
-    target_.reset_slot_kv(sid);
-    if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
+  // CX R3 P0-3: Wrap GPU/KV teardown (`sync_stream()`, `release_slot_kv()`, `reset_slot_kv()`) in
+  // per-slot try/catch BEFORE completing `handle->finish(...)` so a secondary CUDA error during
+  // error cleanup can NEVER strand any job handle or escape `worker_loop()` into `std::terminate()`!
+  try {
+    if (target_.uses_paged_kv()) {
+      target_.release_slot_kv(sid);
+    } else if (!error_msg.empty()) {
+      ensure_dflash_ingest_synced();
+      target_.reset_slot_kv(sid);
+      if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
+    }
+  } catch (const std::exception& te) {
+    dflash_ingest_pending_ = false;
+    std::fprintf(stderr, "[SCHEDULER] warning: slot %d teardown failed: %s\n", sid, te.what());
+    std::fflush(stderr);
+  } catch (...) {
+    dflash_ingest_pending_ = false;
+    std::fprintf(stderr, "[SCHEDULER] warning: slot %d teardown failed with unknown exception\n", sid);
+    std::fflush(stderr);
   }
 
   {

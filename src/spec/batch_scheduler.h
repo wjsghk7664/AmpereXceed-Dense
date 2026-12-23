@@ -228,7 +228,7 @@ class ContinuousBatchScheduler {
   };
 
   void worker_loop();
-  void handle_fatal_exception(const std::string& msg);
+  void handle_fatal_exception(const char* msg) noexcept;
   void run_single_slot_fast(PendingJob& job);
   void admit_pending_jobs(bool hold_slot0_for_embedding);
   void process_embeddings_if_ready();

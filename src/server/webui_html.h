@@ -241,7 +241,7 @@ function ensureMsgIds(chat){
   }
 }
 function makeEmptyChat(){
-  return { id: newChatId(), title: "", messages: [], rev: 0, baseRev: 0, updatedAt: Date.now(), persisted: false };
+  return { id: newChatId(), title: "", messages: [], deletedMsgIds: [], rev: 0, baseRev: 0, updatedAt: Date.now(), persisted: false };
 }
 function readChatIndex(){
   try {
@@ -262,10 +262,14 @@ function normalizeChatObject(item, fallbackId){
   if (!item || typeof item !== "object" || !Array.isArray(item.messages)) return null;
   const cid = (typeof item.id === "string" && item.id) ? item.id : (fallbackId || newChatId());
   const rev = (typeof item.rev === "number") ? item.rev : 1;
+  const delIds = Array.isArray(item.deletedMsgIds)
+      ? item.deletedMsgIds.filter(x => typeof x === "string" && x)
+      : [];
   const c = {
     id: cid,
     title: item.title || "",
     messages: item.messages.map(m => Object.assign({}, m)),
+    deletedMsgIds: delIds,
     rev,
     baseRev: rev,
     updatedAt: (typeof item.updatedAt === "number") ? item.updatedAt : 0,
@@ -296,8 +300,9 @@ function readLegacyChatsArray(){
   } catch {}
   return [];
 }
-// P1 #8: Atomic all-or-nothing legacy migration with explicit `CHAT_MIGRATED_KEY` completion marker.
-// On `QuotaExceededError`, rolls back partial v2 keys and keeps legacy `axd_chats` 100% readable!
+// P1 #8 + CX R3 P0-1: Atomic all-or-nothing legacy migration with explicit `CHAT_MIGRATED_KEY` completion marker.
+// NEVER overwrites or merges legacy `axd_chats` over an already-existing v2 per-chat key and NEVER uses text length
+// for recency. On `QuotaExceededError`, rolls back only newly written v2 keys and keeps legacy `axd_chats` 100% readable!
 function migrateLegacyChats(){
   if (localStorage.getItem(CHAT_MIGRATED_KEY) === "1") return true;
   const legacyRaw = localStorage.getItem("axd_chats");
@@ -404,12 +409,22 @@ function withChatLock(chatId, fn){
   _chatLockQueues.set(lockName, next.catch(() => {}));
   return next;
 }
-// P1 #6: Parent-linked conflict-free message merge:
-// 1) Stale assistant replies whose `parentUserMsgId` was deleted/edited away in another tab are DROPPED.
-// 2) Concurrent new user prompts append at the end (never wedged before another tab's newer prompt).
-// 3) Valid assistant replies insert immediately after their `parentUserMsgId`.
-function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds){
-  const merged = remoteMsgs.map(m => Object.assign({}, m));
+// P1 #6 + CX R3 P1-5: Parent-linked & tombstone-aware conflict-free message merge:
+// 1) Any message whose `id` or `parentUserMsgId` is in `deletedIds` (removed by Edit/Regenerate) is DROPPED.
+// 2) Stale assistant replies whose `parentUserMsgId` was deleted/edited away in another tab are DROPPED.
+// 3) Concurrent new user prompts append at the end (never wedged before another tab's newer prompt).
+// 4) Valid assistant replies insert immediately after their `parentUserMsgId`.
+function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds, deletedIds){
+  const delSet = deletedIds instanceof Set
+      ? deletedIds
+      : new Set(Array.isArray(deletedIds) ? deletedIds : []);
+  const merged = [];
+  for (const rm of remoteMsgs) {
+    if (!rm || typeof rm !== "object") continue;
+    if (delSet.has(rm.id)) continue;
+    if (rm.role === "assistant" && rm.parentUserMsgId && delSet.has(rm.parentUserMsgId)) continue;
+    merged.push(Object.assign({}, rm));
+  }
   const rebuildIndex = () => {
     const map = new Map();
     for (let k = 0; k < merged.length; k++) map.set(merged[k].id, k);
@@ -421,6 +436,8 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds){
     const lm = localMsgs[i];
     if (!lm || typeof lm !== "object") continue;
     const mid = lm.id;
+    if (delSet.has(mid)) continue;
+    if (lm.role === "assistant" && lm.parentUserMsgId && delSet.has(lm.parentUserMsgId)) continue;
     if (byId.has(mid)) {
       if (hasTouched && touchedIds.has(mid)) {
         merged[byId.get(mid)] = Object.assign({}, lm);
@@ -458,7 +475,8 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds){
   }
   return merged;
 }
-// P1-15 + P1 #5/#6/#7: Per-chat storage write with tombstone guard, parent-linked merge, and structured result:
+// P1-15 + P1 #5/#6/#7 + CX R3 P1-5: Per-chat storage write with tombstone guard, `deletedMsgIds`,
+// parent-linked merge, and structured result:
 // Returns `{ ok: true }`, `{ ok: false, reason: "deleted" }`, or `{ ok: false, reason: "quota" }`.
 // Commits `persisted=true`, `rev`, and `baseRev` ONLY AFTER `localStorage.setItem` succeeds!
 function saveChat(chat, optsOrMove = false){
@@ -470,6 +488,7 @@ function saveChat(chat, optsOrMove = false){
   const allowCreate = Boolean(opts.allowCreate);
   const replaceMessages = Boolean(opts.replaceMessages);
   const touchedIds = opts.touchedMsgIds instanceof Set ? opts.touchedMsgIds : null;
+  const removedMsgIds = Array.isArray(opts.removedMsgIds) ? opts.removedMsgIds : [];
   ensureMsgIds(chat);
   let wroteItemKey = false;
   let prevItemRaw = null;
@@ -485,13 +504,38 @@ function saveChat(chat, optsOrMove = false){
         : ((typeof chat.baseRev === "number") ? chat.baseRev : (chat.rev || 0));
     let candidateMsgs = chat.messages.map(m => Object.assign({}, m));
     let candidateTitle = chat.title;
+    const candidateDeletedSet = new Set();
+    if (existing && Array.isArray(existing.deletedMsgIds)) {
+      for (const did of existing.deletedMsgIds) candidateDeletedSet.add(did);
+    }
+    if (Array.isArray(chat.deletedMsgIds)) {
+      for (const did of chat.deletedMsgIds) candidateDeletedSet.add(did);
+    }
+    for (const did of removedMsgIds) {
+      if (typeof did === "string" && did) candidateDeletedSet.add(did);
+    }
+    if (replaceMessages && existing && Array.isArray(existing.messages)) {
+      const keptIds = new Set(candidateMsgs.map(m => m && m.id).filter(Boolean));
+      for (const em of existing.messages) {
+        if (em && em.id && !keptIds.has(em.id)) candidateDeletedSet.add(em.id);
+      }
+    }
     if (!replaceMessages && existing && (existing.rev || 0) > baseRev) {
-      candidateMsgs = mergeConcurrentMessages(existing.messages, candidateMsgs, touchedIds);
+      candidateMsgs = mergeConcurrentMessages(existing.messages, candidateMsgs, touchedIds, candidateDeletedSet);
       if (!candidateTitle && existing.title) candidateTitle = existing.title;
+    } else if (candidateDeletedSet.size > 0) {
+      candidateMsgs = candidateMsgs.filter(m =>
+        m && !candidateDeletedSet.has(m.id) &&
+        !(m.role === "assistant" && m.parentUserMsgId && candidateDeletedSet.has(m.parentUserMsgId)));
+    }
+    let candidateDeletedList = Array.from(candidateDeletedSet);
+    if (candidateDeletedList.length > 512) {
+      candidateDeletedList = candidateDeletedList.slice(candidateDeletedList.length - 512);
     }
     const candidateRev = Math.max(chat.rev || 0, existing ? (existing.rev || 0) : 0) + 1;
     const candidateUpdatedAt = Date.now();
     const toStore = { id: chat.id, title: candidateTitle, messages: candidateMsgs, rev: candidateRev, updatedAt: candidateUpdatedAt };
+    if (candidateDeletedList.length > 0) toStore.deletedMsgIds = candidateDeletedList;
     prevItemRaw = localStorage.getItem(itemKey);
     localStorage.setItem(itemKey, JSON.stringify(toStore));
     wroteItemKey = true;
@@ -504,6 +548,7 @@ function saveChat(chat, optsOrMove = false){
     writeChatIndex(idx);
     // Commit in-memory persistence metadata ONLY AFTER both storage writes succeed!
     chat.messages = candidateMsgs;
+    chat.deletedMsgIds = candidateDeletedList;
     chat.title = candidateTitle;
     chat.rev = candidateRev;
     chat.baseRev = candidateRev;
@@ -554,11 +599,17 @@ function syncChatsFromStorage(){
     const rc = remoteMap.get(id);
     const lc = localMap.get(id);
     if (rc && lc) {
-      // Keep actively streaming local chat in-place; otherwise pick highest rev / updatedAt.
+      // CX R3 P1-5: Unmodified tab syncs by REPLACING with the newer remote record (never unioning stale
+      // local messages back over remote edits/regenerations); only keep an actively streaming local chat in-place.
       if (abortCtrl && id === activeChatId) {
         merged.push(lc);
       } else if ((rc.rev || 0) > (lc.rev || 0) ||
                  ((rc.rev || 0) === (lc.rev || 0) && (rc.updatedAt || 0) > (lc.updatedAt || 0))) {
+        if (editingState && editingState.chatId === id &&
+            (editingState.index >= rc.messages.length ||
+             (editingState.msgId && !rc.messages.some(m => m && m.id === editingState.msgId)))) {
+          clearEditMode(true);
+        }
         merged.push(rc);
       } else {
         merged.push(lc);
@@ -593,8 +644,8 @@ function clearEditMode(resetDraft = false){
     renderImageStrip();
   }
 }
-function showEditMode(chatId, idx){
-  editingState = { chatId, index: idx };
+function showEditMode(chatId, idx, msgId = null){
+  editingState = { chatId, index: idx, msgId };
   $("editBannerTxt").textContent = t("editingMsg");
   $("cancelEditBtn").textContent = t("cancelEdit");
   $("editBanner").style.display = "flex";
@@ -781,7 +832,7 @@ function buildMsgNode(msg, idx){
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      showEditMode(activeChat().id, idx);
+      showEditMode(activeChat().id, idx, msg.id || null);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -793,8 +844,22 @@ function buildMsgNode(msg, idx){
       if (abortCtrl) return;
       clearEditMode(false);
       const c = activeChat();
-      c.messages.pop();
-      await saveChatLocked(c, { replaceMessages: true, allowCreate: !c.persisted });
+      const preBaseRev = (typeof c.baseRev === "number") ? c.baseRev : (c.rev || 0);
+      const removed = c.messages.pop();
+      const removedIds = (removed && removed.id) ? [removed.id] : [];
+      if (removedIds.length) {
+        c.deletedMsgIds = Array.from(new Set([...(c.deletedMsgIds || []), ...removedIds]));
+      }
+      const saveRes = await saveChatLocked(c, {
+        replaceMessages: true,
+        allowCreate: !c.persisted,
+        baseRev: preBaseRev,
+        removedMsgIds: removedIds
+      });
+      if (!saveRes.ok && saveRes.reason === "deleted") {
+        syncChatsFromStorage();
+        return;
+      }
       renderChat();
       const lastU = [...c.messages].reverse().find(x => x.role === "user");
       runAssistantTurn(lastU ? lastU.id : null);
@@ -1011,13 +1076,18 @@ async function ensureModelLoaded(modelId){
   return true;
 }
 
-function buildApiMessagesForTurn(chatMsgs, targetUserId){
+function buildApiMessagesForTurn(chatMsgs, targetUserId, deletedMsgIds = null){
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
-  // P1 #6: Guarantee `targetUserId` (this tab's active prompt) is ALWAYS the final message sent to the API,
-  // even if another tab concurrently interleaved a prompt into the same chat!
-  let ordered = chatMsgs.slice();
+  // P1 #6 + CX R3 P1-5: Filter out any tombstoned `deletedMsgIds` AND guarantee `targetUserId`
+  // (this tab's active prompt) is ALWAYS the final message sent to the API!
+  const delSet = deletedMsgIds instanceof Set
+      ? deletedMsgIds
+      : new Set(Array.isArray(deletedMsgIds) ? deletedMsgIds : []);
+  let ordered = delSet.size > 0
+      ? chatMsgs.filter(m => m && !delSet.has(m.id) && !(m.role === "assistant" && m.parentUserMsgId && delSet.has(m.parentUserMsgId)))
+      : chatMsgs.slice();
   if (targetUserId) {
     const tIdx = ordered.findIndex(m => m && m.id === targetUserId);
     if (tIdx >= 0 && tIdx !== ordered.length - 1) {
@@ -1047,7 +1117,7 @@ async function runAssistantTurn(parentUserMsgId = null){
     const lastU = [...c.messages].reverse().find(m => m && m.role === "user");
     targetUserId = lastU ? lastU.id : null;
   }
-  const apiMessages = buildApiMessagesForTurn(c.messages, targetUserId);
+  const apiMessages = buildApiMessagesForTurn(c.messages, targetUserId, c.deletedMsgIds);
 
   const chosenModel = $("modelSelect").value || serverInfo.model || "default";
   const turnBaseRev = (typeof c.baseRev === "number") ? c.baseRev : (c.rev || 0);
@@ -1201,9 +1271,15 @@ async function runAssistantTurn(parentUserMsgId = null){
   const wasEdit = Boolean(editingState && editingState.chatId === c.id);
   const prevMsgs = c.messages.slice();
   const prevTitle = c.title;
+  const prevDeleted = Array.isArray(c.deletedMsgIds) ? c.deletedMsgIds.slice() : [];
   const draftImgs = pendingImages.slice();
+  let removedIds = [];
   if (wasEdit) {
+    removedIds = c.messages.slice(editingState.index).map(m => m && m.id).filter(Boolean);
     c.messages = c.messages.slice(0, editingState.index);
+    if (removedIds.length) {
+      c.deletedMsgIds = Array.from(new Set([...prevDeleted, ...removedIds]));
+    }
   }
   clearEditMode(false);
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
@@ -1214,11 +1290,13 @@ async function runAssistantTurn(parentUserMsgId = null){
     allowCreate: isNewUnsaved,
     replaceMessages: wasEdit,
     baseRev: preBaseRev,
-    touchedMsgIds: new Set([uMsg.id])
+    touchedMsgIds: new Set([uMsg.id]),
+    removedMsgIds: removedIds
   });
   if (!saveRes.ok && saveRes.reason === "deleted") {
     c.messages = prevMsgs;
     c.title = prevTitle;
+    c.deletedMsgIds = prevDeleted;
     syncChatsFromStorage();
     return;
   }
