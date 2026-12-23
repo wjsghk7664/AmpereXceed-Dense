@@ -860,6 +860,11 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
       metrics_.spec_rounds_total += out.spec.rounds;
       metrics_.spec_accepted_total += out.spec.total_accepted;
     }
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    out.error = e.what();
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    metrics_.requests_failed += 1;
   } catch (const std::exception& e) {
     slot_last_tokens_[0].clear();
     out.error = e.what();
@@ -909,6 +914,13 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       std::lock_guard<std::mutex> lk(snap_mu_);
       metrics_.embeddings_total += 1;
+    } catch (const vx::KvInvalidatedError& e) {
+      res.embedding.clear();
+      res.error = e.what();
+      handle_kv_invalidated(e.what());
+      emb.handle->finish(std::move(res));
+      popped_emb_handle_.reset();
+      return;
     } catch (const std::exception& e) {
       res.embedding.clear();
       res.error = e.what();
@@ -1071,6 +1083,10 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
       slot.committed_tokens.assign(slot.req.prompt_tokens.begin(),
                                    slot.req.prompt_tokens.begin() + shared);
       slot.phase = SlotPhase::Prefilling;
+    } catch (const vx::KvInvalidatedError& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what());
+      handle_kv_invalidated(e.what());
+      return;
     } catch (const std::exception& e) {
       finish_slot(slot, /*cancelled=*/false, e.what());
     }
@@ -1230,6 +1246,9 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
     slot.pending_root = first_tok;
     slot.gen_started = false;  // Stamp gen_t0 at first actual decode round (excludes queued prefill bursts)
     slot.phase = SlotPhase::Decoding;
+    return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
     return true;
   } catch (const std::exception& e) {
     finish_slot(slot, /*cancelled=*/false, e.what());
@@ -1408,6 +1427,9 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
       slot.gen_started = false;  // Stamp gen_t0 at first actual decode round (excludes subsequent prefill bursts)
       slot.phase = SlotPhase::Decoding;
     }
+    return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
     return true;
   } catch (const std::exception& e) {
     for (const auto& sl : slices) {
@@ -1978,6 +2000,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       metrics_.spec_accepted_total += step_accepted_total;
     }
     return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    return true;
   } catch (const std::exception& e) {
     for (int sid : dec_sids) {
       finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, e.what());
@@ -2044,6 +2069,35 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
   slot.phase = SlotPhase::Idle;
 
   if (handle) handle->finish(std::move(result));
+}
+
+void ContinuousBatchScheduler::handle_kv_invalidated(const std::string& error_msg) {
+  try {
+    ensure_dflash_ingest_synced();
+  } catch (...) {
+    dflash_ingest_pending_ = false;
+  }
+  for (int sid = 0; sid < max_slots_; ++sid) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (s.phase != SlotPhase::Idle) {
+      finish_slot(s, /*cancelled=*/false, error_msg);
+    }
+    slot_last_tokens_[static_cast<size_t>(sid)].clear();
+    slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+    if (dflash_drafter_) {
+      try {
+        dflash_drafter_->reset_slot_kv(sid);
+      } catch (...) {
+      }
+    }
+  }
+  if (companion_drafter_) {
+    try {
+      companion_drafter_->reset_kv();
+    } catch (...) {
+    }
+  }
+  publish_snapshots();
 }
 
 void ContinuousBatchScheduler::publish_snapshots() {

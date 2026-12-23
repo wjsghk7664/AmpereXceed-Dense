@@ -1831,7 +1831,6 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
                vx::platform::path_to_utf8(repo_dir));
     }
   }
-  if (requested_rev.empty()) return;
 
   std::vector<fs::path> required_files = bundle.shard_paths;
   if (required_files.empty() && !bundle.main_path.empty()) {
@@ -1841,8 +1840,9 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
     required_files.push_back(repo_dir / "tokenizer.json");
   }
 
-  // P1 #9: Also validate EVERY auto-selected companion model (drafter, mmproj) AND all of their split shards
-  // against `requested_rev` (or resolved commit SHA) so mixed-revision bundles are never returned offline!
+  // P1 #9 + R17 P1-3: Always validate intra-bundle commit consistency across main weights, FITQ `tokenizer.json`,
+  // and auto-selected companion models (drafter, mmproj + all split shards) — EVEN WHEN `requested_rev.empty()` —
+  // so pulling `@v1:Q4` then `@v2:Q8` can NEVER mix v1 weights with v2 `tokenizer.json` offline!
   std::vector<ScannedModelEntry> dir_entries;
   bool dir_scanned = false;
   auto append_companion_files = [&](const fs::path& primary, const std::vector<fs::path>& shards) {
@@ -1868,12 +1868,17 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
 
   std::set<std::string> seen_checked;
   std::string common_commit_sha;
+  std::string missing_prov_file;
   for (const auto& fp : required_files) {
     const std::string fp_key = vx::platform::path_to_utf8(fp);
     if (!seen_checked.insert(fp_key).second) continue;
     if (!fs::is_regular_file(fp, ec)) {
-      vx::fail("axd pull: offline cached file '{}' is missing for requested revision '@{}'",
-               vx::platform::path_to_utf8(fp), requested_rev);
+      if (!requested_rev.empty()) {
+        vx::fail("axd pull: offline cached file '{}' is missing for requested revision '@{}'",
+                 vx::platform::path_to_utf8(fp), requested_rev);
+      }
+      vx::fail("axd pull: offline cached file '{}' is missing in '{}'; re-pull to restore bundle",
+               vx::platform::path_to_utf8(fp), vx::platform::path_to_utf8(repo_dir));
     }
     const uint64_t fsz = fs::file_size(fp, ec);
     auto read_rev_file = [&](const char* suffix) -> std::string {
@@ -1889,24 +1894,45 @@ void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
     const std::string axd_tok = read_rev_file(".axd_rev");
     const std::string vx_tok = axd_tok.empty() ? read_rev_file(".vx_rev") : std::string();
     const std::string& tok = !axd_tok.empty() ? axd_tok : vx_tok;
-    if (!sidecar_matches_requested_rev(tok, fsz, requested_rev)) {
-      vx::fail("axd pull: offline cache in '{}' does not match requested revision '@{}' (file '{}' provenance mismatch or missing)",
-               vx::platform::path_to_utf8(repo_dir), requested_rev, vx::platform::path_to_utf8(fp.filename()));
-    }
-    // P1 #8: Verify EVERY required file in the bundle shares ONE single common commit SHA (so mutable tag
-    // `@main` from commit A main model + `@main` from commit B drafter can NEVER mix offline!).
     const std::string f_sha = extract_sidecar_commit_sha(tok, fsz);
-    if (f_sha.empty()) {
-      vx::fail("axd pull: offline cache file '{}' in '{}' lacks valid commit SHA provenance",
-               vx::platform::path_to_utf8(fp.filename()), vx::platform::path_to_utf8(repo_dir));
+
+    if (!requested_rev.empty()) {
+      if (!sidecar_matches_requested_rev(tok, fsz, requested_rev)) {
+        vx::fail("axd pull: offline cache in '{}' does not match requested revision '@{}' (file '{}' provenance mismatch or missing)",
+                 vx::platform::path_to_utf8(repo_dir), requested_rev, vx::platform::path_to_utf8(fp.filename()));
+      }
+      if (f_sha.empty()) {
+        vx::fail("axd pull: offline cache file '{}' in '{}' lacks valid commit SHA provenance",
+                 vx::platform::path_to_utf8(fp.filename()), vx::platform::path_to_utf8(repo_dir));
+      }
+    } else {
+      if (!tok.empty() && f_sha.empty()) {
+        vx::fail("axd pull: offline cache file '{}' in '{}' has stale or invalid provenance; re-pull to restore a consistent bundle",
+                 vx::platform::path_to_utf8(fp.filename()), vx::platform::path_to_utf8(repo_dir));
+      }
+      if (f_sha.empty()) {
+        if (missing_prov_file.empty()) missing_prov_file = vx::platform::path_to_utf8(fp.filename());
+        continue;
+      }
     }
+
     if (common_commit_sha.empty()) {
       common_commit_sha = f_sha;
     } else if (f_sha != common_commit_sha) {
-      vx::fail("axd pull: offline cache in '{}' mixes files from different commits '{}' and '{}' for '@{}' (file '{}')",
-               vx::platform::path_to_utf8(repo_dir), common_commit_sha, f_sha, requested_rev,
+      if (!requested_rev.empty()) {
+        vx::fail("axd pull: offline cache in '{}' mixes files from different commits '{}' and '{}' for '@{}' (file '{}'); re-pull to restore a consistent bundle",
+                 vx::platform::path_to_utf8(repo_dir), common_commit_sha, f_sha, requested_rev,
+                 vx::platform::path_to_utf8(fp.filename()));
+      }
+      vx::fail("axd pull: offline cache in '{}' mixes files from different commits '{}' and '{}' (file '{}'); re-pull to restore a consistent bundle",
+               vx::platform::path_to_utf8(repo_dir), common_commit_sha, f_sha,
                vx::platform::path_to_utf8(fp.filename()));
     }
+  }
+
+  if (requested_rev.empty() && !common_commit_sha.empty() && !missing_prov_file.empty()) {
+    vx::fail("axd pull: offline cache file '{}' in '{}' is missing commit provenance while sibling bundle files are pinned to '{}'; re-pull to restore a consistent bundle",
+             missing_prov_file, vx::platform::path_to_utf8(repo_dir), common_commit_sha);
   }
 }
 
@@ -3354,6 +3380,23 @@ int parse_int_flag(std::string_view raw, std::string_view flag_name, int min_v, 
     vx::fail("{}: value {} out of range [{}, {}]", flag_name, v, min_v, max_v);
   }
   return static_cast<int>(v);
+}
+
+std::vector<int> parse_int_csv_flag(std::string_view csv, std::string_view flag_name, int min_v, int max_v) {
+  std::vector<int> out;
+  size_t pos = 0;
+  while (pos <= csv.size()) {
+    const size_t comma = csv.find(',', pos);
+    std::string_view tok = (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+    while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+    if (tok.empty()) vx::fail("{}: empty item in '{}'", flag_name, csv);
+    out.push_back(parse_int_flag(tok, flag_name, min_v, max_v));
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  if (out.empty()) vx::fail("{}: expected at least 1 integer value", flag_name);
+  return out;
 }
 
 float parse_float_flag(std::string_view raw, std::string_view flag_name, float min_v, float max_v) {

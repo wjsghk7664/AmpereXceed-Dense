@@ -327,6 +327,7 @@ class HybridDenseEngine {
   HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
                     const plan::SplitPlan& split_plan,
                     const EngineConfig& cfg = {});
+  explicit HybridDenseEngine(std::unique_ptr<EngineBackend> backend);
   ~HybridDenseEngine();
   HybridDenseEngine(const HybridDenseEngine&) = delete;
   HybridDenseEngine& operator=(const HybridDenseEngine&) = delete;

@@ -112,6 +112,12 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
                                    const std::vector<double>& solo_h2d_gbs);
 // True iff devs.size() >= 2 and every unordered pair has active direct NVLink + bidirectional native atomic P2P.
 bool all_pairs_nvlink(const std::vector<int>& devs);
+// True iff devs.size() >= 2 and every unordered pair reports bidirectional cudaDeviceCanAccessPeer.
+bool all_pairs_p2p(const std::vector<int>& devs);
+// Process-wide ref-counted directed CUDA Peer Access `(src_dev -> peer_dev)` acquisition/release.
+// Only calls `cudaDeviceDisablePeerAccess` when the last pool holder releases a pair enabled by this pool.
+bool acquire_peer_access(int src_dev, int peer_dev);
+void release_peer_access(int src_dev, int peer_dev) noexcept;
 std::string fingerprint(const Result& r);
 std::string to_json(const Result& r);
 bool from_json(std::string_view json, Result& out);

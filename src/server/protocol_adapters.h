@@ -20,7 +20,8 @@ namespace axd::server {
 // Canonical inference request produced by Anthropic, OpenAI Responses, and Ollama adapters.
 struct CanonicalChatInput {
   std::string requested_model;
-  std::vector<ChatMessage> messages;
+  std::vector<ChatMessage> messages;         // Effective prompt messages for this turn (includes per-request `instructions`)
+  std::vector<ChatMessage> stored_messages;  // Conversation history to persist for `previous_response_id` (excludes ephemeral `instructions`)
   std::vector<ToolDef> tools;
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
@@ -168,6 +169,11 @@ bool parse_openai_responses_request(const JsonValue& body,
                                     CanonicalChatInput& out,
                                     int& err_http_code,
                                     std::string& err_out);
+
+// Builds the conversation history stored in `ResponseStateStore` for `previous_response_id` chaining:
+// preserves explicit `system`/`developer` items from `input` while excluding ephemeral per-request `instructions`.
+std::vector<ChatMessage> build_responses_stored_conversation(const CanonicalChatInput& cin,
+                                                             const CanonicalChatOutcome& outcome);
 
 std::string format_openai_response_object(const CanonicalChatOutcome& o);
 

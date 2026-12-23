@@ -1462,7 +1462,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMallocHost(&h_slots_glob_pin_, slot_buf_cap * sizeof(int32_t)));
     AXD_F1_CK(cudaMallocHost(&h_tree_mask_pin_, bcap * sizeof(uint32_t)));
     AXD_F1_CK(cudaMallocHost(&h_step_meta_pin_, sizeof(Fitq1StepMeta)));
-    if (max_slots_ > 1) {
+    if (max_slots_ > 1 || !stage_.is_first || !stage_.is_last) {
       AXD_F1_CK(cudaMalloc(&d_batch_seqs_swa_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
       AXD_F1_CK(cudaMalloc(&d_batch_seqs_glob_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
       AXD_F1_CK(cudaMalloc(&d_tok_seq_id_, bcap * sizeof(int32_t)));
@@ -2968,7 +2968,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
     if (commits.empty()) return;
-    if (max_slots_ == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
+    if (stage_.is_first && stage_.is_last && max_slots_ == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
       commit_tree_path(commits[0].accepted_nodes);
       return;
     }

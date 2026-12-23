@@ -1662,7 +1662,7 @@ struct GgufEngineImpl {
       AXD_CU_CK(cudaMalloc(&d_vision_block_id, mb * sizeof(int32_t)));
       h_vision_block_id.resize(mb, -1);
     }
-    if (max_slots > 1) {
+    if (max_slots > 1 || !stage.is_first || !stage.is_last) {
       const size_t batch_tok_cap = static_cast<size_t>(std::max({kMaxSpecWindow, kMaxBatchTokens, max_batch}));
       AXD_CU_CK(cudaMalloc(&d_batch_seqs_swa, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
       AXD_CU_CK(cudaMalloc(&d_batch_seqs_glob, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
@@ -5425,7 +5425,7 @@ class GgufEngineBackend final : public EngineBackend {
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
     if (commits.empty()) return;
-    if (impl_->max_slots == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
+    if (impl_->stage.is_first && impl_->stage.is_last && impl_->max_slots == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
       commit_tree_path(commits[0].accepted_nodes);
       return;
     }
@@ -5974,6 +5974,11 @@ HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
   } else {
     backend_ = make_fitq1_engine_backend(weights, split_plan, cfg);
   }
+}
+
+HybridDenseEngine::HybridDenseEngine(std::unique_ptr<EngineBackend> backend) {
+  if (!backend) vx::fail("HybridDenseEngine: null backend");
+  backend_ = std::move(backend);
 }
 
 HybridDenseEngine::~HybridDenseEngine() = default;

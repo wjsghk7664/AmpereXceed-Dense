@@ -6205,7 +6205,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
 
   // Flush trailing decoders & parse non-Muse tool calls
   int total_completion_tokens = 0;
-  std::vector<std::string_view> finish_reasons(static_cast<size_t>(n_choices), "stop");
+  std::vector<std::string> finish_reasons(static_cast<size_t>(n_choices), "stop");
   for (int ci = 0; ci < n_choices; ++ci) {
     auto& cs = *choices[static_cast<size_t>(ci)];
     const auto& res = results[static_cast<size_t>(ci)].spec;
@@ -6741,7 +6741,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   if (client_disconnected.load()) return false;
 
   int total_completion_tokens = 0;
-  std::vector<std::string_view> finish_reasons(static_cast<size_t>(total_choices), "stop");
+  std::vector<std::string> finish_reasons(static_cast<size_t>(total_choices), "stop");
   for (int i = 0; i < total_choices; ++i) {
     auto& ctx = *ctxs[static_cast<size_t>(i)];
     const auto& res = results[static_cast<size_t>(i)].spec;
@@ -7393,13 +7393,7 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& rt,
       StoredResponseRecord rec;
       rec.response_id = outcome.id;
       rec.model = outcome.model;
-      rec.conversation = cin.messages;
-      ChatMessage am;
-      am.role = "assistant";
-      am.content = outcome.content;
-      am.reasoning_content = outcome.reasoning;
-      am.tool_calls = outcome.tool_calls;
-      rec.conversation.push_back(std::move(am));
+      rec.conversation = build_responses_stored_conversation(cin, outcome);
       rec.response_json = prebuilt_responses_json;
       response_store_->put(std::move(rec));
     }

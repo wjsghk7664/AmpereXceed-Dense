@@ -167,9 +167,9 @@ SidecarRefreshStatus refresh_cached_sidecars_under_lock(
     const std::function<void()>& before_lock_hook = {});
 
 // Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`
-// (or resolved commit SHA). When `requested_rev` is empty, validates FITQ tokenizer presence only.
-// When non-empty, requires every main weight shard, FITQ `tokenizer.json`, AND every auto-selected
-// companion (drafter & mmproj + their shards) to have a `.axd_rev` (or `.vx_rev`) sidecar matching `requested_rev`.
+// (or resolved commit SHA), and verifies intra-bundle commit consistency across main weights, FITQ
+// `tokenizer.json`, and auto-selected companions (drafter & mmproj + their shards) even when
+// `requested_rev` is empty (preventing offline mixing of `@v1` weights with `@v2` tokenizer/companions).
 void validate_offline_cached_revision(const std::filesystem::path& repo_dir,
                                       const DiscoveredBundle& bundle,
                                       std::string_view requested_rev);
@@ -203,7 +203,10 @@ void require_verifiable_pull_identity(std::string_view expected_sha_hex,
 std::unordered_map<std::string, std::string> load_axd_config_file(const std::filesystem::path& path);
 
 // Strict numeric CLI parsers that always name the offending flag on error.
+inline constexpr int kMaxBenchServeConcurrency = 4096;
+
 int parse_int_flag(std::string_view raw, std::string_view flag_name, int min_v, int max_v);
+std::vector<int> parse_int_csv_flag(std::string_view csv, std::string_view flag_name, int min_v, int max_v);
 float parse_float_flag(std::string_view raw, std::string_view flag_name, float min_v, float max_v);
 uint64_t parse_u64_flag(std::string_view raw, std::string_view flag_name, uint64_t min_v, uint64_t max_v);
 

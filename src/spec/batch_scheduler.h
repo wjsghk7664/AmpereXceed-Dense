@@ -238,6 +238,7 @@ class ContinuousBatchScheduler {
   void ensure_dflash_ingest_synced();
   void maybe_print_batch_profile();
   void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "");
+  void handle_kv_invalidated(const std::string& error_msg);
   void publish_snapshots();
 
   bool is_stop_token(const BatchRequest& req, int32_t tok) const;

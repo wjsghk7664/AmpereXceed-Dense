@@ -683,6 +683,7 @@ bool parse_openai_responses_request(const JsonValue& body,
     }
   }
 
+  std::vector<ChatMessage> base_conv;
   if (const auto* prev = body.find("previous_response_id"); prev && prev->is_string() && !prev->str.empty()) {
     StoredResponseRecord rec;
     if (!store.get(prev->str, rec)) {
@@ -691,18 +692,12 @@ bool parse_openai_responses_request(const JsonValue& body,
       return false;
     }
     out.previous_response_id = prev->str;
-    out.messages = rec.conversation;
+    base_conv = std::move(rec.conversation);
   }
 
+  std::string req_instructions;
   if (const auto* inst = body.find("instructions"); inst && inst->is_string() && !inst->str.empty()) {
-    if (!out.messages.empty() && out.messages.front().role == "system") {
-      out.messages.front().content = inst->str;
-    } else {
-      ChatMessage sm;
-      sm.role = "system";
-      sm.content = inst->str;
-      out.messages.insert(out.messages.begin(), std::move(sm));
-    }
+    req_instructions = inst->str;
   }
 
   if (const auto* tools = body.find("tools"); tools && tools->is_array()) {
@@ -747,46 +742,115 @@ bool parse_openai_responses_request(const JsonValue& body,
     err_out = "input is required";
     return false;
   }
+  auto extract_reasoning_item_text = [](const JsonValue& item) -> std::string {
+    std::string out_r;
+    auto append_part = [&](const std::string& s) {
+      if (s.empty()) return;
+      if (!out_r.empty()) out_r += "\n";
+      out_r += s;
+    };
+    auto scan_blocks = [&](const JsonValue* v) {
+      if (!v) return;
+      if (v->is_string()) {
+        append_part(v->str);
+      } else if (v->is_array()) {
+        for (const auto& b : v->arr) {
+          if (b.is_string()) {
+            append_part(b.str);
+          } else if (b.is_object()) {
+            if (const auto* tx = b.find("text"); tx && tx->is_string()) {
+              append_part(tx->str);
+            }
+          }
+        }
+      }
+    };
+    scan_blocks(item.find("summary"));
+    if (out_r.empty()) scan_blocks(item.find("content"));
+    if (out_r.empty()) {
+      if (const auto* tx = item.find("text"); tx && tx->is_string()) append_part(tx->str);
+    }
+    return out_r;
+  };
+  auto attach_reasoning = [](ChatMessage& am, std::string& pending) {
+    if (pending.empty()) return;
+    if (am.reasoning_content.empty()) {
+      am.reasoning_content = std::move(pending);
+    } else {
+      am.reasoning_content += "\n" + pending;
+    }
+    pending.clear();
+  };
+
   if (inp->is_string()) {
     ChatMessage um;
     um.role = "user";
     um.content = inp->str;
-    out.messages.push_back(std::move(um));
+    base_conv.push_back(std::move(um));
   } else if (inp->is_array()) {
+    std::string pending_reasoning;
+    auto flush_pending_reasoning_to_prev_assistant = [&]() {
+      if (pending_reasoning.empty()) return;
+      if (!base_conv.empty() && (base_conv.back().role == "assistant" || base_conv.back().role == "model")) {
+        attach_reasoning(base_conv.back(), pending_reasoning);
+      } else {
+        pending_reasoning.clear();
+      }
+    };
     for (const auto& item : inp->arr) {
       if (item.is_string()) {
+        flush_pending_reasoning_to_prev_assistant();
         ChatMessage um;
         um.role = "user";
         um.content = item.str;
-        out.messages.push_back(std::move(um));
+        base_conv.push_back(std::move(um));
         continue;
       }
       if (!item.is_object()) continue;
-      const std::string itype = item.find("type") ? item.find("type")->as_string() : "message";
-      if (itype == "function_call_output") {
+      const auto* tp_val = item.find("type");
+      const bool has_explicit_type = (tp_val && tp_val->is_string() && !tp_val->str.empty());
+      const std::string itype = has_explicit_type ? tp_val->str : "message";
+      if (itype == "reasoning") {
+        // R17 P1-5: Explicitly parse Responses API `type:"reasoning"` items (e.g. re-fed from prior `output`),
+        // attaching reasoning text to the corresponding assistant message and NEVER fabricating a bogus `user` turn!
+        const std::string rtxt = extract_reasoning_item_text(item);
+        if (!rtxt.empty()) {
+          if (!pending_reasoning.empty()) pending_reasoning += "\n";
+          pending_reasoning += rtxt;
+        }
+        continue;
+      } else if (itype == "function_call_output") {
+        flush_pending_reasoning_to_prev_assistant();
         ChatMessage tm;
         tm.role = "tool";
         tm.tool_call_id = item.find("call_id") ? item.find("call_id")->as_string() : "";
         tm.content = stringify_content_blocks(item.find("output"));
-        out.messages.push_back(std::move(tm));
+        base_conv.push_back(std::move(tm));
       } else if (itype == "function_call") {
         ToolCall fc;
         fc.id = item.find("call_id") ? item.find("call_id")->as_string()
                                      : (item.find("id") ? item.find("id")->as_string() : "");
         fc.name = item.find("name") ? item.find("name")->as_string() : "";
         fc.arguments = item.find("arguments") ? item.find("arguments")->as_string("{}") : "{}";
-        if (!out.messages.empty() && out.messages.back().role == "assistant") {
-          out.messages.back().tool_calls.push_back(std::move(fc));
+        if (!base_conv.empty() && base_conv.back().role == "assistant") {
+          attach_reasoning(base_conv.back(), pending_reasoning);
+          base_conv.back().tool_calls.push_back(std::move(fc));
         } else {
           ChatMessage am;
           am.role = "assistant";
+          attach_reasoning(am, pending_reasoning);
           am.tool_calls.push_back(std::move(fc));
-          out.messages.push_back(std::move(am));
+          base_conv.push_back(std::move(am));
         }
-      } else {
+      } else if (itype == "message" || item.find("role") != nullptr || item.find("content") != nullptr) {
         ChatMessage cm;
         cm.role = item.find("role") ? item.find("role")->as_string("user") : "user";
         if (cm.role == "developer") cm.role = "system";
+        if (cm.role == "assistant" || cm.role == "model") {
+          attach_reasoning(cm, pending_reasoning);
+        } else {
+          flush_pending_reasoning_to_prev_assistant();
+        }
         const auto* cnt = item.find("content");
         if (cnt && cnt->is_string()) {
           cm.content = cnt->str;
@@ -812,19 +876,43 @@ bool parse_openai_responses_request(const JsonValue& body,
             }
           }
         }
-        out.messages.push_back(std::move(cm));
+        base_conv.push_back(std::move(cm));
       }
+      // Any other non-message Responses item without role/content (e.g. item_reference) is skipped cleanly.
     }
+    flush_pending_reasoning_to_prev_assistant();
   } else {
     err_out = "input must be a string or an array of items";
     return false;
   }
 
-  if (out.messages.empty()) {
+  if (base_conv.empty()) {
     err_out = "input produced no messages";
     return false;
   }
+  // R17 P1-4: Keep per-request `instructions` strictly ephemeral to THIS turn's prompt (`out.messages`),
+  // while storing ONLY the underlying conversation (`out.stored_messages`) for `previous_response_id` chaining!
+  out.stored_messages = base_conv;
+  out.messages = std::move(base_conv);
+  if (!req_instructions.empty()) {
+    ChatMessage sm;
+    sm.role = "system";
+    sm.content = std::move(req_instructions);
+    out.messages.insert(out.messages.begin(), std::move(sm));
+  }
   return true;
+}
+
+std::vector<ChatMessage> build_responses_stored_conversation(const CanonicalChatInput& cin,
+                                                             const CanonicalChatOutcome& outcome) {
+  std::vector<ChatMessage> conv = !cin.stored_messages.empty() ? cin.stored_messages : cin.messages;
+  ChatMessage am;
+  am.role = "assistant";
+  am.content = outcome.content;
+  am.reasoning_content = outcome.reasoning;
+  am.tool_calls = outcome.tool_calls;
+  conv.push_back(std::move(am));
+  return conv;
 }
 
 std::string format_openai_response_object(const CanonicalChatOutcome& o) {

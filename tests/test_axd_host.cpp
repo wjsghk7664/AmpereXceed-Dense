@@ -44,6 +44,9 @@
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
 #include <cuda_runtime.h>
+#include <chrono>
+#include <thread>
+#include "engine/engine_backend.h"
 #include "engine/tp2_executor.h"
 #include "spec/batch_scheduler.h"
 #include "spec/dflash_drafter.h"
@@ -3397,10 +3400,16 @@ void test_v080_tp2_topology_and_hyper_policies() {
                    classify_topology(d_p2p) == TopologyClass::DualPcieP2P &&
                    d_p2p.supports_p2p_ll128() && !d_p2p.is_fast_p2p(),
                "2x RTX 3090 PCIe P2P classified as DualPcieP2P");
+    const auto cp_p2p_t1 = plan_dense_collective(d_p2p, 1, 6656, false, false, false);
+    AXD_EXPECT(cp_p2p_t1.path == CollectivePath::PcieP2pLl128 && cp_p2p_t1.use_direct_push && cp_p2p_t1.cta_cap == 1,
+               "PCIe P2P M=1 D=6656 (<=16K elems) dispatches Tier-1 1-CTA direct-push");
     const auto cp_p2p = plan_dense_collective(d_p2p, 16, 6656, false, false, false);
     AXD_EXPECT(cp_p2p.path == CollectivePath::PcieP2pLl128 && cp_p2p.use_low_precision_wire &&
-                   cp_p2p.use_direct_push && cp_p2p.cta_cap <= 16,
-               "PCIe P2P M=16 D=6656 dispatches PcieP2pLl128 with CTA cap <= 16");
+                   cp_p2p.use_direct_push && cp_p2p.cta_cap >= 2 && cp_p2p.cta_cap <= 16,
+               "PCIe P2P M=16 D=6656 dispatches Tier-2 bounded PcieP2pLl128 with CTA cap <= 16");
+    const auto cp_p2p_dma = plan_dense_collective(d_p2p, 32, 6656, false, false, false);
+    AXD_EXPECT(cp_p2p_dma.path == CollectivePath::BulkRowScaledF16 && cp_p2p_dma.use_direct_push,
+               "PCIe P2P M=32 D=6656 (>128K elems) switches to Tier-3 P2P Hardware DMA");
 
     vx::probe::PairTopologyInfo host_pair = p2p_pair;
     host_pair.p2p_supported = false;
@@ -3420,7 +3429,7 @@ void test_v080_tp2_topology_and_hyper_policies() {
 
     const auto cp_bulk = plan_dense_collective(d_p2p, 512, 6656, false, false, false);
     AXD_EXPECT(cp_bulk.path == CollectivePath::BulkRowScaledF16 && cp_bulk.use_direct_push,
-               "Prefill M=512 D=6656 (>2M elems) dispatches BulkRowScaledF16");
+               "Prefill M=512 D=6656 (>128K elems) dispatches Tier-3 Bulk P2P DMA");
 
     vx::probe::PairTopologyInfo nvl_pair = p2p_pair;
     nvl_pair.topo = vx::probe::PairTopo::NvLink;
@@ -3430,9 +3439,47 @@ void test_v080_tp2_topology_and_hyper_policies() {
     AXD_EXPECT(d_nvl.link_kind == CommLinkKind::NvLinkMesh && d_nvl.is_fast_p2p() &&
                    classify_topology(d_nvl) == TopologyClass::DualNvLink,
                "2x RTX 3090 NVLink classified as DualNvLink");
-    const auto cp_nvl = plan_dense_collective(d_nvl, 16, 6656, false, false, false);
-    AXD_EXPECT(cp_nvl.path == CollectivePath::NvLinkLl128Push && cp_nvl.use_direct_push,
-               "NVLink M=16 D=6656 dispatches NvLinkLl128Push");
+    const auto cp_nvl_t1 = plan_dense_collective(d_nvl, 1, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl_t1.path == CollectivePath::NvLinkLl128Push && cp_nvl_t1.use_direct_push && cp_nvl_t1.cta_cap == 1,
+               "NVLink M=1 D=6656 dispatches Tier-1 1-CTA direct-push");
+    const auto cp_nvl = plan_dense_collective(d_nvl, 64, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl.path == CollectivePath::NvLinkLl128Push && cp_nvl.use_direct_push && cp_nvl.cta_cap == 32,
+               "NVLink M=64 D=6656 (<=512K elems) dispatches Tier-2 bounded NvLinkLl128Push (32 CTAs)");
+    const auto cp_nvl_dma = plan_dense_collective(d_nvl, 128, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl_dma.path == CollectivePath::BulkRowScaledF16 && cp_nvl_dma.use_direct_push,
+               "NVLink M=128 D=6656 (>512K elems) switches to Tier-3 NVLink Hardware DMA");
+
+    // 1b) Process-wide PeerAccessLedger ref-counting (overlapping engines A/B + external pre-enabled + rollback)
+    {
+      PeerAccessLedger ledger;
+      int enable_calls = 0, disable_calls = 0;
+      auto en_ok = [&](int, int) { ++enable_calls; return PeerEnableOutcome::EnabledNow; };
+      auto dis_fn = [&](int, int) { ++disable_calls; };
+      AXD_EXPECT(ledger.acquire(0, 1, en_ok) && enable_calls == 1 && ledger.ref_count(0, 1) == 1,
+                 "Engine A acquires (0->1) peer access once");
+      AXD_EXPECT(ledger.acquire(0, 1, en_ok) && enable_calls == 1 && ledger.ref_count(0, 1) == 2,
+                 "Engine B reuses active (0->1) peer lease without duplicate enable");
+      ledger.release(0, 1, dis_fn);
+      AXD_EXPECT(disable_calls == 0 && ledger.ref_count(0, 1) == 1,
+                 "Destroying Engine A first MUST NOT disable peer access still held by Engine B");
+      ledger.release(0, 1, dis_fn);
+      AXD_EXPECT(disable_calls == 1 && ledger.ref_count(0, 1) == 0,
+                 "Destroying last Engine B cleanly disables pool-owned peer access");
+
+      // External pre-enabled peer access must NEVER be disabled by our pool
+      auto en_already = [&](int, int) { ++enable_calls; return PeerEnableOutcome::AlreadyEnabled; };
+      AXD_EXPECT(ledger.acquire(1, 0, en_already) && ledger.acquire(1, 0, en_ok) && ledger.ref_count(1, 0) == 2,
+                 "Externally enabled peer pair is ref-counted cleanly");
+      ledger.release(1, 0, dis_fn);
+      ledger.release(1, 0, dis_fn);
+      AXD_EXPECT(disable_calls == 1 && ledger.ref_count(1, 0) == 0,
+                 "Externally enabled peer pair is never disabled on final pool release");
+
+      // Failed acquire must leave ref_count == 0
+      auto en_fail = [&](int, int) { return PeerEnableOutcome::Failed; };
+      AXD_EXPECT(!ledger.acquire(0, 2, en_fail) && ledger.ref_count(0, 2) == 0,
+                 "Failed peer acquire leaves zero ref_count");
+    }
   }
 
   // 2) select_optimal_gpu_topology & build_split_plan TP=2 for Muse-Glimmer-30B on 2x RTX 3090
@@ -3457,6 +3504,22 @@ void test_v080_tp2_topology_and_hyper_policies() {
                "2x RTX 3090 FITQ1 Muse-Glimmer 32K + DFlash auto-selects Full-VRAM TP=2");
     const std::string fmt = axd::plan::format_split_plan(mspec, sp_tp2);
     AXD_EXPECT(fmt.find("TP=2") != std::string::npos, "format_split_plan reports TP=2 mode");
+
+    // Forced --tp-link host overrides physical NVLink/P2P flags in split plan cost model
+    {
+      auto po_nvl = po;
+      po_nvl.tp_nvlink = true;
+      po_nvl.tp_p2p = true;
+      po_nvl.tp_link_mode = axd::plan::TpLinkMode::Auto;
+      const auto sp_nvl = axd::plan::build_split_plan(mspec, hw3090, po_nvl);
+      auto po_force_host = po_nvl;
+      po_force_host.tp_link_mode = axd::plan::TpLinkMode::Host;
+      const auto sp_host = axd::plan::build_split_plan(mspec, hw3090, po_force_host);
+      AXD_EXPECT(sp_nvl.tp_nvlink && sp_nvl.tp_p2p && sp_nvl.tp_link_label == "NVLink-P2P" &&
+                     !sp_host.tp_nvlink && !sp_host.tp_p2p && sp_host.tp_link_label == "PCIe-Host-DMA" &&
+                     sp_host.est_ar_tok_s < sp_nvl.est_ar_tok_s,
+                 "Forced --tp-link host clears tp_nvlink/tp_p2p and reflects Host-DMA comm cost");
+    }
 
     std::vector<axd::plan::GpuCandidate> gpus = {
         {0, "RTX 3090", 8, 6, 82, 24ull << 30, 23000ull << 20, 850.0, false},
@@ -3684,7 +3747,239 @@ void test_v080_tp2_topology_and_hyper_policies() {
         }
         AXD_EXPECT(pp_dflash_rejected,
                    "DFlashDrafter rejects multi-GPU PipelineEngineBackend before accessing cross-GPU head/taps");
+
+        // 4d) PipelineEngineBackend with max_slots == 1 (axd run --parallel pp regression test):
+        // must allocate batch descriptors for multi-stage PP even when max_slots == 1, execute prefill +
+        // decode_one + evaluate_tree/commit_tree_path without segfault, and match single-GPU logits!
+        axd::plan::PlanOptions pp1_po = po;
+        pp1_po.max_slots = 1;
+        pp1_po.paged_kv_pool_tokens = 0;
+        pp1_po.devices = {0, 0};
+        pp1_po.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        const auto pp1_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), pp1_po);
+        axd::engine::EngineConfig pp1_ecfg = ecfg;
+        pp1_ecfg.max_slots = 1;
+        pp1_ecfg.paged_kv_pool_tokens = 0;
+        pp1_ecfg.devices = {0, 0};
+        pp1_ecfg.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        axd::engine::HybridDenseEngine pp1_eng(syn, pp1_sp, pp1_ecfg);
+
+        axd::plan::PlanOptions ref1_po = po;
+        ref1_po.max_slots = 1;
+        ref1_po.paged_kv_pool_tokens = 0;
+        const auto ref1_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), ref1_po);
+        axd::engine::EngineConfig ref1_ecfg = ecfg;
+        ref1_ecfg.max_slots = 1;
+        ref1_ecfg.paged_kv_pool_tokens = 0;
+        axd::engine::HybridDenseEngine ref1_eng(syn, ref1_sp, ref1_ecfg);
+
+        const std::vector<int32_t> p1_toks = {2, 5, 9, 14};
+        const int32_t pp1_p = pp1_eng.prefill(p1_toks, nullptr);
+        const int32_t ref1_p = ref1_eng.prefill(p1_toks, nullptr);
+        const int32_t pp1_d1 = pp1_eng.decode_one(pp1_p, nullptr, false);
+        const int32_t ref1_d1 = ref1_eng.decode_one(ref1_p, nullptr, false);
+        axd::engine::TreeWindow pp1_tw;
+        pp1_tw.tokens = {pp1_d1, 6, 7};
+        pp1_tw.parent = {0, 0, 1};
+        int32_t pp1_am[3] = {}, ref1_am[3] = {};
+        pp1_eng.evaluate_tree(pp1_tw, pp1_am, nullptr, nullptr, false);
+        ref1_eng.evaluate_tree(pp1_tw, ref1_am, nullptr, nullptr, false);
+        const int32_t pp1_acc[2] = {0, 1};
+        pp1_eng.commit_tree_path(pp1_acc);
+        ref1_eng.commit_tree_path(pp1_acc);
+        const int32_t pp1_d2 = pp1_eng.decode_one(8, nullptr, false);
+        const int32_t ref1_d2 = ref1_eng.decode_one(8, nullptr, false);
+        AXD_EXPECT(pp1_p == ref1_p && pp1_d1 == ref1_d1 && pp1_am[0] == ref1_am[0] &&
+                       pp1_am[1] == ref1_am[1] && pp1_d2 == ref1_d2 &&
+                       pp1_eng.seq_len() == 8 && ref1_eng.seq_len() == 8,
+                   "PipelineEngineBackend max_slots=1 prefill + decode_one + evaluate_tree/commit_tree_path matches 1-GPU ref");
       }
+    }
+
+    // 4e) ContinuousBatchScheduler KvInvalidatedError multi-slot consistency regression:
+    // When request B's prefill (or an embedding) hits a TP=2 collective watchdog timeout and wipes
+    // ALL KV slots on the backend, active decoding request A MUST ALSO fail cleanly (NEVER resume
+    // decoding from pos=0 with lost context!), while queued request Q is preserved and succeeds!
+    {
+      class FaultInjectingTp2Backend final : public axd::engine::EngineBackend {
+       public:
+        FaultInjectingTp2Backend() {
+          spec_.name = "fault-inject-mock";
+          spec_.n_layer = 1;
+          spec_.n_embd = 16;
+          spec_.n_vocab = 64;
+          plan_.opts.max_context = 256;
+          plan_.opts.max_slots = 2;
+          stats_.max_batch = 64;
+        }
+
+        bool fail_prefill_slot1_once = false;
+        bool fail_embedding_once = false;
+        bool decoded_with_zero_kv = false;
+        std::array<int, 2> kv_len = {0, 0};
+
+        void reset_kv() override { kv_len = {0, 0}; }
+        void truncate_kv(int n) override { kv_len[0] = std::min(kv_len[0], std::max(0, n)); }
+        bool can_reuse_kv_prefix(int p) const override { return p > 0 && p <= kv_len[0]; }
+        int seq_len() const override { return kv_len[0]; }
+        int max_slots() const override { return 2; }
+        void reset_slot_kv(int s) override { kv_len[static_cast<size_t>(s)] = 0; }
+        void truncate_slot_kv(int s, int n) override { kv_len[static_cast<size_t>(s)] = std::min(kv_len[static_cast<size_t>(s)], std::max(0, n)); }
+        bool can_reuse_slot_kv_prefix(int s, int p) const override { return p > 0 && p <= kv_len[static_cast<size_t>(s)]; }
+        int slot_seq_len(int s) const override { return kv_len[static_cast<size_t>(s)]; }
+        int max_logit_rows() const override { return 32; }
+        int device() const override { return 0; }
+        bool uses_int8_kv() const override { return true; }
+        bool uses_paged_kv() const override { return true; }
+        bool supports_batched_prefill() const override { return true; }
+        int prepare_slot_prefix(int s, std::span<const int32_t>, bool) override {
+          kv_len[static_cast<size_t>(s)] = 0;
+          return 0;
+        }
+        void extract_embedding(std::span<const int32_t>, float* out_embd, bool, bool) override {
+          if (fail_embedding_once) {
+            fail_embedding_once = false;
+            reset_kv();
+            vx::fail_kv_invalidated("simulated TP=2 embedding watchdog timeout");
+          }
+          std::fill_n(out_embd, spec_.n_embd, 0.25f);
+        }
+        const axd::model::DenseModelSpec& spec() const override { return spec_; }
+        const axd::plan::SplitPlan& split_plan() const override { return plan_; }
+        const axd::engine::EngineStats& stats() const override { return stats_; }
+        int32_t prefill(std::span<const int32_t> t, float*, std::span<const axd::engine::MultimodalEmbedSpan>, bool) override {
+          return prefill_slot(0, t, nullptr, {}, false);
+        }
+        int32_t prefill_slot(int s, std::span<const int32_t> t, float*, std::span<const axd::engine::MultimodalEmbedSpan>, bool) override {
+          if (s == 1 && fail_prefill_slot1_once) {
+            fail_prefill_slot1_once = false;
+            reset_kv();
+            vx::fail_kv_invalidated("simulated TP=2 prefill watchdog timeout");
+          }
+          kv_len[static_cast<size_t>(s)] += static_cast<int>(t.size());
+          return static_cast<int32_t>((t.back() + 1) % 30 + 1);
+        }
+        int32_t decode_one(int32_t tok, float*, bool) override {
+          if (kv_len[0] == 0) decoded_with_zero_kv = true;
+          kv_len[0] += 1;
+          return static_cast<int32_t>((tok + 1) % 30 + 1);
+        }
+        void evaluate_tree(const axd::engine::TreeWindow&, int32_t*, float*, axd::engine::Top20Row*, bool) override {}
+        void evaluate_batch(std::span<const axd::engine::BatchSeqWindow> ws, int32_t* am, bool) override {
+          int off = 0;
+          for (const auto& w : ws) {
+            if (kv_len[static_cast<size_t>(w.slot_id)] == 0) decoded_with_zero_kv = true;
+            for (size_t j = 0; j < w.tokens.size(); ++j) {
+              am[off++] = static_cast<int32_t>((w.tokens[j] + 1) % 30 + 1);
+            }
+          }
+        }
+        void commit_batch_paths(std::span<const axd::engine::BatchSlotCommit> cs) override {
+          for (const auto& c : cs) {
+            kv_len[static_cast<size_t>(c.slot_id)] += static_cast<int>(c.accepted_nodes.size());
+          }
+        }
+        void copy_logit_row(int, float*) override {}
+        axd::engine::RowLogprobsResult query_gpu_row_top_logprobs(int, int32_t, int) override { return {}; }
+        void query_gpu_tree_probs(int, float, float, const axd::engine::GpuLogitQuery&, axd::engine::GpuRowProbStats&, const uint64_t* const*, int) override {}
+        void query_gpu_tree_probs_offset(int, int, float, float, const axd::engine::GpuLogitQuery&, axd::engine::GpuRowProbStats&, const uint64_t* const*, int) override {}
+        void query_gpu_row_tok_probs(int, float, float, float, double, const int32_t*, int, float*, const uint64_t*, int) override {}
+        int32_t sample_gpu_residual_row(int, float, float, float, double, const axd::engine::GpuSparseSub&, double, const uint64_t*, int) override { return 1; }
+        void commit_tree_path(std::span<const int32_t>) override {}
+        void prefetch_layer0_dma() override {}
+        void configure_target_taps(std::span<const int32_t>, axd::engine::PrefillTapCallback, int) override {}
+        const uint16_t* tap_buffer_bf16() const override { return nullptr; }
+        int tap_concat_dim() const override { return 0; }
+        axd::engine::SharedHeadView shared_output_head() const override { return {}; }
+        void dequant_token_embedding(int32_t, float*, float) const override {}
+
+       private:
+        axd::model::DenseModelSpec spec_{};
+        axd::plan::SplitPlan plan_{};
+        axd::engine::EngineStats stats_{};
+      };
+
+      auto mock_ptr = std::make_unique<FaultInjectingTp2Backend>();
+      auto* mock = mock_ptr.get();
+      axd::engine::HybridDenseEngine mock_eng(std::move(mock_ptr));
+      axd::spec::ContinuousBatchScheduler sched(mock_eng, nullptr, nullptr, /*prefill_chunk_size=*/64);
+
+      // Scenario A: A decoding in Slot 0 + B prefill in Slot 1 throws KvInvalidatedError + Q queued in pending_jobs_
+      mock->fail_prefill_slot1_once = true;
+      std::shared_ptr<axd::spec::BatchJobHandle> hB, hQ;
+      int a_toks_seen = 0;
+      axd::spec::BatchRequest reqA;
+      reqA.prompt_tokens = {1, 2, 3, 4};
+      reqA.max_new_tokens = 20;
+      reqA.cfg.window_size = 1;
+      reqA.cfg.temperature = 0.0f;
+      reqA.on_token = [&](int32_t, const axd::spec::TokenLogprobInfo*) -> bool {
+        if (++a_toks_seen == 1) {
+          axd::spec::BatchRequest reqB;
+          reqB.prompt_tokens = {10, 11, 12, 13};
+          reqB.max_new_tokens = 4;
+          reqB.cfg.window_size = 1;
+          reqB.cfg.temperature = 0.0f;
+          axd::spec::BatchRequest reqQ;
+          reqQ.prompt_tokens = {20, 21, 22, 23};
+          reqQ.max_new_tokens = 3;
+          reqQ.cfg.window_size = 1;
+          reqQ.cfg.temperature = 0.0f;
+          hB = sched.submit(std::move(reqB));
+          hQ = sched.submit(std::move(reqQ));
+        }
+        return true;
+      };
+      auto hA = sched.submit(std::move(reqA));
+      const auto resA = hA->wait();
+      const auto resB = hB->wait();
+      const auto resQ = hQ->wait();
+      AXD_EXPECT(!resB.error.empty() && !resA.error.empty() && resA.spec.tokens.size() < 20 &&
+                     !mock->decoded_with_zero_kv && resQ.error.empty() && resQ.spec.tokens.size() == 3,
+                 "KvInvalidatedError on B prefill fails active decoding A cleanly (no pos=0 decode) while queued Q succeeds");
+
+      // Scenario B: A2 decoding in Slot 1 + Embedding E on idle Slot 0 throws KvInvalidatedError + queued Q2 succeeds
+      mock->fail_embedding_once = true;
+      std::shared_ptr<axd::spec::EmbeddingJobHandle> hE;
+      std::shared_ptr<axd::spec::BatchJobHandle> hQ2;
+      int a2_toks_seen = 0;
+      axd::spec::BatchRequest reqD;
+      reqD.prompt_tokens = {3, 4, 5};
+      reqD.max_new_tokens = 1;  // Finishes immediately on Slot 0 so Slot 0 becomes Idle while A2 decodes on Slot 1!
+      reqD.cfg.window_size = 1;
+      reqD.cfg.temperature = 0.0f;
+      axd::spec::BatchRequest reqA2;
+      reqA2.prompt_tokens = {6, 7, 8, 9};
+      reqA2.max_new_tokens = 20;
+      reqA2.cfg.window_size = 1;
+      reqA2.cfg.temperature = 0.0f;
+      reqA2.on_token = [&](int32_t, const axd::spec::TokenLogprobInfo*) -> bool {
+        if (++a2_toks_seen == 1) {
+          axd::spec::EmbeddingRequest er;
+          er.tokens = {1, 2, 3};
+          hE = sched.submit_embedding(std::move(er));
+          axd::spec::BatchRequest reqQ2;
+          reqQ2.prompt_tokens = {15, 16, 17};
+          reqQ2.max_new_tokens = 3;
+          reqQ2.cfg.window_size = 1;
+          reqQ2.cfg.temperature = 0.0f;
+          hQ2 = sched.submit(std::move(reqQ2));
+        }
+        return true;
+      };
+      std::vector<axd::spec::BatchRequest> batch2;
+      batch2.push_back(std::move(reqD));
+      batch2.push_back(std::move(reqA2));
+      auto hs2 = sched.submit_batch(std::move(batch2));
+      const auto resD = hs2[0]->wait();
+      const auto resA2 = hs2[1]->wait();
+      const auto resE = hE->wait();
+      const auto resQ2 = hQ2->wait();
+      AXD_EXPECT(resD.error.empty() && !resE.error.empty() && !resA2.error.empty() &&
+                     resA2.spec.tokens.size() < 20 && !mock->decoded_with_zero_kv &&
+                     resQ2.error.empty() && resQ2.spec.tokens.size() == 3,
+                 "KvInvalidatedError on embedding fails active decoding A2 on slot 1 cleanly while queued Q2 succeeds");
+      sched.stop();
     }
   }
 #endif
@@ -6141,10 +6436,251 @@ void test_v080_usability_hub_protocols_and_webui() {
       }
     }
 
+    // 11) Codex Round 17 Regression Suite (P1-2..P1-9)
+    {
+      // R17 P1-2: `finish_reasons` uses owned `std::vector<std::string>` so n=2 distinct termination reasons never dangle
+      {
+        std::vector<std::string> finish_reasons(2, "stop");
+        const auto fr0 = axd::server::derive_canonical_finish_reason(false, false, true, false);   // "stop"
+        const auto fr1 = axd::server::derive_canonical_finish_reason(false, false, false, false);  // "length"
+        finish_reasons[0] = (fr0.stop_reason == "stop_sequence") ? "stop" : fr0.stop_reason;
+        finish_reasons[1] = (fr1.stop_reason == "stop_sequence") ? "stop" : fr1.stop_reason;
+        const auto fr_seq = axd::server::derive_canonical_finish_reason(false, true, false, false);  // "stop_sequence"
+        const std::string mapped_seq = (fr_seq.stop_reason == "stop_sequence") ? "stop" : fr_seq.stop_reason;
+        const auto fr_tc = axd::server::derive_canonical_finish_reason(true, false, true, false);  // "tool_calls"
+        AXD_EXPECT(finish_reasons[0] == "stop" && finish_reasons[1] == "length" &&
+                       mapped_seq == "stop" && fr_tc.stop_reason == "tool_calls",
+                   "R17 P1-2: owned finish_reasons preserves distinct stop/length/tool_calls across n=2 choices");
+      }
+
+      // R17 P1-3: Offline FITQ cache MUST verify intra-bundle commit consistency even when requested_rev is empty
+      {
+        const fs::path fitq_mix_dir = reg_dir / "r17_p1_3_fitq_offline_mix";
+        fs::create_directories(fitq_mix_dir, ec);
+        const fs::path fq4_p = fitq_mix_dir / "model-Q4.fitq";
+        const fs::path fq8_p = fitq_mix_dir / "model-Q8.fitq";
+        const fs::path ftok_p = fitq_mix_dir / "tokenizer.json";
+        auto write_min_fitq = [](const fs::path& p) {
+          const std::string hdr = R"({"model_type":"llama","hidden_size":4096,"num_hidden_layers":32})";
+          const uint32_t ver = 1;
+          const uint64_t hlen = hdr.size();
+          std::ofstream fo(p, std::ios::binary | std::ios::trunc);
+          fo.write("FITQ", 4);
+          fo.write(reinterpret_cast<const char*>(&ver), 4);
+          fo.write(reinterpret_cast<const char*>(&hlen), 8);
+          fo.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        };
+        write_min_fitq(fq4_p);
+        write_min_fitq(fq8_p);
+        {
+          std::ofstream to(ftok_p, std::ios::binary | std::ios::trunc);
+          to << R"({"version":"1.0","model":{"vocab":{"a":0}}})";
+        }
+        const uint64_t q4sz = fs::file_size(fq4_p, ec);
+        const uint64_t q8sz = fs::file_size(fq8_p, ec);
+        const uint64_t tsz = fs::file_size(ftok_p, ec);
+        const std::string sha_v1 = "1111111111111111111111111111111111111111";
+        const std::string sha_v2 = "2222222222222222222222222222222222222222";
+        // Simulate pulling `@v1:Q4` then `@v2:Q8` into the same repo cache dir (shared tokenizer.json updated to v2)
+        {
+          std::ofstream o(fitq_mix_dir / "model-Q4.fitq.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v1 << "|oid_q4|" << q4sz << "|v1\n";
+        }
+        {
+          std::ofstream o(fitq_mix_dir / "model-Q8.fitq.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_q8|" << q8sz << "|v2\n";
+        }
+        {
+          std::ofstream o(fitq_mix_dir / "tokenizer.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_v2 << "|oid_tok|" << tsz << "|v2\n";
+        }
+        const auto b_q4 = axd::cli::discover_model_bundle(fitq_mix_dir, 0, "Q4");
+        const auto b_q8 = axd::cli::discover_model_bundle(fitq_mix_dir, 0, "Q8");
+        bool threw_q4_mix = false;
+        std::string err_q4;
+        try { axd::cli::validate_offline_cached_revision(fitq_mix_dir, b_q4, ""); }
+        catch (const std::exception& e) { threw_q4_mix = true; err_q4 = e.what(); }
+        AXD_EXPECT(threw_q4_mix && err_q4.find("different commits") != std::string::npos,
+                   "R17 P1-3: offline empty-rev FITQ check rejects v1 Q4 weight paired with v2 tokenizer.json");
+        // Consistent v2 Q8 + v2 tokenizer.json passes cleanly offline with empty requested_rev!
+        axd::cli::validate_offline_cached_revision(fitq_mix_dir, b_q8, "");
+        // Also reject missing sidecar on tokenizer.json when weight is pinned
+        fs::remove(fitq_mix_dir / "tokenizer.json.axd_rev", ec);
+        bool threw_missing_tok_prov = false;
+        try { axd::cli::validate_offline_cached_revision(fitq_mix_dir, b_q8, ""); }
+        catch (const std::exception&) { threw_missing_tok_prov = true; }
+        AXD_EXPECT(threw_missing_tok_prov,
+                   "R17 P1-3: offline empty-rev FITQ check rejects missing tokenizer.json provenance when weight is pinned");
+      }
+
+      // R17 P1-4: Responses API ephemeral `instructions` must NOT persist into `previous_response_id` history,
+      // while explicit `system`/`developer` messages from `input` MUST be preserved!
+      {
+        axd::server::ResponseStateStore rstore;
+        const auto req1 = axd::server::JsonValue::parse(R"JSON({
+          "model": "muse-30b",
+          "instructions": "Answer strictly in French",
+          "input": [
+            {"role": "developer", "content": "Always stay concise"},
+            {"role": "user", "content": "Hello"}
+          ]
+        })JSON");
+        axd::server::CanonicalChatInput cin1;
+        int rc1 = 0;
+        std::string err1;
+        AXD_EXPECT(axd::server::parse_openai_responses_request(req1, rstore, 4096, cin1, rc1, err1) &&
+                       cin1.messages.size() == 3 &&
+                       cin1.messages[0].role == "system" && cin1.messages[0].content == "Answer strictly in French" &&
+                       cin1.messages[1].role == "system" && cin1.messages[1].content == "Always stay concise" &&
+                       cin1.messages[2].role == "user" && cin1.messages[2].content == "Hello" &&
+                       cin1.stored_messages.size() == 2 &&
+                       cin1.stored_messages[0].role == "system" && cin1.stored_messages[0].content == "Always stay concise" &&
+                       cin1.stored_messages[1].role == "user" && cin1.stored_messages[1].content == "Hello",
+                   "R17 P1-4: turn 1 injects per-request instructions into prompt only, excluding it from stored_messages");
+
+        axd::server::CanonicalChatOutcome out1;
+        out1.id = "resp_r17_1";
+        out1.model = "muse-30b";
+        out1.content = "Bonjour!";
+        axd::server::StoredResponseRecord rec1;
+        rec1.response_id = out1.id;
+        rec1.model = out1.model;
+        rec1.conversation = axd::server::build_responses_stored_conversation(cin1, out1);
+        rstore.put(std::move(rec1));
+
+        const auto req2 = axd::server::JsonValue::parse(R"JSON({
+          "model": "muse-30b",
+          "previous_response_id": "resp_r17_1",
+          "input": "How are you?"
+        })JSON");
+        axd::server::CanonicalChatInput cin2;
+        int rc2 = 0;
+        std::string err2;
+        AXD_EXPECT(axd::server::parse_openai_responses_request(req2, rstore, 4096, cin2, rc2, err2) &&
+                       cin2.messages.size() == 4 &&
+                       cin2.messages[0].role == "system" && cin2.messages[0].content == "Always stay concise" &&
+                       cin2.messages[1].role == "user" && cin2.messages[1].content == "Hello" &&
+                       cin2.messages[2].role == "assistant" && cin2.messages[2].content == "Bonjour!" &&
+                       cin2.messages[3].role == "user" && cin2.messages[3].content == "How are you?",
+                   "R17 P1-4: turn 2 with previous_response_id drops turn 1 instructions while keeping explicit developer msg");
+      }
+
+      // R17 P1-5: Re-feeding `/v1/responses` output containing `type:"reasoning"` into next `input`
+      // attaches reasoning to the assistant turn and NEVER creates a spurious empty `user` message!
+      {
+        axd::server::CanonicalChatOutcome out_r;
+        out_r.id = "resp_r17_reason";
+        out_r.model = "muse-30b";
+        out_r.created_unix = 1700000100;
+        out_r.reasoning = "Let me verify 2+2=4";
+        out_r.content = "The answer is 4.";
+        out_r.stop_reason = "stop";
+        const auto formatted_dom = axd::server::JsonValue::parse(axd::server::format_openai_response_object(out_r));
+        const auto* out_arr = formatted_dom.find("output");
+        AXD_EXPECT(out_arr && out_arr->is_array() && out_arr->arr.size() == 2 &&
+                       out_arr->arr[0].find("type")->as_string() == "reasoning",
+                   "R17 P1-5: format_openai_response_object emits reasoning + message output items");
+
+        // Re-feed prior user turn + full output array + an empty-summary reasoning item + new user turn
+        const std::string refeed_json =
+            std::string(R"({"model":"muse-30b","input":[{"role":"user","content":"What is 2+2?"},)") +
+            out_arr->arr[0].dump() + "," + out_arr->arr[1].dump() + "," +
+            R"({"id":"rs_enc","type":"reasoning","summary":[],"encrypted_content":"opaque"},)" +
+            R"({"role":"user","content":"Now double it."}]})";
+        const auto refeed_req = axd::server::JsonValue::parse(refeed_json);
+        axd::server::ResponseStateStore empty_store;
+        axd::server::CanonicalChatInput cin_r;
+        int rc_r = 0;
+        std::string err_r;
+        const bool parsed_r = axd::server::parse_openai_responses_request(refeed_req, empty_store, 4096, cin_r, rc_r, err_r);
+        AXD_EXPECT(parsed_r && cin_r.messages.size() == 3 &&
+                       cin_r.messages[0].role == "user" && cin_r.messages[0].content == "What is 2+2?" &&
+                       cin_r.messages[1].role == "assistant" &&
+                       cin_r.messages[1].reasoning_content == "Let me verify 2+2=4" &&
+                       cin_r.messages[1].content == "The answer is 4." &&
+                       cin_r.messages[2].role == "user" && cin_r.messages[2].content == "Now double it.",
+                   "R17 P1-5: re-fed reasoning items attach to assistant turn with ZERO bogus empty user turns");
+        const std::string muse_prompt = axd::server::format_chat_messages(
+            axd::model::Family::MuseGlimmer, cin_r.messages, axd::server::ChatFormatOptions{});
+        AXD_EXPECT(muse_prompt.find("<|start|>user<|message|><|eot|>") == std::string::npos &&
+                       muse_prompt.find("Let me verify 2+2=4") != std::string::npos,
+                   "R17 P1-5: Muse prompt contains ZERO empty user control turns when re-feeding reasoning items");
+      }
+
+      // R17 P1-6 & P1-7: WebUI sends `repetition_penalty` (never `repeat_penalty`) & gates normal-send persistence
+      {
+        const std::string& html = axd::server::webui_playground_html();
+        AXD_EXPECT(html.find("repetition_penalty: parseFloat($(\"repPen\").value") != std::string::npos &&
+                       html.find("repeat_penalty:") == std::string::npos &&
+                       html.find("canCommitNormal") != std::string::npos &&
+                       html.find("turnErrorMsg") != std::string::npos,
+                   "R17 P1-6 & P1-7: WebUI sends repetition_penalty and gates normal sends on clean completion");
+      }
+
+      // R17 P1-8: `bench-serve --concurrency` supports queued concurrency > kMaxBatchSlots (32) up to 4096
+      {
+        const auto c64 = axd::cli::parse_int_csv_flag("64", "--concurrency", 1, axd::cli::kMaxBenchServeConcurrency);
+        const auto c_list = axd::cli::parse_int_csv_flag("1,16,64,256", "--concurrency", 1, axd::cli::kMaxBenchServeConcurrency);
+        bool threw_zero = false, threw_over = false;
+        try { (void)axd::cli::parse_int_csv_flag("0", "--concurrency", 1, axd::cli::kMaxBenchServeConcurrency); }
+        catch (const std::exception&) { threw_zero = true; }
+        try { (void)axd::cli::parse_int_csv_flag("4097", "--concurrency", 1, axd::cli::kMaxBenchServeConcurrency); }
+        catch (const std::exception&) { threw_over = true; }
+        AXD_EXPECT(c64.size() == 1 && c64[0] == 64 &&
+                       c_list.size() == 4 && c_list[2] == 64 && c_list[3] == 256 &&
+                       threw_zero && threw_over,
+                   "R17 P1-8: --concurrency accepts queued values > 32 (e.g. 64, 256) and rejects out-of-range values");
+      }
+
+      // R17 P1-9: Reject explicit `--parallel tp` combined with manual `--tensor-split` across all planner entry points,
+      // while keeping `--parallel auto` and `--parallel pp` with `--tensor-split 75,25` working cleanly!
+      {
+        const auto muse_spec = axd::model::make_preset_spec(
+            "muse-glimmer-30b",
+            static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+            static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+            static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+        const auto hw3090 = axd::plan::make_preset_card("rtx3090-24g");
+        axd::plan::PlanOptions po;
+        po.devices = {0, 1};
+        po.device_vram_free_bytes = {hw3090.vram_free_bytes, hw3090.vram_free_bytes};
+        po.tensor_split = {75.0f, 25.0f};
+        po.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+        po.max_context = 4096;
+
+        bool threw_build = false, threw_ctx = false, threw_sel = false, threw_res = false;
+        try { (void)axd::plan::build_split_plan(muse_spec, hw3090, po); }
+        catch (const std::exception&) { threw_build = true; }
+        try { (void)axd::plan::recommend_auto_context_length(muse_spec, hw3090, po); }
+        catch (const std::exception&) { threw_ctx = true; }
+        axd::plan::GpuCandidate g0{0, "RTX 3090", 8, 6, 82, hw3090.vram_total_bytes, hw3090.vram_free_bytes, 850.0, false};
+        axd::plan::GpuCandidate g1{1, "RTX 3090", 8, 6, 82, hw3090.vram_total_bytes, hw3090.vram_free_bytes, 850.0, false};
+        try { (void)axd::plan::select_optimal_gpu_topology(muse_spec, {g0, g1}, {}, po); }
+        catch (const std::exception&) { threw_sel = true; }
+        try { (void)axd::plan::resolve_auto_topology_and_context(muse_spec, {g0, g1}, {}, po); }
+        catch (const std::exception&) { threw_res = true; }
+        AXD_EXPECT(threw_build && threw_ctx && threw_sel && threw_res,
+                   "R17 P1-9: explicit --parallel tp + --tensor-split fails cleanly across all planner entry points");
+
+        // Verify --parallel auto and --parallel pp with --tensor-split 75,25 succeed with PP split (39/13 layers)!
+        po.parallel_pref = axd::plan::ParallelPref::Auto;
+        const int ctx_auto = axd::plan::recommend_auto_context_length(muse_spec, hw3090, po);
+        po.max_context = ctx_auto;
+        const auto sp_auto = axd::plan::build_split_plan(muse_spec, hw3090, po);
+        int l0_auto = 0, l1_auto = 0;
+        for (int ld : sp_auto.layer_device) { if (ld == 0) ++l0_auto; else ++l1_auto; }
+        po.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        const auto sp_pp = axd::plan::build_split_plan(muse_spec, hw3090, po);
+        AXD_EXPECT(sp_auto.tp_world == 1 && sp_pp.tp_world == 1 &&
+                       l0_auto == 39 && l1_auto == 13 && sp_auto.layer_device == sp_pp.layer_device,
+                   "R17 P1-9: --parallel auto and --parallel pp with --tensor-split 75,25 preserve 39/13 PP layer split");
+      }
+    }
+
     fs::remove_all(reg_dir, ec);
   }
 
-  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R12 + R1/R2/R3 Regressions)\n");
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R17 Regressions)\n");
 }
 
 }  // namespace

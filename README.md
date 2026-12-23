@@ -5,9 +5,10 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/version-v0.8.0-2563EB.svg" alt="Version v0.8.0" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/version-v0.8.1-2563EB.svg" alt="Version v0.8.1" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Ampere%20sm__86%20%7C%20sm__80-76B900.svg" alt="CUDA Ampere sm_86 | sm_80" /></a>
-  <a href="#2-rtx-3090-48gb-tp2-pcie-40-x16-non-nvlink-standard-benchmarks"><img src="https://img.shields.io/badge/2%C3%97%20RTX%203090%20TP%3D2-1440%20E2E%20%7C%202116%20dec%20(C%3D16)-7C3AED.svg" alt="2x RTX 3090 TP=2 1440 E2E | 2116 pure dec C=16" /></a>
+  <a href="#2-rtx-a6000-96gb-tp2-nvlink-30-nv4-93-gbs-standard-benchmarks"><img src="https://img.shields.io/badge/2%C3%97%20A6000%20NVLink-1852%20E2E%20%7C%202700%20dec%20(C%3D16)-9333EA.svg" alt="2x A6000 NVLink 1852 E2E | 2700 pure dec C=16" /></a>
+  <a href="#2-rtx-3090-48gb-tp2-pcie-40-x16-non-nvlink-standard-benchmarks"><img src="https://img.shields.io/badge/2%C3%97%20RTX%203090%20TP%3D2-1591%20E2E%20%7C%202342%20dec%20(C%3D16)-7C3AED.svg" alt="2x RTX 3090 TP=2 1591 E2E | 2342 pure dec C=16" /></a>
   <a href="#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203090%2024GB-1305%20E2E%20%7C%201930%20dec%20(C%3D16)-059669.svg" alt="RTX 3090 24GB 1305 E2E | 1930 pure dec C=16" /></a>
   <a href="#rtx-3060-12gb-sm_86-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203060%2012GB-80.7%20tok%2Fs%20Lossless-0284C7.svg" alt="RTX 3060 12GB 80.7 tok/s" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
@@ -17,17 +18,21 @@
 
 It runs **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, and **all 30 GGML GGUF formats (28 standard + `MXFP4` + `GGML_NVFP4`)** natively on host and GPU:
 
-- **Native Dual-GPU Tensor Parallelism (`TP=2` + `DP=2 DFlash-2`)**: Full-VRAM sharding with 3-tier graph-capturable collectives — even on non-NVLink consumer PCIe 4.0 x16 nodes.
+- **Native Dual-GPU Tensor Parallelism (`TP=2` + `DP=2 DFlash-2`)**: Full-VRAM sharding with 3-tier graph-capturable collectives across **NVLink 3.0 (`NV4`, `93 GB/s` P2P)**, **PCIe P2P (`PIX`/`PHB` ACS-off)**, and **Non-P2P consumer PCIe 4.0 x16 Host-DMA** with live 2-stage P2P safety verification & rollback.
 - **Full-VRAM Peak Roofline Serving**: Continuous Batching (`C=1..32`) with Zero-Copy Paged Radix KV and 4-Bit FP4-KV.
 - **Native Multimodal & Agents**: Gemma 4 and Muse-Glimmer Vision, Thinking, and Tool Calling.
 - **Extreme 3-Way Hybrid Offloading**: Simultaneous `Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`.
 
 ### Highlights
 
-- **2× GeForce RTX 3090 48GB (`sm_86`, `--parallel tp`, PCIe 4.0 x16 `NODE`, NO NVLink)** — [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`15.70 GiB` sharded to **`9.05–9.42 GiB/GPU`**):
-  - **100% Lossless Batched `DP=2 DFlash-2` (`C=16`, default `3Tier-F16`)**: **`1,440.42 tok/s` E2E / `2,115.64 tok/s` pure decode** (`structured_c16`, `90.0 tok/s/user`, `parity=16/16`, **`+44.4%`** E2E vs same-machine `1×3090`) & **`861.03 / 1,139.68 tok/s`** (`code_c16`, **`+41.1%`**).
-  - **Pure AR (`C=32` & `M=1`) & Pure Prefill**: **`748.35 / 1,105.97 tok/s`** (`C=32`, `parity=16/16`); **`62.23–65.08 tok/s`** (`M=1`, **`1.41×`**); **`3,260.4 / 2,947.8 / 2,837.7 tok/s`** `4K / 16K / 32K` INT8 KV (**`1.48× / 1.59× / 1.64×`**; **`3,310.8 tok/s`** FP4 KV).
-  - **Single-Stream `DFlash-2` & `128K` Headroom**: **`535.72 tok/s` (EN)** / **`536.14 tok/s` (KO)** (`T=0.0`, `lossless=yes`); **`9.22 / 23.07 GiB` per GPU** at **`128K`** FP4-KV (**`+13.85 GiB` free per GPU**). *(Opt-in turbo `AXD_TP2_WIRE_I8=1`: **`1,577.91 / 2,316.36 tok/s`** @ `C=16` `parity=16/16`, **`3,844.3 tok/s`** 4K prefill.)*
+- **2× RTX A6000 96GB NVLink (`sm_86` GA102, `NV4` `93 GB/s` P2P, `v0.8.1`)** — [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`3Tier-P2P-F16`, auto `WoMode=row-sharded+AG2`):
+  - **100% Lossless Batched `DP=2 DFlash-2` (`C=16`, default FP16 wire)**: **`1,852.48 tok/s` E2E / `2,699.60 tok/s` pure decode** (`T=0.0`, `115.8 tok/s/user`, `TTFT 42.9 ms`, `parity=16/16`, **`+53.9%` E2E / `+47.9%` dec** vs same-machine Host-DMA), **`1,813.08 / 2,621.55 tok/s`** (`T=0.7`), and **`1,091.73 / 1,434.14 tok/s`** (`code_c16`).
+  - **Pure AR (`C=32`) & Pure Prefill (`4K / 16K / 32K`)**: **`951.31 / 1,404.40 tok/s`** (`C=32`, `TTFT 44.1 ms`, `parity=16/16`, **`+50.1%`** vs same-machine Host-DMA); **`4,000.8` (`4,073.7` @ `cta=16`) / `3,799.0` / `3,570.6 tok/s`** (**`1.74×–1.78×`** vs `1× A6000`, **`+67.2%`** vs same-machine Host-DMA).
+  - **Single-Stream `DFlash-2` (`T=0.0` / `T=0.7`)**: **`583.73 / 625.84 tok/s` (EN)** · **`581.09 / 623.74 tok/s` (KO)** (`lossless=yes`).
+- **2× GeForce RTX 3090 48GB (`sm_86`, `--parallel tp`, PCIe 4.0 x16 `PHB`, NO NVLink, `v0.8.1`)** — [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`WoMode=replicated+AG1` cuts `156 → 104` collectives/step, `13.3–14.8 GiB/GPU` free):
+  - **100% Lossless Batched `DP=2 DFlash-2` (`C=16`, default `3Tier-F16`)**: **`1,590.70 tok/s` E2E / `2,342.11 tok/s` pure decode** (`T=0.0`, `99.4 tok/s/user`, `parity=16/16`, **`+10.4%`** over `v0.8.0`), **`1,562.21 / 2,280.61 tok/s`** (`T=0.7`), & **`946.34 / 1,252.81 tok/s`** (`code_c16`). *(Opt-in `AXD_TP2_WIRE_I8=1`: **`1,733.27 / 2,512.24 tok/s`** @ `C=16`, `parity=16/16`.)*
+  - **Pure AR (`C=32` & `M=1`) & Pure Prefill (`TP=2` vs `PP=2` empirical showdown)**: **`845.62 / 1,262.64 tok/s`** (`C=32`, `parity=16/16`, **`+58.1%` E2E / `2.10×` dec** vs `PP=2`); **`60.88–62.82 tok/s`** (`M=1`, **`+37.5%–42.9%`** vs `PP=2`); **`3,495.9 / 3,287.5 / 3,111.2 tok/s`** `4K / 16K / 32K` INT8 KV (**`+44.8%–46.5%`** vs `PP=2`).
+  - **Single-Stream `DFlash-2` (`T=0.0` / `T=0.7`)**: **`579.16 / 609.14 tok/s` (EN)** · **`571.41 / 610.85 tok/s` (KO)** (`lossless=yes`); **`9.22 / 23.07 GiB` per GPU** at **`128K`** FP4-KV (**`+13.85 GiB` free per GPU**).
 - **24 GB GeForce RTX 3090 (`sm_86`, Full-VRAM)** — NVFP4-class+ [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`15.70 GiB` VRAM, `Eff=4.84 bpw`):
   - **Multi-Request Continuous Batching (`v0.7.1`, `C=1..16`, `390W` stock TDP)**:
     - **100% lossless Batched `DFlash-2` (`structured_c16`)**: **`1,305.26 tok/s` E2E / `1,929.65 tok/s` pure decode** (`81.6 tok/s/user`, `parity=16/16`, **`+75.6%`** over `v0.7.0`).
@@ -48,7 +53,7 @@ It runs **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**,
   - **100% lossless (`--no-relax`) `DFlash-2`**: up to **`80.68 tok/s` (EN)** / **`78.76 tok/s` (KO)**.
   - **Pure AR & Pure Prefill**: **`11.39–12.72 tok/s`** Pure AR and **`534.6–598.8 tok/s`** `4K–32K` Pure Prefill.
 
-**Jump to:** [Models](#pre-quantized-fitq-multi-model-hub-original--uncensored) · [Quick Start](#quick-start) · [RTX 3090 (Muse-Glimmer)](#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks) · [RTX 3090 (Gemma 4 31B)](#6-gemma-4-31b-it-fitq_t3p5_t4-full-vram-benchmarks-350-w-stock-tdp-v080-r2) · [2× RTX 3090 48GB (TP=2)](#2-rtx-3090-48gb-tp2-pcie-40-x16-non-nvlink-standard-benchmarks) · [RTX 3060 12GB](#rtx-3060-12gb-sm_86-standard-benchmarks) · [Architecture](#core-architecture--ampere-optimizations) · [Probe & Planner](#hardware-probe--offload-planner) · [License](#license)
+**Jump to:** [Models](#pre-quantized-fitq-multi-model-hub-original--uncensored) · [Quick Start](#quick-start) · [RTX 3090 (Muse-Glimmer)](#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks) · [RTX 3090 (Gemma 4 31B)](#6-gemma-4-31b-it-fitq_t3p5_t4-full-vram-benchmarks-350-w-stock-tdp-v080-r2) · [2× RTX 3090 (Non-P2P TP=2 vs PP=2)](#2-rtx-3090-48gb-tp2-pcie-40-x16-non-nvlink-standard-benchmarks) · [2× A6000 NVLink (sm_86)](#2-rtx-a6000-96gb-tp2-nvlink-30-nv4-93-gbs-standard-benchmarks) · [RTX 3060 12GB](#rtx-3060-12gb-sm_86-standard-benchmarks) · [Architecture](#core-architecture--ampere-optimizations) · [Probe & Planner](#hardware-probe--offload-planner) · [License](#license)
 
 <p align="center">
   <img src="docs/bench_sm86_rtx3090.png" alt="AmpereXceed-Dense RTX 3090 24GB Benchmark" width="760" />
@@ -66,7 +71,7 @@ Pre-converted **Official `FITQ 1.0` (`.fitq`)** and **`FITQ-128` (`.gguf`)** bun
 
 | Model Family | Variant | HuggingFace Repository | Quantized Tiers & Drafter | Recommended Ampere GPU |
 | :--- | :--- | :--- | :--- | :--- |
-| **Muse-Glimmer-1.5-30B** | Official `FITQ 1.0` (Original · 4 Tiers) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-16G-32k) | `11.08 / 12.77 / 15.70 / 18.63 GiB` + `DFlash-2 VTQ_T4` `1.49 GB` | **1× / 2× RTX 3090** (`4.5bpw`: `527.6` EN · `TP=2`: **`1,440 E2E / 2,116 dec`** @ `C=16`) |
+| **Muse-Glimmer-1.5-30B** | Official `FITQ 1.0` (Original · 4 Tiers) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-16G-32k) | `11.08 / 12.77 / 15.70 / 18.63 GiB` + `DFlash-2 VTQ_T4` `1.49 GB` | **1× / 2× RTX 3090 / 2× A6000 NVLink** (`TP=2 3090`: **`1,591 / 2,342`** · `NVLink`: **`1,852 / 2,700`** @ `C=16`) |
 | **Muse-Glimmer-1.5-30B** | Official `FITQ 1.0` (Uncensored · 4 Tiers) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-16G-32k) | `16G-32k` `11.08` · `3.5bpw` `12.77` · `4.5bpw` `15.70` · `5.5bpw` `18.63 GiB` | **1× / 2× RTX 3090 24GB / 16GB / RTX 3060 12GB** (`fitq verify` PASS) |
 | **Gemma 4 12B** | Official Original | [`karwin7664/AX-Gemma-4-12B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** Full-VRAM + DFlash (`lossless=yes`) |
 | **Gemma 4 12B** | Uncensored (Heretic) | [`karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** Full-VRAM + DFlash (`lossless=yes`) |
@@ -81,7 +86,8 @@ Pre-converted **Official `FITQ 1.0` (`.fitq`)** and **`FITQ-128` (`.gguf`)** bun
 
 - **Muse-Glimmer Original (`4.5bpw`)**:
   - **1× RTX 3090 24GB**: **`527.6 tok/s`** EN / **`525.4 tok/s`** KO (`lossless=yes`), **`45.62 tok/s`** AR, **`2,527 / 2,223 tok/s`** 4K / 32K Prefill, **`1,305 E2E / 1,930 dec`** @ `C=16`.
-  - **2× RTX 3090 48GB (`TP=2`, PCIe 4.0 x16 Non-NVLink)**: **`1,440 E2E / 2,116 dec`** @ `C=16` (`DP=2 DFlash-2`), **`3,260 / 2,838 tok/s`** 4K / 32K Prefill, **`9.22 GiB/GPU`** @ `128K` FP4-KV (`lossless=yes`).
+  - **2× RTX 3090 48GB (`TP=2`, PCIe 4.0 x16 Non-NVLink, `v0.8.1`)**: **`1,591 E2E / 2,342 dec`** @ `C=16` (`DP=2 DFlash-2`, opt-in I8: **`1,733 / 2,512`**), **`3,496 / 3,111 tok/s`** 4K / 32K Prefill, **`845.6 / 1,262.6`** Pure AR @ `C=32` (`lossless=yes`).
+  - **2× RTX A6000 96GB NVLink (`TP=2`, `sm_86` `NV4` `93 GB/s`, `v0.8.1`)**: **`1,852 E2E / 2,700 dec`** @ `C=16` (`DP=2 DFlash-2`, `T=0.0`, `parity=16/16`), **`4,001 / 3,571 tok/s`** 4K / 32K Prefill (`4,074` @ `cta=16`), **`951.3 / 1,404.4`** Pure AR @ `C=32` (`lossless=yes`).
   - Tier VRAM sizes: `16G-32k` `11.08 GiB` · `3.5bpw` `12.77 GiB` · `4.5bpw` `15.70 GiB` · `5.5bpw` `18.63 GiB`.
 - **Muse-Glimmer Uncensored**: Built from `OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored` (`apache-2.0`, `1,645/1,645` tensors `fitq verify` PASS).
   - Tier disk sizes: `16G-32k` `11.08 GiB` (`13.83 GB`) · `3.5bpw` `12.77 GiB` (`15.63 GB`) · `4.5bpw` `15.70 GiB` (`18.78 GB`) · `5.5bpw` `18.63 GiB` (`21.93 GB`).
@@ -402,58 +408,57 @@ Powered by Ampere `sm_86` Tensor-Core `D=256/512` `FlashPrefill` (`5.8×` / `2.7
 
 ## 2× RTX 3090 48GB (`TP=2`, PCIe 4.0 x16 Non-NVLink) Standard Benchmarks
 
-Measured on a consumer dual-GPU **`2× RTX 3090 48GB`** node (`sm_86`, `350 W` GPU 0 + `370 W` GPU 1, Linux TCC, `GDDR 836 GB/s`, `PCIe 4.0 x16`, **`NODE` host-bridge interconnect — NO NVLink**, `23.07 GiB/GPU` / `46.14 GiB` total usable VRAM, zero pre- or post-benchmark throttling) running **[`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** + `DFlash-2` (`VTQ_T4`) with `--devices 0,1 --parallel tp --tp-link auto` (**Best-of-3**, `--reps 3`, `--no-relax` 100% lossless).
+Measured on a consumer dual-GPU **`2× RTX 3090 48GB`** node (`sm_86`, stock **`350 W / 350 W`** TDP, Linux TCC, `GDDR 843 GB/s`, `PCIe 4.0 x16` `26.7 GB/s`, **`PHB` Non-P2P interconnect — NO NVLink**, `23.07 GiB/GPU` / `46.15 GiB` total usable VRAM, zero pre- or post-benchmark throttling) running **[`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** + `DFlash-2` (`VTQ_T4`) with `--devices 0,1 --parallel tp --tp-link auto` (**Best-of-3**, `--reps 3`, `--no-relax` 100% lossless, **`v0.8.1`**).
 
-- **Default 100% Lossless Collective (`Link=PCIe-Host-DMA`, `Wire=3Tier-F16`)**: Automatically selects 3-tier graph-capturable collectives with **zero host synchronization**: `1-CTA LL128` (`<= 28,672` elems), `Rotating 4-Slot Hardware Copy Engine Host-DMA` (`< 768 KiB`), and `Full-Duplex 2-Stream Pipelined DMA` (`Pipe2` / `Pipe4` `>= 768 KiB`). Multi-slot serving automatically activates **Dual-GPU Data-Parallel `DFlash-2` (`DP=2`)**, splitting slots 50/50 across GPUs `(0, 1)` directly from local rank tap buffers with zero cross-GPU tensor traffic.
-- **Same-Machine Reference**: All `1× RTX 3090` reference figures in this section were measured on GPU 0 of the **exact same machine** (`350 W`) to report true apples-to-apples scaling without hardware bias.
+- **Default 100% Lossless Collective (`Link=PCIe-Host-DMA`, `Wire=3Tier-Host-F16`, `WoMode=replicated+AG1`)**: Automatically verifies live P2P safety (rejecting forced `--tp-link p2p` cleanly on Non-P2P rigs and rolling back peer access on any probe failure), falls back safely to 3-tier graph-capturable `PCIe-Host-DMA`, and replicates `Wo` (`~0.44 GiB/GPU`) on Non-NVLink links to eliminate all 52 second `AllGather(n_embd/2)` syncs (**`156 → 104` collectives/step**, cutting `attn_comm` by **`-53%`**). Multi-slot serving automatically activates **Dual-GPU Data-Parallel `DFlash-2` (`DP=2`)** with zero cross-GPU drafter traffic.
 
-### 1. Pure Prefill (`axd vx-prefill`, `4K / 16K / 32K`, Same-Machine `1×` vs `2×` Scaling)
+### 1. Pure Prefill (`axd vx-prefill`, `4K / 16K / 32K`) & Non-P2P `TP=2` vs `PP=2` Showdown
 
-| Prompt Length (`axd vx-prefill`) | Same-Machine `1× 3090` (`INT8`) | **`2× 3090` `TP=2` (`INT8`, Default FP16 Wire)** | Scaling (`2× / 1×`) | **`2× 3090` `TP=2` (`FP4 KV`)** | *Opt-in `AXD_TP2_WIRE_I8=1` (`INT8`)* |
+Same-machine comparison on verified `350 W` `2× RTX 3090` (`PHB` Non-P2P, INT8 KV, Best-of-3):
+
+| Prompt Length (`axd vx-prefill`) | Same-Machine **`PP=2`** (`--parallel pp`) | `v0.8.0` `TP=2` (`row-sharded+AG2`) | **`v0.8.1` `TP=2` (`replicated+AG1`)** | `v0.8.1` vs `v0.8.0` | **`TP=2` vs `PP=2`** |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`4K`** (`4,096 tok`) | `2,207.1 tok/s` (`1.86 s`) | **`3,260.4 tok/s`** (`1.26 s`) | **`1.48×`** | **`3,310.8 tok/s`** (`1.24 s`) | *`3,844.3 tok/s` (`1.07 s`, `1.74×`)* |
-| **`16K`** (`16,384 tok`) | `1,859.8 tok/s` (`8.81 s`) | **`2,947.8 tok/s`** (`5.56 s`) | **`1.59×`** | **`2,994.0 tok/s`** (`5.47 s`) | *`3,363.9 tok/s` (`4.87 s`, `1.81×`)* |
-| **`32K`** (`32,768 tok`) | `1,727.3 tok/s` (`18.97 s`) | **`2,837.7 tok/s`** (`11.55 s`) | **`1.64×`** | **`2,817.5 tok/s`** (`11.63 s`) | *`3,131.6 tok/s` (`10.46 s`, `1.81×`)* |
+| **`4K`** (`4,096 tok`) | `2,413.8 tok/s` (`1.70 s`) | `3,195.0 tok/s` (`1.28 s`) | **`3,495.9 tok/s`** (`1.17 s`) | **`+9.4%`** | **`+44.8%`** |
+| **`16K`** (`16,384 tok`) | `2,269.0 tok/s` (`7.22 s`) | `3,055.8 tok/s` (`5.36 s`) | **`3,287.5 tok/s`** (`4.98 s`) | **`+7.6%`** | **`+44.9%`** |
+| **`32K`** (`32,768 tok`) | `2,123.5 tok/s` (`15.43 s`) | `2,917.4 tok/s` (`11.23 s`) | **`3,111.2 tok/s`** (`10.53 s`) | **`+6.6%`** | **`+46.5%`** |
 
-### 2. Pure AR (`M=1`) & Single-Stream Lossless `DFlash-2` (`M=16`, `sparkDash` EN & `sparkDash-KO`, `20/20 lossless=yes`)
+### 2. Pure AR (`M=1`, `TP=2` vs `PP=2`) & Single-Stream Lossless `DFlash-2` (`M=16`, EN & KO, `20/20 lossless=yes`)
 
-Even over non-NVLink `NODE` PCIe 4.0 x16, `TP=2` beats same-machine `1× 3090` on **every single prompt** — **`+41.2%`** on Pure AR (`structured_c1`: `44.07 → 62.23 tok/s`, `bench-serve C=1 Pure AR`: `41.21 → 60.82 tok/s` **`1.48×`**, `code`/`prose`: `64.06–65.08 tok/s`) and **`+5.7%` to `+18.4%`** on single-stream `DFlash-2`:
+On Non-P2P `2× RTX 3090`, **`TP=2 Host-DMA (replicated+AG1)` beats `PP=2` by `+37.5% to +42.9%` across all `M=1` AR prompts** (`60.88–62.82` vs `43.88–44.29 tok/s`, exact token parity) and boosts single-stream `DFlash-2` to **`579.16 / 609.14 tok/s` (EN)** and **`571.41 / 610.85 tok/s` (KO)**:
 
-| Suite & Prompt | Category | `1× 3090` Ref (`T=0.0`) | **`2× 3090` `TP=2` (`T=0.0`, Best-of-3)** | `E[τ]` (`T=0.0`) | vs `1×` | **`2× 3090` `TP=2` (`T=0.7`, Best-of-3)** | `E[τ]` (`T=0.7`) | Lossless |
+| Suite & Prompt | Category | Same-Machine **`PP=2`** (`T=0.0`) | **`2× 3090` `TP=2` (`T=0.0`, Best-of-3)** | `E[τ]` (`T=0.0`) | `TP` vs `PP` | **`2× 3090` `TP=2` (`T=0.7`, Best-of-3)** | `E[τ]` (`T=0.7`) | Lossless |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `sparkDash` EN — `structured_c1` (AR) | Pure AR (`M=1`) | `44.07 tok/s` | **`62.23 tok/s`** *(KO: `61.64`)* | `1.00` | **`+41.2%`** | — | — | 100% |
-| `sparkDash` EN — `structured_c1` | Structured | `485.92 tok/s` | **`535.72 tok/s`** | `15.94` | **`+10.2%`** | **`536.61 tok/s`** | `15.94` | 100% |
-| `sparkDash` EN — `code_c1` | Code | `384.11 tok/s` | **`405.90 tok/s`** | `12.14` | **`+5.7%`** | **`453.35 tok/s`** | `14.50` | 100% |
-| `sparkDash` EN — `prose_c1` | Prose | `127.68 tok/s` | **`139.48 tok/s`** | `4.18` | **`+9.2%`** | **`121.60 tok/s`** | `3.70` | 100% |
-| `sparkDash` EN — `json_c1` | Free JSON | `215.75 tok/s` | **`254.05 tok/s`** | `7.73` | **`+17.8%`** | **`296.23 tok/s`** | `8.79` | 100% |
-| `sparkDash` EN — `json_guided_c1` | JSON Schema (`valid`) | `218.22 tok/s` | **`258.33 tok/s`** | `7.50` | **`+18.4%`** | **`278.47 tok/s`** | `7.97` | 100% |
-| `sparkDash-KO` — `structured_c1` | Structured (KO) | — | **`536.14 tok/s`** | `15.94` | — | **`532.22 tok/s`** | `15.94` | 100% |
-| `sparkDash-KO` — `code_c1` | Code (KO) | — | **`385.47 tok/s`** | `11.59` | — | **`406.54 tok/s`** | `12.14` | 100% |
-| `sparkDash-KO` — `prose_c1` | Prose (KO) | — | **`108.21 tok/s`** | `3.31` | — | **`83.44 tok/s`** | `2.55` | 100% |
-| `sparkDash-KO` — `json_c1` | Free JSON (KO) | — | **`260.15 tok/s`** | `7.73` | — | **`324.61 tok/s`** | `9.81` | 100% |
-| `sparkDash-KO` — `json_guided_c1` | JSON Schema (KO, `valid`) | — | **`282.46 tok/s`** | `8.23` | — | **`307.76 tok/s`** | `8.79` | 100% |
+| `sparkDash` EN — `structured_c1` (AR) | Pure AR (`M=1`) | `43.95 tok/s` | **`62.82 tok/s`** | `1.00` | **`+42.9%`** | — | — | 100% |
+| `sparkDash` EN — `code_c1` / `prose_c1` (AR) | Pure AR (`M=1`) | `44.16 / 43.88` | **`61.64 / 62.35 tok/s`** | `1.00` | **`+39.6% / +42.1%`** | — | — | 100% |
+| `sparkDash-KO` — `structured_c1` / `code_c1` (AR) | Pure AR (`M=1`) | `43.93 / 44.29` | **`62.00 / 60.88 tok/s`** | `1.00` | **`+41.1% / +37.5%`** | — | — | 100% |
+| `sparkDash` EN — `structured_c1` | Structured (`DFlash-2`) | *(PP unsupported)* | **`579.16 tok/s`** | `15.94` | *TP-only* | **`609.14 tok/s`** | `15.94` | 100% |
+| `sparkDash` EN — `code_c1` | Code (`DFlash-2`) | *(PP unsupported)* | **`461.41 tok/s`** | `12.14` | *TP-only* | **`553.58 tok/s`** | `14.50` | 100% |
+| `sparkDash` EN — `prose_c1` | Prose (`DFlash-2`) | *(PP unsupported)* | **`161.18 tok/s`** | `3.92` | *TP-only* | **`148.12 tok/s`** | `3.92` | 100% |
+| `sparkDash` EN — `json_c1` | Free JSON (`DFlash-2`) | *(PP unsupported)* | **`296.80 tok/s`** | `7.97` | *TP-only* | **`364.14 tok/s`** | `9.11` | 100% |
+| `sparkDash` EN — `json_guided_c1` | JSON Schema (`valid`) | *(PP unsupported)* | **`306.64 tok/s`** | `7.97` | *TP-only* | **`301.15 tok/s`** | `7.97` | 100% |
+| `sparkDash-KO` — `structured_c1` | Structured (KO) | *(PP unsupported)* | **`571.41 tok/s`** | `15.94` | *TP-only* | **`610.85 tok/s`** | `15.94` | 100% |
+| `sparkDash-KO` — `code_c1` | Code (KO) | *(PP unsupported)* | **`418.57 tok/s`** | `11.09` | *TP-only* | **`487.25 tok/s`** | `12.14` | 100% |
+| `sparkDash-KO` — `prose_c1` | Prose (KO) | *(PP unsupported)* | **`129.30 tok/s`** | `3.19` | *TP-only* | **`92.95 tok/s`** | `2.43` | 100% |
+| `sparkDash-KO` — `json_c1` | Free JSON (KO) | *(PP unsupported)* | **`276.11 tok/s`** | `7.29` | *TP-only* | **`432.71 tok/s`** | `11.09` | 100% |
+| `sparkDash-KO` — `json_guided_c1` | JSON Schema (KO, `valid`) | *(PP unsupported)* | **`294.45 tok/s`** | `7.73` | *TP-only* | **`361.51 tok/s`** | `9.44` | 100% |
 
-### 3. Multi-Request Continuous Batching (`TP=2` + `DP=2 DFlash-2`, `C=1..32` Pure AR & `C=1..16` Batched `DFlash-2`)
+### 3. Multi-Request Continuous Batching (`TP=2` vs `PP=2` Pure AR `C=1..32` & `DP=2 DFlash-2` `C=1..16`)
 
-Measured with `axd bench-serve --devices 0,1 --parallel tp --ctx 4096 --max-tokens 256 --reps 3 --verify-parity` (Pure AR: `--max-slots 32 --max-tokens 128`, `13.79–14.51 GiB` FREE per GPU):
+Measured on verified `350 W` `2× RTX 3090` with `axd bench-serve --devices 0,1 --ctx 4096 --reps 3 --verify-parity` (Pure AR: `--max-slots 32 --concurrency 1,4,8,16,32 --max-tokens 128`; `DP=2 DFlash-2`: `--max-slots 16 --concurrency 1,4,8,16 --max-tokens 256`, `13.3–13.6 GiB/GPU` free):
 
-| Workload (`sparkDash`) | Concurrency | Same-Machine `1× 3090` (`T=0.0`, E2E / Dec) | **`2× 3090` Pure AR (`T=0.0`, E2E / Dec)** | **`2× 3090` `DP=2 DFlash-2` (`T=0.0`, E2E / Dec)** | `E[τ]` (`T=0.0`) | **`2× 3090` `DP=2 DFlash-2` (`T=0.7`, E2E / Dec)** | `2×` vs `1×` (DFlash E2E / Dec) | Lossless / Parity |
+| Workload (`sparkDash`) | Concurrency | Same-Machine **`PP=2`** AR (`T=0.0`, E2E / Dec) | **`2× 3090` `TP=2` Pure AR (`T=0.0`, E2E / Dec)** | `TP` vs `PP` AR | **`2× 3090` `DP=2 DFlash-2` (`T=0.0`, E2E / Dec)** | `E[τ]` (`T=0.0`) | **`2× 3090` `DP=2 DFlash-2` (`T=0.7`, E2E / Dec)** | Lossless / Parity |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`structured_c16`** | **`C=1`** | `394.58 / 470.06` *(AR `40.17/41.21`)* | `58.86 / 60.82 tok/s` | **`457.04 / 538.53 tok/s`** | `15.94` | **`475.01 / 557.99 tok/s`** | **`+15.8%` / `+14.6%`** | 100% (`1/1`) |
-| **`structured_c16`** | **`C=4`** | `783.10 / 1,035.59` *(AR `129.82/140.67`)* | `183.97 / 199.86 tok/s` | **`972.86 / 1,252.56 tok/s`** (`243.2/u`) | `15.94` | **`975.29 / 1,238.57 tok/s`** | **`+24.2%` / `+21.0%`** | 100% (`4/4`) |
-| **`structured_c16`** | **`C=8`** | `952.82 / 1,362.91` *(AR `232.17/273.51`)* | `312.70 / 362.37 tok/s` | **`1,282.75 / 1,804.89 tok/s`** (`160.3/u`) | `15.94` | **`1,262.61 / 1,757.93 tok/s`** | **`+34.6%` / `+32.4%`** | 100% (`8/8`) |
-| **`structured_c16`** | **`C=16`** | `997.38 / 1,481.96` *(AR `387.12/522.02`)* | `511.67 / 657.33 tok/s` | **`1,440.42 / 2,115.64 tok/s`** (`90.0/u`) | `15.94` | **`1,408.10 / 2,040.19 tok/s`** (`88.0/u`) | **`+44.4%` / `+42.8%`** | 100% (**`16/16`**) |
-| **`structured_c16`** | **`C=32`** | *(24 GB `max_slots=32` tight)* | **`748.35 / 1,105.97 tok/s`** (`23.4/u`, **`18.2×`**) | — | `1.00` | — | — | 100% (**`16/16`**) |
-| **`code_c16`** | **`C=1`** | — | `59.68 / 61.88 tok/s` | **`375.31 / 432.73 tok/s`** | `12.75` | **`335.27 / 498.41 tok/s`** (`14.50`) | — | 100% (`1/1`) |
-| **`code_c16`** | **`C=4`** | — | `184.11 / 202.95 tok/s` | **`691.51 / 843.69 tok/s`** (`172.9/u`) | `10.97` | **`567.86 / 688.84 tok/s`** (`10.52`) | — | 100% (`4/4`) |
-| **`code_c16`** | **`C=8`** | `652.09 / 824.54` | `310.78 / 369.61 tok/s` | **`829.66 / 1,066.14 tok/s`** (`103.7/u`) | `10.30` | **`751.65 / 970.58 tok/s`** (`10.11`) | **`+27.2%` / `+29.3%`** | 100% (`7/8`) |
-| **`code_c16`** | **`C=16`** | `610.19 / 817.42` | `471.17 / 630.62 tok/s` | **`861.03 / 1,139.68 tok/s`** (`53.8/u`) | `9.68` | **`827.63 / 1,085.59 tok/s`** (`9.88`) | **`+41.1%` / `+39.4%`** | 100% (`10/16`) |
-| **`code_c16`** | **`C=32`** | — | **`674.32 / 1,055.99 tok/s`** (`21.1/u`, **`17.1×`**) | — | `1.00` | — | — | 100% (**`16/16`**) |
-| **`structured_c16` (`FP4-KV`)** | **`C=8` / `C=16`** | — | *(Single-stream FP4: `509.39` struct / `393.49` code)* | **`1,060.20 / 1,420.51`** · **`1,114.30 / 1,555.11`** | `15.94` | *(`340.9 MiB/GPU` KV, `+14.20 GiB/GPU` free)* | — | 100% (`lossless=yes`) |
-| *Opt-in `AXD_TP2_WIRE_I8=1`* | **`C=16`** (`structured_c16`) | `997.38 / 1,481.96` | — | *`1,577.91 / 2,316.36 tok/s`* (`98.6/u`, TTFT `51.2 ms`) | `15.94` | *(Per-128 block-scaled INT8 PCIe collective)* | *`+58.2%` / `+56.3%`* | `16/16` (`opt-in`) |
+| **`structured_c16`** | **`C=1`** | `41.81 / 42.83 tok/s` | **`61.43 / 63.35 tok/s`** | **`+46.9% / +47.9%`** | **`510.82 / 604.45 tok/s`** | `15.94` | **`511.13 / 603.09 tok/s`** | 100% (`1/1`) |
+| **`structured_c16`** | **`C=4`** | `145.08 / 151.03 tok/s` | **`207.42 / 225.19 tok/s`** | **`+43.0% / +49.1%`** | **`1,083.75 / 1,393.65 tok/s`** (`270.9/u`) | `15.94` | **`1,073.04 / 1,377.40 tok/s`** | 100% (`4/4`) |
+| **`structured_c16`** | **`C=8`** | `251.84 / 266.82 tok/s` | **`356.82 / 414.31 tok/s`** | **`+41.7% / +55.3%`** | **`1,411.13 / 1,979.52 tok/s`** (`176.4/u`) | `15.94` | **`1,391.75 / 1,942.79 tok/s`** | 100% (`8/8`) |
+| **`structured_c16`** | **`C=16`** | `396.68 / 431.43 tok/s` | **`580.40 / 750.30 tok/s`** | **`+46.3% / +73.9%`** | **`1,590.70 / 2,342.11 tok/s`** (`99.4/u`) | `15.94` | **`1,562.21 / 2,280.61 tok/s`** (`97.6/u`) | 100% (**`16/16`**) |
+| **`structured_c16`** | **`C=32`** | `534.99 / 601.80 tok/s` (`TTFT 97.2 ms`) | **`845.62 / 1,262.64 tok/s`** (`TTFT 50.8 ms`) | **`+58.1% / 2.10×`** | — | `1.00` | — | 100% (**`16/16`**) |
+| **`code_c16`** | **`C=1` / `C=4`** | — | — | — | **`420.26 / 486.11`** · **`737.32 / 894.02 tok/s`** | `12.75` / `10.74` | — | 100% (`1/1`, `3/4`) |
+| **`code_c16`** | **`C=8` / `C=16`** | — | — | — | **`887.97 / 1,125.55`** · **`946.34 / 1,252.81 tok/s`** | `9.90` / `9.73` | — | 100% (`8/8`, `11/16`) |
+| *Opt-in `AXD_TP2_WIRE_I8=1`* | **`C=16`** (`structured_c16`) | — | — | — | *`1,733.27 / 2,512.24 tok/s`* (`108.3/u`, `TTFT 45.5 ms`) | `15.94` | *(Per-128 block-scaled INT8 PCIe collective)* | `16/16` (`opt-in`) |
 
-- **Default Lossless Wire Policy**: `TP=2` defaults to **`3Tier-F16`** (`PCIe-Host-DMA`), achieving `lossless=yes` on all runs and **100% exact `C=1` parity on `structured_c16` (`16/16`)** (minor `code_c16` parity differences at `C>=8`, `7/8` and `10/16`, stem from near-tie greedy FP32 accumulation order between `M=1` GEMV and batched `M>=4` Tensor-Core GEMM).
-- **Opt-In INT8 Wire (`AXD_TP2_WIRE_I8=1`)**: `blk128` per-128-element block-scaled INT8 wire (`1.031 B/elem`) is **strictly opt-in** for maximum throughput (`+9.5%` decode / `+17.9%` 4K prefill) because 8-bit collective quantization can trigger minor greedy tie-breaker drift on high-entropy prose/JSON tokens.
+- **Empirical Non-P2P `--parallel auto` Policy**: Because `TP=2 Host-DMA (replicated+AG1)` beats `PP=2` across **100% of workloads** (`+45%` prefill, `+41%` `M=1` AR, `+58%` E2E / `2.10×` pure decode at `C=32`, `-47.7%` TTFT, plus exclusive `DFlash-2` support), `--parallel auto` automatically selects **`TP=2`** on symmetric Full-VRAM 2-GPU FITQ 1.0 pairs even without P2P/NVLink, and falls back to **`PP`** only for asymmetric GPUs (`<70%` free VRAM ratio), Full-VRAM overflow, GGUF, or `>2` GPUs.
+- **Default Lossless Wire Policy**: `TP=2` defaults to **`3Tier-F16`**, achieving `lossless=yes` on all runs and **100% exact `C=1` parity on `structured_c16` (`16/16`)** (minor `code_c16` parity diffs at `C>=4` stem from near-tie greedy FP32 accumulation order between `M=1` GEMV and batched `M>=4` Tensor-Core GEMM). `AXD_TP2_WIRE_I8=1` (`blk128` INT8 wire) remains strictly opt-in.
 
 ### 4. Per-GPU VRAM & Sharded KV Capacity (`axd plan --devices 0,1 --parallel tp`)
 
@@ -465,6 +470,44 @@ Sharding weights, KV heads (`sharded-2x`), and LM head across two 24 GB GPUs cut
 | **`32K`** (`32,768`, `2× 3090` `TP=2`) | INT8 / **FP4** | `132.9` / **`72.5 MiB`** | `1.50` / **`1.55 GiB`** | `9.11` / **`9.05 GiB`** | **`+13.96` / `+14.02 GiB`** |
 | **`64K`** (`65,536`, `2× 3090` `TP=2`) | INT8 / **FP4** | `240.2` / **`131.0 MiB`** | `3.02` / **`3.12 GiB`** | `9.21` / **`9.11 GiB`** | **`+13.86` / `+13.96 GiB`** |
 | **`128K`** (`131,072`, `2× 3090` `TP=2`) | INT8 / **FP4** | `454.7` / **`248.0 MiB`** | `6.06` / **`6.26 GiB`** | `9.42` / **`9.22 GiB`** | **`+13.65` / `+13.85 GiB`** |
+
+---
+
+## 2× RTX A6000 96GB (`TP=2`, NVLink 3.0 `NV4` `93 GB/s`) Standard Benchmarks
+
+Measured on a verified **`2× NVIDIA RTX A6000 96GB NVLink`** node (`sm_86` GA102 — identical architecture and 2-bridge `NV4` NVLink 3.0 interconnect to `2× RTX 3090 NVLink`, stock **`300 W / 300 W`** TDP, `GDDR6 682 GB/s`, `PCIe 3.0 x16` `11.8–13.2 GB/s`, `NV4` `P2P_BIDIR_BW = 101.9 GB/s`, live Stage-2 probe **`92.2–93.2 GB/s`**, zero thermal/power throttling) running **[`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** + `DFlash-2` (`VTQ_T4`) (**Best-of-3**, `--reps 3`, `--no-relax` 100% lossless, **`v0.8.1`**).
+
+- **3-Tier Graph-Capturable NVLink-P2P (`Link=NVLink-P2P(93 GB/s)`, `Wire=3Tier-P2P-F16`)**: Automatically selects `1-CTA Direct-Push` (`<= 16,384` elems), `Bounded-CTA <=32 Direct-Push` (`<= 524,288` elems, zero deadlocks), and `Graph-Capturable UVA D2D P2P DMA` (`> 524,288` elems, `cudaMemcpyAsync(D2D)` + 1-thread VRAM flag). On NVLink, `WoMode` automatically switches to **`row-sharded+AG2`** (beating `replicated+AG1` by `+2.2%` on `M=1` AR and winning `C=1..32` serving while saving `0.51 GiB/GPU` VRAM).
+
+### 1. Same-Machine Scaling: `1× A6000` vs `2× PCIe 3.0 Host-DMA` vs `2× NVLink-P2P` (Prefill & Pure AR `C=1..32`)
+
+| Workload (`Muse-Glimmer-30B 4.5bpw`, INT8 KV) | Same-Machine `1× A6000` | Same-Machine `2× Host-DMA` (`--tp-link host`) | **`2× NVLink-P2P` (`--tp-link auto`)** | `NVLink` vs `Host-DMA` | `NVLink` vs `1×` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Pure Prefill `4K`** (`vx-prefill`) | `2,302.2 tok/s` | `2,393.5 tok/s` | **`4,000.8 tok/s`** *(`cta=16`: **`4,073.7`**)* | **`+67.2%`** (`1.67×`) | **`1.74×–1.77×`** |
+| **Pure Prefill `16K`** (`vx-prefill`) | `2,163.1 tok/s` | `2,323.0 tok/s` | **`3,799.0 tok/s`** *(`cta=16`: **`3,859.9`**)* | **`+63.5%`** (`1.64×`) | **`1.76×–1.78×`** |
+| **Pure Prefill `32K`** (`vx-prefill`) | `2,012.9 tok/s` | `2,244.2 tok/s` | **`3,570.6 tok/s`** | **`+59.1%`** (`1.59×`) | **`1.77×`** |
+| **Pure AR `M=1`** (`structured` / `code` / `prose`) | `37.87 / 37.80 / 37.78` | `53.43 / 52.64 / 53.16` | **`55.34 / 54.51 / 55.12 tok/s`** | **`+3.6%`** | **`1.46×`** |
+| **`bench-serve` Pure AR `C=1`** (E2E / Dec) | `34.89 / 35.65` | `52.60 / 54.45` | **`55.54 / 56.78 tok/s`** (`1/1`) | **`+5.6%`** | **`1.59×`** |
+| **`bench-serve` Pure AR `C=4`** (E2E / Dec) | `129.50 / 138.91` | `180.22 / 200.09` | **`198.19 / 212.02 tok/s`** (`4/4`) | **`+10.0%`** | **`1.53×`** |
+| **`bench-serve` Pure AR `C=8`** (E2E / Dec) | `238.81 / 272.80` | `296.12 / 354.65` | **`359.61 / 409.42 tok/s`** (`8/8`) | **`+21.4%`** | **`1.51×`** |
+| **`bench-serve` Pure AR `C=16`** (E2E / Dec) | `412.11 / 525.31` | `453.20 / 607.92` | **`616.45 / 778.07 tok/s`** (`16/16`) | **`+36.0%`** | **`1.50×`** |
+| **`bench-serve` Pure AR `C=32`** (E2E / Dec) | `628.87 / 934.60` | `633.93 / 989.69` (`TTFT 73.6 ms`) | **`951.31 / 1,404.40 tok/s`** (`TTFT 44.1 ms`, `16/16`) | **`+50.1% / +41.9%`** | **`1.51×`** |
+
+### 2. Single-Stream & Batched `DP=2 DFlash-2` on NVLink (`T=0.0` & `T=0.7`, 100% Lossless, Default FP16 Wire)
+
+| Suite / Workload (`sparkDash` EN & KO) | Concurrency / Mode | Same-Machine `Host-DMA` (`T=0.0`, E2E / Dec) | **`2× A6000 NVLink-P2P` (`T=0.0`, Best-of-3)** | `E[τ]` (`T=0.0`) | **`2× A6000 NVLink-P2P` (`T=0.7`, Best-of-3)** | `E[τ]` (`T=0.7`) | `NVLink` vs `Host-DMA` / Parity |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`structured_c1` (EN / KO)** | `C=1` Single-Stream | — | **`583.73`** / **`581.09 tok/s`** | `15.94` | **`625.84`** / **`623.74 tok/s`** | `15.94` | `lossless=yes` |
+| **`code_c1` (EN / KO)** | `C=1` Single-Stream | — | **`466.65`** / **`442.94 tok/s`** | `12.14` / `11.59` | **`567.02`** / **`489.52 tok/s`** | `14.50` / `12.14` | `lossless=yes` |
+| **`prose_c1` (EN / KO)** | `C=1` Single-Stream | — | **`158.85`** / **`121.68 tok/s`** | `4.32` / `3.31` | **`149.23`** / **`92.04 tok/s`** | `3.81` / `2.34` | `lossless=yes` |
+| **`json_c1` (EN / KO)** | `C=1` Free JSON | — | **`282.19`** / **`287.36 tok/s`** | `7.50` / `7.73` | **`382.55`** / **`426.72 tok/s`** | `9.44` / `10.62` | `lossless=yes` |
+| **`json_guided_c1` (EN / KO)** | `C=1` JSON Schema | — | **`285.11`** / **`320.71 tok/s`** | `7.29` / `8.23` | **`310.14`** / **`342.13 tok/s`** | `7.97` / `8.79` | `lossless=yes` |
+| **`structured_c16`** (`DP=2 DFlash-2`) | **`C=1`** (E2E / Dec) | `426.00 / 510.47 tok/s` | **`542.54 / 630.62 tok/s`** | `15.94` | **`534.07 / 620.34 tok/s`** | `15.94` | **`+27.4%`** (`1/1`) |
+| **`structured_c16`** (`DP=2 DFlash-2`) | **`C=4`** (E2E / Dec) | `868.19 / 1,156.40 tok/s` | **`1,259.14 / 1,610.64 tok/s`** (`314.8/u`) | `15.94` | **`1,225.31 / 1,562.88 tok/s`** | `15.94` | **`+45.0%`** (`4/4`) |
+| **`structured_c16`** (`DP=2 DFlash-2`) | **`C=8`** (E2E / Dec) | `1,030.18 / 1,461.41 tok/s` | **`1,655.87 / 2,318.14 tok/s`** (`207.0/u`) | `15.94` | **`1,619.17 / 2,250.22 tok/s`** | `15.94` | **`+60.7%`** (`8/8`) |
+| **`structured_c16`** (`DP=2 DFlash-2`) | **`C=16`** (E2E / Dec) | `1,203.65 / 1,825.45 tok/s` (`TTFT 72.2 ms`) | **`1,852.48 / 2,699.60 tok/s`** (`115.8/u`, `TTFT 42.9 ms`) | `15.94` | **`1,813.08 / 2,621.55 tok/s`** (`113.3/u`) | `15.94` | **`+53.9%`** (**`16/16`**) |
+| **`code_c16`** (`DP=2 DFlash-2`) | **`C=1` / `C=4`** | — | **`442.25 / 504.26`** · **`872.15 / 1,063.29 tok/s`** | `12.75` / `10.97` | — | — | 100% (`1/1`, `4/4`) |
+| **`code_c16`** (`DP=2 DFlash-2`) | **`C=8` / `C=16`** | — | **`1,051.68 / 1,337.01`** · **`1,091.73 / 1,434.14 tok/s`** (`TTFT 50.4 ms`) | `10.30` / `9.75` | — | — | 100% (`7/8`, `11/16`) |
 
 ---
 
@@ -599,12 +642,13 @@ Measured on local hardware using the standard **`sparkDash` EN** & **`sparkDash-
   - **CUDA & Windows**: CUDA 12.x/13.x (`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 CLI (`utf8.manifest` + `CommandLineToArgvW`), WDDM single-deduction planner (`--vram-margin-mb`).
   - **Correctness & Tokenization**: `DFlash-2` selector `__syncthreads()` race fix, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, and strict lossless default (`--relax 0.0`).
 
-### 4. `v0.8.0` Native Dual-GPU Tensor Parallelism (`TP=2`) & `DP=2` Speculative Decoding
-- **`Fitq1Tp2Backend` & `DualRankExecutor`**: Lock-free dual-worker rank executor (`--devices 0,1 --parallel tp`) with rotation-aligned horizontal FFN slicing (`lcm(rot_out, rot_in)`), `sharded-2x` KV heads, row-sharded `o_proj` + AllGather (`WoMode=row-sharded+AG`), and distributed Vocab-Sharded LM Head (exact distributed argmax + online-LSE `T>0` SpecInfer sampling across ranks).
-- **3-Tier Adaptive Graph-Capturable Collectives (`--tp-link auto|p2p|host`)**:
-  - **Direct-Push P2P LL128** on NVLink / P2P-capable bridges (`cudaDeviceCanAccessPeer`).
-  - **Zero-Host-Sync `PCIe-Host-DMA`** on consumer `NODE` / `SYS` PCIe topologies: Tier 1 `1-CTA LL128` (`<= 28,672` elems, single 64B flag, bit-symmetric Rank 0 == Rank 1), Tier 2 `Rotating 4-Slot Hardware Copy Engine Host-DMA` (`< 768 KiB`), and Tier 3 `Full-Duplex 2-Stream Pipelined DMA` (`Pipe2` / `Pipe4` `>= 768 KiB`, overlapping `D2H || H2D` via `comm_rx_stream`). Optional opt-in `AXD_TP2_WIRE_I8=1` (`blk128` INT8 collective wire).
-- **Dual-GPU Data-Parallel `DFlash-2` (`DP=2`)**: Automatically enabled on `TP=2` when `max_slots >= 2`, splitting batched speculative drafting (`propose_batch` & `ingest_batch_indexed_taps`) 50/50 across GPUs `(0, 1)` directly from each GPU's local target tap buffer with zero cross-GPU tensor traffic.
+### 4. `v0.8.0 / v0.8.1` Native Dual-GPU Tensor Parallelism (`TP=2`) & `DP=2` Speculative Decoding
+- **`Fitq1Tp2Backend` & `DualRankExecutor`**: Lock-free dual-worker rank executor (`--devices 0,1 --parallel tp`) with rotation-aligned horizontal FFN slicing (`lcm(rot_out, rot_in)`), `sharded-2x` KV heads, link-aware `WoMode` (**`replicated+AG1`** cutting `156 → 104` collectives/step on PCIe/Host-DMA vs **`row-sharded+AG2`** saving 50% `Wo` reads & `0.51 GiB/GPU` on NVLink), and distributed Vocab-Sharded LM Head (exact distributed argmax + online-LSE `T>0` SpecInfer sampling).
+- **Hardened 2-Stage Live P2P Safety Gate & 3-Tier Graph-Capturable Collectives (`--tp-link auto|p2p|host`)**:
+  - **Live 2-Stage P2P Probe + Automatic Rollback**: Verifies `cudaDeviceCanAccessPeer`, runs live Stage 1A (`1-CTA`), Stage 1B (`<=16-CTA` AllReduce & AllGather), and Stage 2 (`8 MiB` bidirectional UVA `cudaMemcpyAsync(D2D)` + bit-exact verify + `>= 6 GB/s` floor). Any failure cleanly rolls back `cudaDeviceDisablePeerAccess` and falls back to Host-DMA (`--tp-link auto`) or fails cleanly (`--tp-link p2p`).
+  - **3-Tier Direct-Push P2P (`NVLink-P2P` & `PCIe-P2P`)**: Tier 1 `1-CTA Direct-Push` (`<= 16K` elems), Tier 2 deadlock-free `Bounded-CTA` (`<=16` PCIe / `<=32` NVLink, strictly `<= min_sm_count`), and Tier 3 **Graph-Capturable UVA `cudaMemcpyAsync(D2D)`** (`> 128K` PCIe / `> 512K` NVLink, 4-slot peer RX + 1-thread VRAM flag, zero host sync, `cudaStreamBeginCapture`-safe!).
+  - **Zero-Host-Sync `PCIe-Host-DMA`** on Non-P2P `PHB`/`NODE`/`SYS` topologies: Tier 1 `1-CTA LL128` (`<= 28,672` elems), Tier 2 `4-Slot Hardware Copy Engine Host-DMA`, and Tier 3 `Full-Duplex 2-Stream Pipelined DMA` (`Pipe2`/`Pipe4`). Opt-in `AXD_TP2_WIRE_I8=1` (`blk128` INT8 wire).
+- **Dual-GPU Data-Parallel `DFlash-2` (`DP=2`) & `PP` (`max_slots=1`) Fix**: Automatically splits batched speculative drafting 50/50 across GPUs `(0, 1)` directly from local rank tap buffers with zero cross-GPU drafter traffic. Also fixes `PipelineEngineBackend` (`--parallel pp`) `max_slots=1` batch-descriptor allocation & commit paths uniformly across both `Fitq1EngineBackend` and `GgufEngineBackend`.
 
 ---
 

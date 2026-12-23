@@ -100,6 +100,7 @@ struct PlanOptions {
   ParallelPref parallel_pref = ParallelPref::Auto;
   TpLinkMode tp_link_mode = TpLinkMode::Auto;
   int tp_world = 1;                      // 1 = single GPU or PP, 2 = 2-GPU Tensor Parallelism (`TP=2`)
+  bool tp_p2p = false;                   // True when TP=2 peers report direct bidirectional P2P (PCIe P2P or NVLink)
   bool tp_nvlink = false;                // True when TP=2 peers communicate over fast NVLink (>= 50 GB/s)
   bool tp_keep_full_head_on_rank0 = false;  // True when Rank 0 retains full [0, n_vocab) LM head for TP=1 DFlash sharing
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
@@ -174,6 +175,7 @@ struct SplitPlan {
   std::vector<uint64_t> per_gpu_vram_budget_bytes;     // Usable VRAM budget per GPU (size == max(1, devices))
   std::vector<uint64_t> per_gpu_mandatory_vram_bytes;  // KV + workspace + drafter + pinned head/attn per GPU
   int tp_world = 1;                      // 1 = single GPU or PP, 2 = 2-GPU Tensor Parallelism (`TP=2`)
+  bool tp_p2p = false;
   bool tp_nvlink = false;
   std::string tp_link_label = "single-gpu";
   int paged_kv_global_blocks = 0;        // Dynamic paged block pool count for global layers (16 tok/block)

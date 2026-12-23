@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 
+#include "multi/collective_policy.h"
 #include "probe/probe.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -934,42 +935,13 @@ void measure_p2p_pair_bandwidth(int dev_a, int dev_b, bool p2p_ok, double& uni_g
   cudaStream_t sa = nullptr, sb = nullptr;
   cudaEvent_t ea0 = nullptr, ea1 = nullptr, eb0 = nullptr, eb1 = nullptr;
   bool enabled_ab = false, enabled_ba = false;
-  if (cudaSetDevice(dev_a) != cudaSuccess) return;
-  {
-    const cudaError_t pe = cudaDeviceEnablePeerAccess(dev_b, 0);
-    if (pe == cudaSuccess) {
-      enabled_ab = true;
-    } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
-      (void)cudaGetLastError();
-    } else {
-      (void)cudaGetLastError();
-      return;
-    }
-  }
-  if (cudaSetDevice(dev_b) != cudaSuccess) {
-    if (enabled_ab) {
-      cudaSetDevice(dev_a);
-      (void)cudaDeviceDisablePeerAccess(dev_b);
-      (void)cudaGetLastError();
-    }
+  if (!acquire_peer_access(dev_a, dev_b)) return;
+  enabled_ab = true;
+  if (!acquire_peer_access(dev_b, dev_a)) {
+    release_peer_access(dev_a, dev_b);
     return;
   }
-  {
-    const cudaError_t pe = cudaDeviceEnablePeerAccess(dev_a, 0);
-    if (pe == cudaSuccess) {
-      enabled_ba = true;
-    } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
-      (void)cudaGetLastError();
-    } else {
-      (void)cudaGetLastError();
-      if (enabled_ab) {
-        cudaSetDevice(dev_a);
-        (void)cudaDeviceDisablePeerAccess(dev_b);
-        (void)cudaGetLastError();
-      }
-      return;
-    }
-  }
+  enabled_ba = true;
   bool ok = true;
   if (cudaSetDevice(dev_a) != cudaSuccess || cudaMalloc(&da, bytes) != cudaSuccess ||
       cudaStreamCreateWithFlags(&sa, cudaStreamNonBlocking) != cudaSuccess ||
@@ -1025,19 +997,13 @@ void measure_p2p_pair_bandwidth(int dev_a, int dev_b, bool p2p_ok, double& uni_g
   if (ea1) cudaEventDestroy(ea1);
   if (sa) cudaStreamDestroy(sa);
   if (da) cudaFree(da);
-  if (enabled_ab) {
-    (void)cudaDeviceDisablePeerAccess(dev_b);
-    (void)cudaGetLastError();
-  }
   cudaSetDevice(dev_b);
   if (eb0) cudaEventDestroy(eb0);
   if (eb1) cudaEventDestroy(eb1);
   if (sb) cudaStreamDestroy(sb);
   if (db) cudaFree(db);
-  if (enabled_ba) {
-    (void)cudaDeviceDisablePeerAccess(dev_a);
-    (void)cudaGetLastError();
-  }
+  if (enabled_ab) release_peer_access(dev_a, dev_b);
+  if (enabled_ba) release_peer_access(dev_b, dev_a);
 }
 
 }  // namespace
@@ -1336,6 +1302,59 @@ bool all_pairs_nvlink(const std::vector<int>& devs) {
     }
   }
   return true;
+}
+
+bool all_pairs_p2p(const std::vector<int>& devs) {
+  const size_t n = devs.size();
+  if (n < 2) return false;
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      const int da = devs[i], db = devs[j];
+      if (da == db) continue;
+      int ok_ab = 0, ok_ba = 0;
+      if (cudaDeviceCanAccessPeer(&ok_ab, da, db) != cudaSuccess || !ok_ab ||
+          cudaDeviceCanAccessPeer(&ok_ba, db, da) != cudaSuccess || !ok_ba) {
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+namespace {
+axd::multi::PeerAccessLedger& global_peer_access_ledger() {
+  static axd::multi::PeerAccessLedger ledger;
+  return ledger;
+}
+}  // namespace
+
+bool acquire_peer_access(int src_dev, int peer_dev) {
+  return global_peer_access_ledger().acquire(src_dev, peer_dev, [](int sd, int pd) {
+    ScopedCudaDevice guard;
+    if (cudaSetDevice(sd) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return axd::multi::PeerEnableOutcome::Failed;
+    }
+    const cudaError_t e = cudaDeviceEnablePeerAccess(pd, 0);
+    if (e == cudaSuccess) return axd::multi::PeerEnableOutcome::EnabledNow;
+    if (e == cudaErrorPeerAccessAlreadyEnabled) {
+      (void)cudaGetLastError();
+      return axd::multi::PeerEnableOutcome::AlreadyEnabled;
+    }
+    (void)cudaGetLastError();
+    return axd::multi::PeerEnableOutcome::Failed;
+  });
+}
+
+void release_peer_access(int src_dev, int peer_dev) noexcept {
+  global_peer_access_ledger().release(src_dev, peer_dev, [](int sd, int pd) {
+    ScopedCudaDevice guard;
+    if (cudaSetDevice(sd) == cudaSuccess) {
+      (void)cudaDeviceDisablePeerAccess(pd);
+    }
+    (void)cudaGetLastError();
+  });
 }
 
 }  // namespace vx::probe

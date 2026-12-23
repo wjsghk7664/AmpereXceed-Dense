@@ -3680,6 +3680,7 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
   sendBtn.className = "danger";
 
   let turnFailed = false;
+  let turnErrorMsg = "";
   let aborted = false;
   let sawDone = false;
   let sawFinishReason = false;
@@ -3727,7 +3728,7 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
       top_p: parseFloat($("topP").value || "1"),
       top_k: parseInt($("topK").value || "0", 10),
       min_p: parseFloat($("minP").value || "0"),
-      repeat_penalty: parseFloat($("repPen").value || "1"),
+      repetition_penalty: parseFloat($("repPen").value || "1"),
       max_tokens: parseInt($("maxTok").value || "4096", 10),
       reasoning_effort: $("reasonSel").value || "auto"
     };
@@ -3743,9 +3744,7 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
     });
     if (!resp.ok){
       turnFailed = true;
-      aMsg.text = `HTTP ${resp.status}: ` + await resp.text();
-      const dom = getStreamingDomTarget(c.id, aMsg.id);
-      if (dom) dom.bodyEl.textContent = aMsg.text;
+      turnErrorMsg = `HTTP ${resp.status}: ` + await resp.text();
       return;
     }
     const reader = resp.body.getReader();
@@ -3807,7 +3806,7 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
       aborted = true;
     } else {
       turnFailed = true;
-      aMsg.text += `\n[Error: ${e.message}]`;
+      turnErrorMsg = `Error: ${e && e.message ? e.message : String(e)}`;
     }
   } finally {
     if (abortCtrl && abortCtrl.signal && abortCtrl.signal.aborted) aborted = true;
@@ -3865,6 +3864,27 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
         if (activeChatId === c.id) renderChat();
       }
     } else {
+      // R17 P1-6: Apply completion validation to normal sends too — NEVER persist HTTP/network errors
+      // or failed streams as assistant history or re-send them in subsequent `/v1/chat/completions` prompts!
+      const hasAnyModelOutput = Boolean(
+        hasFinalAnswer || (aMsg.reasoning && aMsg.reasoning.trim().length > 0));
+      const canCommitNormal = !turnFailed && (
+        aborted
+          ? hasAnyModelOutput
+          : (sawDone && sawFinishReason && finishReason !== "error" && finishReason !== "content_filter" && hasAnyModelOutput));
+      if (!canCommitNormal) {
+        const curIdx = c.messages.findIndex(m => m && m.id === aMsg.id);
+        if (curIdx >= 0) c.messages.splice(curIdx, 1);
+        if (!aborted) {
+          showTransientNotice(turnErrorMsg || ("Request failed (" + (finishReason || "incomplete stream") + ")."));
+        }
+        turnBusy = false;
+        activeTurnChatId = null;
+        renderSidebar();
+        if (activeChatId === c.id) { renderChat(); promptEl.focus(); }
+        pollStatus();
+        return;
+      }
       const saveRes = await saveChatLocked(c, {
         allowCreate: false,
         baseRev: turnBaseRev,

@@ -29,6 +29,14 @@ struct DeviceFaultError : Error {
       : Error(std::move(msg)), device(dev_) {}
 };
 
+// Raised when a multi-GPU collective fault (e.g., TP=2 watchdog timeout) forces the backend to
+// discard ALL KV slots (contiguous, paged pool, and radix prefix cache) across the engine.
+// Multi-slot schedulers catching this MUST fail every active slot sharing the engine and clear
+// cached prefix/drafter state rather than resuming surviving slots with KV length 0.
+struct KvInvalidatedError : Error {
+  using Error::Error;
+};
+
 template <class... A>
 [[noreturn]] inline void fail(std::format_string<A...> fmt, A&&... a) {
   throw Error(std::format(fmt, std::forward<A>(a)...));
@@ -47,6 +55,11 @@ template <class... A>
 template <class... A>
 [[noreturn]] inline void fail_device(int dev, std::format_string<A...> fmt, A&&... a) {
   throw DeviceFaultError(dev, std::format(fmt, std::forward<A>(a)...));
+}
+
+template <class... A>
+[[noreturn]] inline void fail_kv_invalidated(std::format_string<A...> fmt, A&&... a) {
+  throw KvInvalidatedError(std::format(fmt, std::forward<A>(a)...));
 }
 
 }  // namespace vx

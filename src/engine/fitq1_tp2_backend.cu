@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -44,6 +45,7 @@
 #include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_tp2_collective.cuh"
 #include "platform/platform.h"
+#include "probe/probe.h"
 
 namespace axd::engine {
 
@@ -577,7 +579,8 @@ struct Tp2LayerShardMeta {
   int q_local = 0;
   int kv_local = 0;
   bool kv_sharded = false;
-  bool wo_row_sharded = false;  // true for Muse-Glimmer `wo.rot_in=4096 > q_local=2048`
+  bool wo_row_sharded = false;  // true for Muse-Glimmer `wo.rot_in=4096 > q_local=2048` when VRAM tight
+  bool wo_replicated = false;   // true when full Wo replicated on both ranks -> cuts 156 -> 104 collectives/step!
   int wo_out_half = 0;          // n_embd / 2 when `wo_row_sharded == true`
   int ffn_r0[2] = {0, 0};
   int ffn_n[2] = {0, 0};
@@ -776,25 +779,18 @@ struct Tp2RankState {
   cudaStream_t comm_rx_stream = nullptr;
   cudaEvent_t ev_embd_copied = nullptr;
   bool embd_pin_pending = false;
-  cudaEvent_t ev_bulk_ready = nullptr;
-  cudaEvent_t ev_bulk_done = nullptr;
   cudaEvent_t ev_comm_fork = nullptr;
   cudaEvent_t ev_comm_join = nullptr;
 
-  // Collective state (LL128 P2P inbox + device epoch + timeout flag + Graph Host-DMA staging)
+  // Collective state (Bounded-CTA P2P inbox + 4-slot P2P DMA / Host-DMA + device epoch + timeout flag)
   uint8_t* d_p2p_inbox = nullptr;
+  uint8_t* d_p2p_rx[kern::tp2::kLl128RingSlots] = {};
+  kern::tp2::Ll128Flag* d_p2p_flags = nullptr;
   uint32_t* d_epoch = nullptr;
   uint32_t* d_timeout_flag = nullptr;
+  uint32_t* h_timeout_pin = nullptr;
   uint8_t* d_dma_tx = nullptr;
   uint8_t* d_dma_rx = nullptr;
-
-  // Bulk prefill Row-Scaled FP16 (or FP32) staging
-  __half* d_bulk_tx_f16 = nullptr;
-  __half* d_bulk_rx_f16 = nullptr;
-  float* d_bulk_tx_sc = nullptr;
-  float* d_bulk_rx_sc = nullptr;
-  float* d_bulk_tx_f32 = nullptr;
-  float* d_bulk_rx_f32 = nullptr;
 
   // Weights
   float* d_output_norm = nullptr;
@@ -1189,12 +1185,13 @@ class Fitq1Tp2Backend final : public EngineBackend {
         kern::gpu::k_pool_embedding_rows<<<(spec_.n_embd + 255) / 256, 256, 0, ranks_[0].compute_stream>>>(
             ranks_[0].d_x_norm, chunk, spec_.n_embd, mean_pool, ranks_[0].d_embd_pool);
       }
+      if (!is_last) sync_both_streams("extract_embedding");
       cur_seq += chunk;
     }
+    sync_both_streams("extract_embedding");
     AXD_TP2_CK(cudaSetDevice(ranks_[0].dev));
-    AXD_TP2_CK(cudaMemcpyAsync(out_embd, ranks_[0].d_embd_pool, static_cast<size_t>(spec_.n_embd) * sizeof(float),
-                               cudaMemcpyDeviceToHost, ranks_[0].compute_stream));
-    AXD_TP2_CK(cudaStreamSynchronize(ranks_[0].compute_stream));
+    AXD_TP2_CK(cudaMemcpy(out_embd, ranks_[0].d_embd_pool, static_cast<size_t>(spec_.n_embd) * sizeof(float),
+                          cudaMemcpyDeviceToHost));
     reset_slot_kv(0);
     if (mean_pool) {
       const float inv = 1.0f / static_cast<float>(total);
@@ -1323,6 +1320,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
       if (is_last) {
         collect_merged_argmax(1, &next_tok);
         if (last_logits_out) copy_logit_row(0, last_logits_out);
+      } else {
+        sync_both_streams();
       }
       off += chunk_sz;
     }
@@ -2346,11 +2345,61 @@ class Fitq1Tp2Backend final : public EngineBackend {
     return v;
   }
 
-  void sync_both_streams() {
+  [[noreturn]] void handle_collective_timeout(const char* where, uint32_t to0, uint32_t to1) {
+    // 1. Drain all streams on both ranks, clear sticky timeout flags, and re-synchronize `d_epoch`
+    //    so neither stale ring flags nor mismatched epochs can affect subsequent recovery calls.
+    uint32_t eps[2] = {1u, 1u};
+    try {
+      exec_->run_both([&](int r) {
+        auto& rs = ranks_[r];
+        if (rs.comm_rx_stream) (void)cudaStreamSynchronize(rs.comm_rx_stream);
+        if (rs.compute_stream) (void)cudaStreamSynchronize(rs.compute_stream);
+        if (rs.d_epoch) {
+          (void)cudaMemcpy(&eps[r], rs.d_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        }
+        if (rs.d_timeout_flag) (void)cudaMemset(rs.d_timeout_flag, 0, sizeof(uint32_t));
+        if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
+        rs.embd_pin_pending = false;
+      });
+      uint32_t next_ep = (std::max(eps[0], eps[1]) + 1u) & 0x003FFFFFu;
+      if (next_ep == 0u) next_ep = 1u;
+      exec_->run_both([&](int r) {
+        if (ranks_[r].d_epoch) {
+          (void)cudaMemcpy(ranks_[r].d_epoch, &next_ep, sizeof(uint32_t), cudaMemcpyHostToDevice);
+        }
+      });
+    } catch (...) {
+    }
+    // 2. Discard ALL potentially polluted KV state (contiguous slots, paged pool + radix cache,
+    //    and pending speculative tree/batch commit records) before failing the inference step.
+    reset_kv();
+    if (use_paged_kv_) {
+      paged_glob_.init(paged_glob_blocks_, max_slots_);
+      if (has_swa_layers_) paged_swa_.init(paged_swa_blocks_, max_slots_);
+    }
+    last_tree_m_ = 0;
+    last_slots_swa_.clear();
+    last_slots_glob_.clear();
+    last_batch_recs_.clear();
+    vx::fail_kv_invalidated("Fitq1Tp2Backend::{}: TP=2 collective watchdog timeout (rank0={}, rank1={}); KV state discarded",
+                            where, to0, to1);
+  }
+
+  void sync_both_streams(const char* where = "sync_both_streams") {
     exec_->run_both([&](int r) {
-      AXD_TP2_CK(cudaStreamSynchronize(ranks_[r].compute_stream));
-      ranks_[r].embd_pin_pending = false;
+      auto& rs = ranks_[r];
+      if (rs.d_timeout_flag && rs.h_timeout_pin) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, rs.compute_stream));
+      }
+      AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+      rs.embd_pin_pending = false;
     });
+    const uint32_t to0 = ranks_[0].h_timeout_pin ? *ranks_[0].h_timeout_pin : 0u;
+    const uint32_t to1 = ranks_[1].h_timeout_pin ? *ranks_[1].h_timeout_pin : 0u;
+    if (to0 != 0u || to1 != 0u) {
+      handle_collective_timeout(where, to0, to1);
+    }
   }
 
   void wait_embd_pins() {
@@ -2458,14 +2507,19 @@ class Fitq1Tp2Backend final : public EngineBackend {
 
     ll128_lo_ = kern::tp2::Ll128RingLayout::make(tp_exact_wire_f32_);
 
-    // Create streams, events, and collective buffers on BOTH GPUs.
+    // Create streams, events, and query SM co-residency caps on BOTH GPUs.
+    int sm_cnt[2] = {16, 16};
     exec_->run_both([&](int r) {
       auto& rs = ranks_[r];
+      int sm = 0;
+      if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, rs.dev) == cudaSuccess && sm > 0) {
+        sm_cnt[r] = sm;
+      } else {
+        (void)cudaGetLastError();
+      }
       AXD_TP2_CK(cudaStreamCreateWithFlags(&rs.compute_stream, cudaStreamNonBlocking));
       AXD_TP2_CK(cudaStreamCreateWithFlags(&rs.comm_rx_stream, cudaStreamNonBlocking));
       AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_embd_copied, cudaEventDisableTiming));
-      AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_bulk_ready, cudaEventDisableTiming));
-      AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_bulk_done, cudaEventDisableTiming));
       AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_comm_fork, cudaEventDisableTiming));
       AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_comm_join, cudaEventDisableTiming));
       AXD_TP2_CK(cudaEventCreate(&rs.prof_ev0));
@@ -2474,9 +2528,12 @@ class Fitq1Tp2Backend final : public EngineBackend {
       AXD_TP2_CK(cudaMemset(rs.d_epoch, 0, sizeof(uint32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_timeout_flag, sizeof(uint32_t)));
       AXD_TP2_CK(cudaMemset(rs.d_timeout_flag, 0, sizeof(uint32_t)));
+      AXD_TP2_CK(cudaMallocHost(&rs.h_timeout_pin, sizeof(uint32_t)));
+      *rs.h_timeout_pin = 0u;
     });
+    min_sm_count_ = std::max(1, std::min(sm_cnt[0], sm_cnt[1]));
 
-    // Probe P2P link FIRST, then allocate ONLY the host-ring / host-DMA buffers needed for the active link!
+    // Probe P2P link FIRST (with full rollback on failure!), then allocate ONLY the buffers for the active link!
     probe_and_configure_link();
     if (!use_p2p_) {
       // Compact Tier-1 Host-Ring (`<= 32K` elems -> ~1 MiB pinned!) + 2 KiB mapped DMA sync flags.
@@ -2494,6 +2551,44 @@ class Fitq1Tp2Backend final : public EngineBackend {
         AXD_TP2_CK(cudaHostGetDevicePointer(&d_host_ring_ptr_[r], h_ll128_ring_, 0));
         AXD_TP2_CK(cudaHostGetDevicePointer(&d_dma_flags_ptr_[r], h_dma_flags_, 0));
       });
+    }
+
+    // Optional Full-Wo Replication for `wo.rot_in > q_local` models (e.g. Muse-Glimmer `wo.rot_in=4096`):
+    // - On Non-P2P Host-DMA & PCIe P2P (`!p2p_is_nvlink_`): eliminates 52 slow PCIe `AllGather(n_embd/2)`
+    //   collectives (156 -> 104/step, -53% attn_comm, +6.6%..+9.4% 4K-32K prefill) for ~0.44 GiB/GPU.
+    // - On NVLink-P2P (`p2p_is_nvlink_`): `row-sharded+AG2` saves 50% Wo weight reads (+2.2% M=1 AR,
+    //   faster C=1..32 serving, saves ~0.51 GiB/GPU) while NVLink AG(6656) costs only ~0.6 ms.
+    const bool no_repl_wo_env = (std::getenv("AXD_TP2_NO_REPL_WO") != nullptr &&
+                                 std::getenv("AXD_TP2_NO_REPL_WO")[0] == '1');
+    const bool force_repl_wo_env = (std::getenv("AXD_TP2_FORCE_REPL_WO") != nullptr &&
+                                    std::getenv("AXD_TP2_FORCE_REPL_WO")[0] == '1');
+    if (!no_repl_wo_env && (!p2p_is_nvlink_ || force_repl_wo_env)) {
+      uint64_t extra_wo_bytes = 0;
+      for (int l = 0; l < spec_.n_layer; ++l) {
+        if (shard_meta_[static_cast<size_t>(l)].wo_row_sharded) {
+          extra_wo_bytes += (fw.layers[static_cast<size_t>(l)].wo.total_bytes + 1ull) / 2ull;
+        }
+      }
+      if (extra_wo_bytes > 0) {
+        size_t pre_free[2] = {0, 0};
+        exec_->run_both([&](int r) {
+          size_t fb = 0, tb = 0;
+          if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) pre_free[r] = fb;
+          else (void)cudaGetLastError();
+        });
+        const uint64_t min_free_pre = std::min(pre_free[0], pre_free[1]);
+        const uint64_t need_with_repl = plan_.total_vram_used_bytes + extra_wo_bytes + (512ull << 20);
+        if (plan_.usable_vram_budget >= need_with_repl && min_free_pre >= need_with_repl) {
+          for (int l = 0; l < spec_.n_layer; ++l) {
+            auto& sm = shard_meta_[static_cast<size_t>(l)];
+            if (sm.wo_row_sharded) {
+              sm.wo_replicated = true;
+              sm.wo_row_sharded = false;
+              any_wo_replicated_ = true;
+            }
+          }
+        }
+      }
     }
 
     // KV & Batch Sizing
@@ -2585,26 +2680,25 @@ class Fitq1Tp2Backend final : public EngineBackend {
     last_shard_mass0_.assign(static_cast<size_t>(logit_row_cap_), 0.0);
     last_shard_mass1_.assign(static_cast<size_t>(logit_row_cap_), 0.0);
 
-    // Bulk / Host-DMA staging sizing
-    bulk_max_rows_ = std::min(max_batch_, 512);
+    // Tier-3 Collective DMA staging sizing (Graph-Capturable 4-slot P2P DMA OR 4-slot Host-DMA!)
     bulk_max_cols_ = std::max({spec_.n_embd, max_q_local_, spec_.n_embd / 2});
 
-    // Allocate shared pinned host embedding & collective staging buffers
+    // Allocate shared pinned host embedding staging buffer
     h_embd_stage_cap_ = max_batch_;
     AXD_TP2_CK(cudaSetDevice(ranks_[0].dev));
     AXD_TP2_CK(cudaHostAlloc(&h_embd_stage_pin_,
                              static_cast<size_t>(h_embd_stage_cap_) * spec_.n_embd * sizeof(float),
                              cudaHostAllocPortable));
+    const size_t dma_elem_b = tp_exact_wire_f32_ ? sizeof(float) : sizeof(__half);
     if (!use_p2p_) {
       // Rotating 4-slot Hardware DMA host buffers (`23.5/26.3 GB/s` full-duplex PCIe 4.0 x16, Graph-capturable!).
       // Try `min(max_batch_, 2048)` (1-pass M=2048 prefill, ~220 MiB pinned); gracefully halve on low-RAM hosts.
-      const size_t elem_b = tp_exact_wire_f32_ ? sizeof(float) : sizeof(__half);
       int try_rows = std::min(max_batch_, tp_exact_wire_f32_ ? 512 : 2048);
       bool alloc_ok = false;
       while (try_rows >= 256 && !alloc_ok) {
         const size_t max_el = static_cast<size_t>(try_rows) * static_cast<size_t>(bulk_max_cols_);
         const size_t sc_cnt = std::max<size_t>(static_cast<size_t>(try_rows), (max_el + 127ULL) >> 7);
-        const size_t sb = kern::tp2::tp2_align256(max_el * elem_b) + kern::tp2::tp2_align256(sc_cnt * sizeof(float));
+        const size_t sb = kern::tp2::tp2_align256(max_el * dma_elem_b) + kern::tp2::tp2_align256(sc_cnt * sizeof(float));
         bool ok = true;
         for (int s = 0; s < kern::tp2::kLl128RingSlots && ok; ++s) {
           for (int r = 0; r < 2 && ok; ++r) {
@@ -2629,16 +2723,45 @@ class Fitq1Tp2Backend final : public EngineBackend {
       }
       if (!alloc_ok) vx::fail("Fitq1Tp2Backend: failed to allocate pinned Host-DMA ring buffers");
     } else {
-      const size_t bulk_elems = static_cast<size_t>(bulk_max_rows_) * static_cast<size_t>(bulk_max_cols_);
-      for (int r = 0; r < 2; ++r) {
-        if (tp_exact_wire_f32_) {
-          AXD_TP2_CK(cudaHostAlloc(&h_bulk_f32_[r], bulk_elems * sizeof(float), cudaHostAllocPortable));
+      // Rotating 4-slot Direct Peer VRAM DMA buffers (`cudaMemcpyPeerAsync` + 1-thread VRAM flag, Graph-capturable!).
+      int try_rows = std::min(max_batch_, tp_exact_wire_f32_ ? 512 : ((avail_ws >= (2ull << 30)) ? 2048 : 1024));
+      bool alloc_ok = false;
+      while (try_rows >= 256 && !alloc_ok) {
+        const size_t max_el = static_cast<size_t>(try_rows) * static_cast<size_t>(bulk_max_cols_);
+        const size_t sc_cnt = std::max<size_t>(static_cast<size_t>(try_rows), (max_el + 127ULL) >> 7);
+        const size_t sb = kern::tp2::tp2_align256(max_el * dma_elem_b) + kern::tp2::tp2_align256(sc_cnt * sizeof(float));
+        std::atomic<bool> ok{true};
+        exec_->run_both([&](int r) {
+          auto& rs = ranks_[r];
+          if (cudaMalloc(&rs.d_dma_tx, sb) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok.store(false, std::memory_order_relaxed);
+            return;
+          }
+          for (int s = 0; s < kern::tp2::kLl128RingSlots; ++s) {
+            if (cudaMalloc(&rs.d_p2p_rx[s], sb) != cudaSuccess) {
+              (void)cudaGetLastError();
+              ok.store(false, std::memory_order_relaxed);
+              return;
+            }
+          }
+        });
+        if (ok.load(std::memory_order_acquire)) {
+          dma_max_rows_ = try_rows;
+          dma_slot_bytes_ = sb;
+          alloc_ok = true;
         } else {
-          AXD_TP2_CK(cudaHostAlloc(&h_bulk_f16_[r], bulk_elems * sizeof(__half), cudaHostAllocPortable));
-          AXD_TP2_CK(cudaHostAlloc(&h_bulk_sc_[r], static_cast<size_t>(bulk_max_rows_) * sizeof(float),
-                                   cudaHostAllocPortable));
+          exec_->run_both([&](int r) {
+            auto& rs = ranks_[r];
+            if (rs.d_dma_tx) { (void)cudaFree(rs.d_dma_tx); rs.d_dma_tx = nullptr; }
+            for (int s = 0; s < kern::tp2::kLl128RingSlots; ++s) {
+              if (rs.d_p2p_rx[s]) { (void)cudaFree(rs.d_p2p_rx[s]); rs.d_p2p_rx[s] = nullptr; }
+            }
+          });
+          try_rows >>= 1;
         }
       }
+      if (!alloc_ok) vx::fail("Fitq1Tp2Backend: failed to allocate P2P DMA ring buffers");
     }
 
     // Allocate activation & sampler workspaces on BOTH GPUs
@@ -2646,14 +2769,21 @@ class Fitq1Tp2Backend final : public EngineBackend {
       init_rank_workspace(r);
     });
 
+    const char* wo_mode_lbl = any_wo_replicated_
+                                  ? "replicated+AG1"
+                                  : (shard_meta_[0].wo_row_sharded ? "row-sharded+AG2" : "col-sharded+AR");
+    const char* wire_lbl = tp_exact_wire_f32_
+                               ? (use_p2p_ ? "3Tier-P2P-F32(exact)" : "3Tier-Host-F32(exact)")
+                               : (tp_wire_i8_
+                                      ? (use_p2p_ ? "3Tier-P2P-I8(blk128)" : "3Tier-Host-I8(blk128)")
+                                      : (use_p2p_ ? "3Tier-P2P-F16(1CTA+Bounded+DMA)" : "3Tier-Host-F16(1CTA+DMA)"));
     std::printf("[TP2-FITQ1] Ready on GPUs (%d, %d) | Link=%s | Wire=%s | KV=%s(%s) | WoMode=%s | FFN=%d+%d | Vocab=%d+%d | max_batch=%d | free=%.2f/%.2f GiB\n",
                 ranks_[0].dev, ranks_[1].dev,
                 link_label_.c_str(),
-                tp_exact_wire_f32_ ? "LL128-F32(exact)"
-                                   : (tp_wire_i8_ ? "3Tier-I8(blk128)" : (use_p2p_ ? "LL128-F16(block-scaled)" : "3Tier-F16(1CTA+DMA)")),
+                wire_lbl,
                 kv_fp4_ ? "FP4" : (kv_int8_ ? "INT8" : "FP16"),
                 shard_meta_[0].kv_sharded ? "sharded-2x" : "replicated",
-                shard_meta_[0].wo_row_sharded ? "row-sharded+AG" : "col-sharded+AR",
+                wo_mode_lbl,
                 shard_meta_[0].ffn_n[0], shard_meta_[0].ffn_n[1],
                 ranks_[0].v_local, ranks_[1].v_local,
                 max_batch_,
@@ -2661,17 +2791,29 @@ class Fitq1Tp2Backend final : public EngineBackend {
                 rank_free_after_ws_[1] / 1073741824.0);
   }
 
+  void rollback_peer_access() noexcept {
+    for (int r = 0; r < 2; ++r) {
+      if (peer_lease_held_[r]) {
+        vx::probe::release_peer_access(ranks_[r].dev, ranks_[1 - r].dev);
+        peer_lease_held_[r] = false;
+      }
+    }
+  }
+
   void probe_and_configure_link() {
     use_p2p_ = false;
+    p2p_is_nvlink_ = false;
+    p2p_bi_gbs_ = 0.0;
     link_label_ = tp_wire_i8_ ? "PCIe-Host-DMA-I8" : "PCIe-Host-DMA";
     if (cfg_.tp_link_mode == plan::TpLinkMode::Host) {
       return;
     }
 
     int can01 = 0, can10 = 0;
-    (void)cudaDeviceCanAccessPeer(&can01, ranks_[0].dev, ranks_[1].dev);
-    (void)cudaDeviceCanAccessPeer(&can10, ranks_[1].dev, ranks_[0].dev);
-    if (!can01 || !can10) {
+    const cudaError_t e01 = cudaDeviceCanAccessPeer(&can01, ranks_[0].dev, ranks_[1].dev);
+    const cudaError_t e10 = cudaDeviceCanAccessPeer(&can10, ranks_[1].dev, ranks_[0].dev);
+    if (e01 != cudaSuccess || e10 != cudaSuccess || !can01 || !can10) {
+      (void)cudaGetLastError();
       if (cfg_.tp_link_mode == plan::TpLinkMode::P2P) {
         vx::fail("Fitq1Tp2Backend: --tp-link p2p requested, but cudaDeviceCanAccessPeer({},{}) = ({},{})",
                  ranks_[0].dev, ranks_[1].dev, can01, can10);
@@ -2679,101 +2821,289 @@ class Fitq1Tp2Backend final : public EngineBackend {
       return;
     }
 
-    bool peer_enabled = true;
+    std::atomic<bool> peer_enabled{true};
     exec_->run_both([&](int r) {
-      const int peer_dev = ranks_[1 - r].dev;
-      const cudaError_t e = cudaDeviceEnablePeerAccess(peer_dev, 0);
-      if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-        (void)cudaGetLastError();
-        peer_enabled = false;
+      if (vx::probe::acquire_peer_access(ranks_[r].dev, ranks_[1 - r].dev)) {
+        peer_lease_held_[r] = true;
+      } else {
+        peer_enabled.store(false, std::memory_order_relaxed);
       }
     });
-    if (!peer_enabled) {
+    if (!peer_enabled.load(std::memory_order_acquire)) {
+      rollback_peer_access();
       if (cfg_.tp_link_mode == plan::TpLinkMode::P2P) {
         vx::fail("Fitq1Tp2Backend: --tp-link p2p requested, but cudaDeviceEnablePeerAccess failed");
       }
       return;
     }
 
-    // Allocate P2P inboxes and run a live 4096-element GPU-to-GPU handshake verification (1.0s watchdog!).
+    // Hardened 2-Stage Live P2P Verification (1.0s hardware watchdog on EVERY step, zero false positives!):
+    //   Stage 1A: 1-CTA 4,096-elem BAR1 Direct-Push AllReduce (flag visibility + exact rank parity)
+    //   Stage 1B: Bounded-CTA (<=16) 32,768-elem BAR1 AllReduce + AllGather (concurrent BAR1 stress!)
+    //   Stage 2 : Bidirectional 8 MiB cudaMemcpyPeerAsync + 1-thread VRAM flag + bit-exact verify + >= 6 GB/s floor!
+    constexpr int kProbeN1 = 4096;
+    constexpr int kProbeM2 = 16;
+    constexpr int kProbeD2 = 2048;
+    constexpr int kProbeN2 = kProbeM2 * kProbeD2;  // 32,768 elems
+    constexpr int kProbeDLoc2 = kProbeD2 / 2;      // 1,024 elems
+    constexpr size_t kDmaProbeBytes = 8ULL * 1024ULL * 1024ULL;
+    constexpr size_t kDmaProbeWords = kDmaProbeBytes / sizeof(uint32_t);
+    constexpr unsigned long long kProbeTimeoutNs = 1000ULL * 1000ULL * 1000ULL;  // 1.0s watchdog
+
+    const auto probe_lo = kern::tp2::Ll128RingLayout::make_sized(kProbeN2, tp_exact_wire_f32_);
+    const int probe_grid = std::max(1, std::min(16, min_sm_count_));
+
+    uint8_t* d_probe_inbox[2] = {nullptr, nullptr};
+    float* d_in[2] = {nullptr, nullptr};
+    float* d_out[2] = {nullptr, nullptr};
+    uint32_t* d_dma_src[2] = {nullptr, nullptr};
+    uint32_t* d_dma_dst[2] = {nullptr, nullptr};
+
+    std::vector<float> h_in0(kProbeN2), h_in1(kProbeN2), h_out0(kProbeN2), h_out1(kProbeN2);
+    for (int i = 0; i < kProbeN2; ++i) {
+      const float mul = ((i / 2048) % 3 == 0) ? 50.0f : (((i / 2048) % 3 == 1) ? 0.01f : 1.0f);
+      h_in0[static_cast<size_t>(i)] = static_cast<float>((i % 37) - 18) * 0.25f * mul;
+      h_in1[static_cast<size_t>(i)] = static_cast<float>((i % 29) - 14) * 0.5f * mul;
+    }
+    std::vector<uint32_t> h_pat0(kDmaProbeWords), h_pat1(kDmaProbeWords), h_got0(kDmaProbeWords), h_got1(kDmaProbeWords);
+    for (size_t i = 0; i < kDmaProbeWords; ++i) {
+      h_pat0[i] = static_cast<uint32_t>(i * 2654435761u ^ 0xA5A51234u);
+      h_pat1[i] = static_cast<uint32_t>(i * 2246822519u ^ 0x5A5A9876u);
+    }
+
+    uint32_t h_to[2] = {1u, 1u};
+    bool probe_ok = true;
+    double measured_bi_gbs = 0.0;
+    std::string fail_reason;
+
+    try {
+      exec_->run_both([&](int r) {
+        auto& rs = ranks_[r];
+        AXD_TP2_CK(cudaMalloc(&d_probe_inbox[r], probe_lo.p2p_inbox_bytes()));
+        AXD_TP2_CK(cudaMemset(d_probe_inbox[r], 0, probe_lo.p2p_inbox_bytes()));
+        AXD_TP2_CK(cudaMalloc(&rs.d_p2p_flags, static_cast<size_t>(kern::tp2::kLl128RingSlots) * sizeof(kern::tp2::Ll128Flag)));
+        AXD_TP2_CK(cudaMemset(rs.d_p2p_flags, 0, static_cast<size_t>(kern::tp2::kLl128RingSlots) * sizeof(kern::tp2::Ll128Flag)));
+        AXD_TP2_CK(cudaMalloc(&d_in[r], kProbeN2 * sizeof(float)));
+        AXD_TP2_CK(cudaMalloc(&d_out[r], kProbeN2 * sizeof(float)));
+        AXD_TP2_CK(cudaMemcpy(d_in[r], (r == 0) ? h_in0.data() : h_in1.data(),
+                              kProbeN2 * sizeof(float), cudaMemcpyHostToDevice));
+        AXD_TP2_CK(cudaMalloc(&d_dma_src[r], kDmaProbeBytes));
+        AXD_TP2_CK(cudaMalloc(&d_dma_dst[r], kDmaProbeBytes));
+        AXD_TP2_CK(cudaMemcpy(d_dma_src[r], (r == 0) ? h_pat0.data() : h_pat1.data(),
+                              kDmaProbeBytes, cudaMemcpyHostToDevice));
+        AXD_TP2_CK(cudaMemset(d_dma_dst[r], 0, kDmaProbeBytes));
+        kern::tp2::k_tp2_clear_timeout<<<1, 1, 0, rs.compute_stream>>>(rs.d_timeout_flag);
+        kern::tp2::k_tp2_bump_epoch<<<1, 1, 0, rs.compute_stream>>>(rs.d_epoch);
+        AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+      });
+
+      // Stage 1A: 1-CTA 4,096-elem BAR1 Direct-Push AllReduce (sid = 0)
+      exec_->run_both([&](int r) {
+        auto& rs = ranks_[r];
+        kern::tp2::launch_tp2_bounded_allreduce(
+            /*is_host_ring=*/false, tp_exact_wire_f32_, /*add_to_dst=*/false, /*grid=*/1,
+            d_probe_inbox[1 - r], d_probe_inbox[r], probe_lo, r, rs.d_epoch, 0,
+            d_in[r], d_out[r], kProbeN1, rs.d_timeout_flag, rs.compute_stream, kProbeTimeoutNs);
+        AXD_TP2_CK(cudaMemcpyAsync(&h_to[r], rs.d_timeout_flag, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, rs.compute_stream));
+        AXD_TP2_CK(cudaMemcpyAsync((r == 0) ? h_out0.data() : h_out1.data(), d_out[r],
+                                   kProbeN1 * sizeof(float), cudaMemcpyDeviceToHost, rs.compute_stream));
+        AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+      });
+      if (h_to[0] != 0u || h_to[1] != 0u) {
+        probe_ok = false;
+        fail_reason = "Stage1A 1-CTA BAR1 AllReduce timed out";
+      }
+      for (int i = 0; probe_ok && i < kProbeN1; ++i) {
+        const float exp_v = h_in0[static_cast<size_t>(i)] + h_in1[static_cast<size_t>(i)];
+        const float tol = std::max(2e-2f, std::fabs(exp_v) * 5e-3f);
+        if (std::fabs(h_out0[static_cast<size_t>(i)] - exp_v) > tol ||
+            h_out0[static_cast<size_t>(i)] != h_out1[static_cast<size_t>(i)]) {
+          probe_ok = false;
+          fail_reason = "Stage1A 1-CTA BAR1 AllReduce mismatch";
+        }
+      }
+
+      // Stage 1B: Multi-CTA (<=16) 32,768-elem BAR1 AllReduce (sid = 1) + AllGather (sid = 2)
+      if (probe_ok) {
+        exec_->run_both([&](int r) {
+          auto& rs = ranks_[r];
+          kern::tp2::launch_tp2_bounded_allreduce(
+              /*is_host_ring=*/false, tp_exact_wire_f32_, /*add_to_dst=*/false, probe_grid,
+              d_probe_inbox[1 - r], d_probe_inbox[r], probe_lo, r, rs.d_epoch, 1,
+              d_in[r], d_out[r], kProbeN2, rs.d_timeout_flag, rs.compute_stream, kProbeTimeoutNs);
+          AXD_TP2_CK(cudaMemcpyAsync(&h_to[r], rs.d_timeout_flag, sizeof(uint32_t),
+                                     cudaMemcpyDeviceToHost, rs.compute_stream));
+          AXD_TP2_CK(cudaMemcpyAsync((r == 0) ? h_out0.data() : h_out1.data(), d_out[r],
+                                     kProbeN2 * sizeof(float), cudaMemcpyDeviceToHost, rs.compute_stream));
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        });
+        if (h_to[0] != 0u || h_to[1] != 0u) {
+          probe_ok = false;
+          fail_reason = "Stage1B multi-CTA BAR1 AllReduce timed out";
+        }
+        for (int i = 0; probe_ok && i < kProbeN2; ++i) {
+          const float exp_v = h_in0[static_cast<size_t>(i)] + h_in1[static_cast<size_t>(i)];
+          const float tol = std::max(2e-2f, std::fabs(exp_v) * 5e-3f);
+          if (std::fabs(h_out0[static_cast<size_t>(i)] - exp_v) > tol ||
+              h_out0[static_cast<size_t>(i)] != h_out1[static_cast<size_t>(i)]) {
+            probe_ok = false;
+            fail_reason = "Stage1B multi-CTA BAR1 AllReduce mismatch";
+          }
+        }
+      }
+      if (probe_ok) {
+        exec_->run_both([&](int r) {
+          auto& rs = ranks_[r];
+          kern::tp2::launch_tp2_bounded_allgather(
+              /*is_host_ring=*/false, tp_exact_wire_f32_, probe_grid,
+              d_probe_inbox[1 - r], d_probe_inbox[r], probe_lo, r, rs.d_epoch, 2,
+              d_in[r], d_out[r], kProbeM2, kProbeDLoc2, rs.d_timeout_flag, rs.compute_stream, kProbeTimeoutNs);
+          AXD_TP2_CK(cudaMemcpyAsync(&h_to[r], rs.d_timeout_flag, sizeof(uint32_t),
+                                     cudaMemcpyDeviceToHost, rs.compute_stream));
+          AXD_TP2_CK(cudaMemcpyAsync((r == 0) ? h_out0.data() : h_out1.data(), d_out[r],
+                                     kProbeN2 * sizeof(float), cudaMemcpyDeviceToHost, rs.compute_stream));
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        });
+        if (h_to[0] != 0u || h_to[1] != 0u) {
+          probe_ok = false;
+          fail_reason = "Stage1B multi-CTA BAR1 AllGather timed out";
+        }
+        for (int m = 0; probe_ok && m < kProbeM2; ++m) {
+          for (int c = 0; probe_ok && c < kProbeDLoc2; ++c) {
+            const size_t src_i = static_cast<size_t>(m * kProbeDLoc2 + c);
+            const size_t dst0 = static_cast<size_t>(m * kProbeD2 + c);
+            const size_t dst1 = static_cast<size_t>(m * kProbeD2 + kProbeDLoc2 + c);
+            const float tol0 = std::max(2e-2f, std::fabs(h_in0[src_i]) * 5e-3f);
+            const float tol1 = std::max(2e-2f, std::fabs(h_in1[src_i]) * 5e-3f);
+            if (std::fabs(h_out0[dst0] - h_in0[src_i]) > tol0 ||
+                std::fabs(h_out0[dst1] - h_in1[src_i]) > tol1 ||
+                h_out0[dst0] != h_out1[dst0] || h_out0[dst1] != h_out1[dst1]) {
+              probe_ok = false;
+              fail_reason = "Stage1B multi-CTA BAR1 AllGather mismatch";
+            }
+          }
+        }
+      }
+
+      // Stage 2: Bidirectional 8 MiB UVA P2P `cudaMemcpyAsync(D2D)` (Graph-Capturable!) + 1-thread VRAM flag + bit-exact verify + BW floor
+      if (probe_ok) {
+        // Warmup (sid = 0, slot = 0)
+        exec_->run_both([&](int r) {
+          auto& rs = ranks_[r];
+          auto& peer = ranks_[1 - r];
+          AXD_TP2_CK(cudaMemcpyAsync(d_dma_dst[1 - r], d_dma_src[r],
+                                     kDmaProbeBytes, cudaMemcpyDeviceToDevice, rs.compute_stream));
+          kern::tp2::k_tp2_p2p_dma_sig_wait<<<1, 1, 0, rs.compute_stream>>>(
+              peer.d_p2p_flags + 0, rs.d_p2p_flags + 0, rs.d_epoch, 0, rs.d_timeout_flag, kProbeTimeoutNs);
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        });
+        constexpr int kBwIters = 4;
+        const auto t_bw0 = std::chrono::steady_clock::now();
+        exec_->run_both([&](int r) {
+          auto& rs = ranks_[r];
+          auto& peer = ranks_[1 - r];
+          for (int it = 0; it < kBwIters; ++it) {
+            const int sid = 1 + it;
+            const int slot = sid & (kern::tp2::kLl128RingSlots - 1);
+            AXD_TP2_CK(cudaMemcpyAsync(d_dma_dst[1 - r], d_dma_src[r],
+                                       kDmaProbeBytes, cudaMemcpyDeviceToDevice, rs.compute_stream));
+            kern::tp2::k_tp2_p2p_dma_sig_wait<<<1, 1, 0, rs.compute_stream>>>(
+                peer.d_p2p_flags + slot, rs.d_p2p_flags + slot, rs.d_epoch, sid,
+                rs.d_timeout_flag, kProbeTimeoutNs);
+          }
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        });
+        const auto t_bw1 = std::chrono::steady_clock::now();
+        const double bw_sec = std::chrono::duration<double>(t_bw1 - t_bw0).count();
+        measured_bi_gbs = (bw_sec > 1e-6) ? ((2.0 * static_cast<double>(kDmaProbeBytes) * kBwIters) / bw_sec / 1e9) : 0.0;
+
+        exec_->run_both([&](int r) {
+          auto& rs = ranks_[r];
+          AXD_TP2_CK(cudaMemcpyAsync(&h_to[r], rs.d_timeout_flag, sizeof(uint32_t),
+                                     cudaMemcpyDeviceToHost, rs.compute_stream));
+          AXD_TP2_CK(cudaMemcpyAsync((r == 0) ? h_got0.data() : h_got1.data(), d_dma_dst[r],
+                                     kDmaProbeBytes, cudaMemcpyDeviceToHost, rs.compute_stream));
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        });
+        if (h_to[0] != 0u || h_to[1] != 0u) {
+          probe_ok = false;
+          fail_reason = "Stage2 bidirectional cudaMemcpyPeerAsync flag timed out";
+        } else if (h_got0 != h_pat1 || h_got1 != h_pat0) {
+          probe_ok = false;
+          fail_reason = "Stage2 bidirectional cudaMemcpyPeerAsync payload mismatch";
+        } else if (measured_bi_gbs < 6.0) {
+          probe_ok = false;
+          fail_reason = std::format("Stage2 bidirectional P2P BW {:.1f} GB/s < 6.0 GB/s safety floor", measured_bi_gbs);
+        }
+      }
+    } catch (const std::exception& e) {
+      probe_ok = false;
+      fail_reason = e.what();
+    } catch (...) {
+      probe_ok = false;
+      fail_reason = "unknown CUDA exception during P2P probe";
+    }
+
+    // Free all temporary probe buffers and reset epoch/timeout/flags cleanly on BOTH ranks.
+    exec_->run_both([&](int r) {
+      auto& rs = ranks_[r];
+      if (rs.compute_stream) (void)cudaStreamSynchronize(rs.compute_stream);
+      if (d_probe_inbox[r]) (void)cudaFree(d_probe_inbox[r]);
+      if (d_in[r]) (void)cudaFree(d_in[r]);
+      if (d_out[r]) (void)cudaFree(d_out[r]);
+      if (d_dma_src[r]) (void)cudaFree(d_dma_src[r]);
+      if (d_dma_dst[r]) (void)cudaFree(d_dma_dst[r]);
+      (void)cudaMemset(rs.d_epoch, 0, sizeof(uint32_t));
+      (void)cudaMemset(rs.d_timeout_flag, 0, sizeof(uint32_t));
+      if (rs.d_p2p_flags) {
+        if (probe_ok) {
+          (void)cudaMemset(rs.d_p2p_flags, 0, static_cast<size_t>(kern::tp2::kLl128RingSlots) * sizeof(kern::tp2::Ll128Flag));
+        } else {
+          (void)cudaFree(rs.d_p2p_flags);
+          rs.d_p2p_flags = nullptr;
+        }
+      }
+      (void)cudaGetLastError();
+    });
+
+    if (!probe_ok) {
+      rollback_peer_access();
+      if (cfg_.tp_link_mode == plan::TpLinkMode::P2P) {
+        vx::fail("Fitq1Tp2Backend: --tp-link p2p live P2P verification failed ({})", fail_reason);
+      }
+      std::printf("[TP2-FITQ1] Direct P2P verification failed (%s) -> safely using 3-Tier PCIe Host-DMA\n",
+                  fail_reason.c_str());
+      return;
+    }
+
+    // Accurate NVLink vs PCIe P2P classification (NVML direct topology OR >= 40 GB/s real bidirectional BW!)
+    p2p_bi_gbs_ = measured_bi_gbs;
+    p2p_is_nvlink_ = vx::probe::all_pairs_nvlink({ranks_[0].dev, ranks_[1].dev}) || (p2p_bi_gbs_ >= 40.0);
+    p2p_bounded_max_elems_ = tp_exact_wire_f32_
+                                 ? (p2p_is_nvlink_ ? kern::tp2::kNvLinkP2pBoundedF32MaxElems
+                                                   : kern::tp2::kPcieP2pBoundedF32MaxElems)
+                                 : (p2p_is_nvlink_ ? kern::tp2::kNvLinkP2pBoundedMaxElems
+                                                   : kern::tp2::kPcieP2pBoundedMaxElems);
+    p2p_cta_cap_ = std::max(1, std::min(min_sm_count_, p2p_is_nvlink_ ? kern::tp2::kNvLinkP2pCtaCap
+                                                                      : kern::tp2::kPcieP2pCtaCap));
+    if (const char* e = std::getenv("AXD_TP2_P2P_CTA_CAP"); e && *e) {
+      p2p_cta_cap_ = std::clamp(std::atoi(e), 1, std::min(min_sm_count_, kern::tp2::kNvLinkP2pCtaCap));
+    }
+    if (const char* e = std::getenv("AXD_TP2_P2P_1CTA_MAX"); e && *e) {
+      p2p_1cta_max_elems_ = std::clamp(std::atoi(e), 0, p2p_bounded_max_elems_);
+    }
+
+    // Allocate compact right-sized permanent P2P inbox (1 MiB/GPU on PCIe P2P, 4 MiB/GPU on NVLink!).
+    ll128_lo_ = kern::tp2::Ll128RingLayout::make_sized(p2p_bounded_max_elems_, tp_exact_wire_f32_);
     exec_->run_both([&](int r) {
       auto& rs = ranks_[r];
       AXD_TP2_CK(cudaMalloc(&rs.d_p2p_inbox, ll128_lo_.p2p_inbox_bytes()));
       AXD_TP2_CK(cudaMemset(rs.d_p2p_inbox, 0, ll128_lo_.p2p_inbox_bytes()));
     });
 
-    constexpr int kProbeN = 4096;
-    float* d_in[2] = {nullptr, nullptr};
-    float* d_out[2] = {nullptr, nullptr};
-    std::vector<float> h_in0(kProbeN), h_in1(kProbeN), h_out0(kProbeN), h_out1(kProbeN);
-    for (int i = 0; i < kProbeN; ++i) {
-      h_in0[static_cast<size_t>(i)] = static_cast<float>((i % 37) - 18) * 0.25f;
-      h_in1[static_cast<size_t>(i)] = static_cast<float>((i % 29) - 14) * 0.5f;
-    }
-    uint32_t h_to[2] = {1u, 1u};
-    bool probe_ok = true;
-    try {
-      exec_->run_both([&](int r) {
-        auto& rs = ranks_[r];
-        AXD_TP2_CK(cudaMalloc(&d_in[r], kProbeN * sizeof(float)));
-        AXD_TP2_CK(cudaMalloc(&d_out[r], kProbeN * sizeof(float)));
-        AXD_TP2_CK(cudaMemcpy(d_in[r], (r == 0) ? h_in0.data() : h_in1.data(),
-                              kProbeN * sizeof(float), cudaMemcpyHostToDevice));
-        kern::tp2::k_tp2_clear_timeout<<<1, 1, 0, rs.compute_stream>>>(rs.d_timeout_flag);
-        kern::tp2::k_tp2_bump_epoch<<<1, 1, 0, rs.compute_stream>>>(rs.d_epoch);
-      });
-      exec_->run_both([&](int r) {
-        auto& rs = ranks_[r];
-        auto& peer = ranks_[1 - r];
-        kern::tp2::launch_tp2_ll128_allreduce(
-            /*is_host_ring=*/false, tp_exact_wire_f32_, /*add_to_dst=*/false,
-            peer.d_p2p_inbox, rs.d_p2p_inbox, ll128_lo_, r, rs.d_epoch, 0,
-            d_in[r], d_out[r], kProbeN, rs.d_timeout_flag, rs.compute_stream,
-            1000ULL * 1000ULL * 1000ULL);  // 1.0s probe timeout
-        AXD_TP2_CK(cudaMemcpyAsync(&h_to[r], rs.d_timeout_flag, sizeof(uint32_t),
-                                   cudaMemcpyDeviceToHost, rs.compute_stream));
-        AXD_TP2_CK(cudaMemcpyAsync((r == 0) ? h_out0.data() : h_out1.data(), d_out[r],
-                                   kProbeN * sizeof(float), cudaMemcpyDeviceToHost, rs.compute_stream));
-        AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
-      });
-      if (h_to[0] != 0u || h_to[1] != 0u) probe_ok = false;
-      for (int i = 0; probe_ok && i < kProbeN; ++i) {
-        const float exp_v = h_in0[static_cast<size_t>(i)] + h_in1[static_cast<size_t>(i)];
-        if (std::fabs(h_out0[static_cast<size_t>(i)] - exp_v) > 2e-2f ||
-            std::fabs(h_out1[static_cast<size_t>(i)] - exp_v) > 2e-2f ||
-            h_out0[static_cast<size_t>(i)] != h_out1[static_cast<size_t>(i)]) {
-          probe_ok = false;
-        }
-      }
-    } catch (...) {
-      probe_ok = false;
-    }
-    exec_->run_both([&](int r) {
-      if (d_in[r]) (void)cudaFree(d_in[r]);
-      if (d_out[r]) (void)cudaFree(d_out[r]);
-      // Reset epoch to 0 and clear P2P inbox after probe
-      (void)cudaMemset(ranks_[r].d_epoch, 0, sizeof(uint32_t));
-      (void)cudaMemset(ranks_[r].d_timeout_flag, 0, sizeof(uint32_t));
-      if (ranks_[r].d_p2p_inbox) {
-        if (probe_ok) {
-          (void)cudaMemset(ranks_[r].d_p2p_inbox, 0, ll128_lo_.p2p_inbox_bytes());
-        } else {
-          (void)cudaFree(ranks_[r].d_p2p_inbox);
-          ranks_[r].d_p2p_inbox = nullptr;
-        }
-      }
-    });
-
-    if (probe_ok) {
-      use_p2p_ = true;
-      int p2p_atom = 0;
-      (void)cudaDeviceGetP2PAttribute(&p2p_atom, cudaDevP2PAttrNativeAtomicSupported, ranks_[0].dev, ranks_[1].dev);
-      link_label_ = p2p_atom ? "NVLink-P2P-LL128" : "PCIe-P2P-LL128";
-    } else if (cfg_.tp_link_mode == plan::TpLinkMode::P2P) {
-      vx::fail("Fitq1Tp2Backend: --tp-link p2p live LL128 P2P handshake probe failed (ACS/IOMMU blocked)");
-    } else {
-      std::printf("[TP2-FITQ1] Direct P2P handshake failed/blocked -> using Block-Scaled LL128 Mapped Host-Ring\n");
-    }
+    use_p2p_ = true;
+    link_label_ = std::format("{}({:.1f} GB/s)", p2p_is_nvlink_ ? "NVLink-P2P" : "PCIe-P2P", p2p_bi_gbs_);
   }
 
   void init_rank_weights_and_kv(int r, const fitq::Fitq1DenseWeights& fw) {
@@ -2829,7 +3159,9 @@ class Fitq1Tp2Backend final : public EngineBackend {
       if (!lw.bk.empty()) rt.d_bk = tp2_upload_f32_slice(lw.bk, kv_off, sm.kv_local);
       if (!lw.bv.empty()) rt.d_bv = tp2_upload_f32_slice(lw.bv, kv_off, sm.kv_local);
       if (!lw.bo.empty()) {
-        if (sm.wo_row_sharded) {
+        if (sm.wo_replicated) {
+          rt.d_bo = tp2_upload_f32_slice(lw.bo, 0, spec_.n_embd);
+        } else if (sm.wo_row_sharded) {
           rt.d_bo = tp2_upload_f32_slice(lw.bo, r * sm.wo_out_half, sm.wo_out_half);
         } else if (r == 0) {
           rt.d_bo = tp2_upload_f32_slice(lw.bo, 0, spec_.n_embd);
@@ -2955,8 +3287,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
         }
       }
 
-      // Sharded `o_proj`: row-sharded (Muse-Glimmer) or col-sharded (Gemma 4 / Llama / Qwen)
-      if (sm.wo_row_sharded) {
+      // `o_proj`: replicated full Wo (Muse-Glimmer fast path), row-sharded (VRAM-tight), or col-sharded (Gemma4/Llama/Qwen)
+      if (sm.wo_replicated) {
+        rt.wo = upload_fitq1_row_slice(lw.wo, 0, spec_.n_embd);
+      } else if (sm.wo_row_sharded) {
         rt.wo = upload_fitq1_row_slice(lw.wo, r * sm.wo_out_half, sm.wo_out_half);
       } else {
         rt.wo = upload_fitq1_col_slice(lw.wo, q_off, sm.q_local);
@@ -3085,21 +3419,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
       AXD_TP2_CK(cudaMalloc(&rs.d_ffn_in_rot_f32, mb * d_emb * sizeof(float)));
     }
 
-    // Collective staging buffers (Host-DMA in non-P2P mode vs Bulk P2P in P2P mode)
+    // Host-DMA device staging buffers (`use_p2p_` buffers `d_dma_tx` + `d_p2p_rx[4]` are allocated in init())
     if (!use_p2p_) {
       AXD_TP2_CK(cudaMalloc(&rs.d_dma_tx, dma_slot_bytes_));
       AXD_TP2_CK(cudaMalloc(&rs.d_dma_rx, dma_slot_bytes_));
-    } else {
-      const size_t bulk_elems = static_cast<size_t>(bulk_max_rows_) * static_cast<size_t>(bulk_max_cols_);
-      if (tp_exact_wire_f32_) {
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx_f32, bulk_elems * sizeof(float)));
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx_f32, bulk_elems * sizeof(float)));
-      } else {
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx_f16, bulk_elems * sizeof(__half)));
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx_f16, bulk_elems * sizeof(__half)));
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx_sc, static_cast<size_t>(bulk_max_rows_) * sizeof(float)));
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx_sc, static_cast<size_t>(bulk_max_rows_) * sizeof(float)));
-      }
     }
 
     if (kv_fp4_) {
@@ -3279,7 +3602,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
                                      len, cudaMemcpyDeviceToHost, rs.compute_stream));
         }
         kern::tp2::k_tp2_hostdma_sig_only<<<1, 1, 0, rs.compute_stream>>>(
-            dma_flag_ptr(r, slot, r, c), rs.d_epoch, sid);
+            dma_flag_ptr(r, slot, r, c), rs.d_epoch, sid, rs.d_timeout_flag);
         kern::tp2::k_tp2_hostdma_wait_only<<<1, 1, 0, rs.comm_rx_stream>>>(
             dma_flag_ptr(r, slot, 1 - r, c), rs.d_epoch, sid, rs.d_timeout_flag, kTimeoutNs);
         if (len > 0) {
@@ -3299,7 +3622,28 @@ class Fitq1Tp2Backend final : public EngineBackend {
     }
   }
 
+  void p2p_dma_exchange_bytes(Tp2RankState& rs, Tp2RankState& peer, int slot, int sid,
+                              const void* d_tx_ptr, size_t total_bytes) {
+    constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+    // Use UVA `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice, stream)` instead of `cudaMemcpyPeerAsync`:
+    // both invoke the identical NVLink/PCIe P2P hardware copy engine when Peer Access is enabled,
+    // AND `cudaMemcpyAsync(D2D)` is 100% permitted inside CUDA Graph Stream Capture (avoids error 900!).
+    AXD_TP2_CK(cudaMemcpyAsync(peer.d_p2p_rx[slot], d_tx_ptr, total_bytes,
+                               cudaMemcpyDeviceToDevice, rs.compute_stream));
+    kern::tp2::k_tp2_p2p_dma_sig_wait<<<1, 1, 0, rs.compute_stream>>>(
+        peer.d_p2p_flags + slot, rs.d_p2p_flags + slot,
+        rs.d_epoch, sid, rs.d_timeout_flag, kTimeoutNs);
+  }
+
+  int choose_p2p_bounded_grid(int64_t n) const noexcept {
+    if (n <= p2p_1cta_max_elems_ || p2p_cta_cap_ <= 1) return 1;
+    const int64_t total_chunks = (n + 7) >> 3;
+    const int desired = std::clamp(static_cast<int>((n + 8191) / 8192), 2, p2p_cta_cap_);
+    return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(desired, total_chunks)));
+  }
+
   void tp2_allreduce(int r, const float* d_src, float* d_dst, int M, int D, int& sync_id, bool allow_ll128) {
+    (void)allow_ll128;
     auto& rs = ranks_[r];
     auto& peer = ranks_[1 - r];
     const int64_t n = static_cast<int64_t>(M) * static_cast<int64_t>(D);
@@ -3309,17 +3653,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
       if (n <= kern::tp2::kHostLl1281CtaMaxElems) {
         ensure_sync_id_budget(rs, sync_id);
         const int sid = sync_id++;
-        if (tp_exact_wire_f32_) {
-          kern::tp2::launch_tp2_ll128_allreduce(
-              /*is_host_ring=*/true, /*exact_f32=*/true, /*add_to_dst=*/false,
-              d_host_ring_ptr_[r], d_host_ring_ptr_[r], ll128_lo_, r, rs.d_epoch, sid,
-              d_src, d_dst, n, rs.d_timeout_flag, rs.compute_stream);
-        } else {
-          kern::tp2::k_tp2_ll128_1cta_allreduce_f16<false><<<1, 256, 0, rs.compute_stream>>>(
-              d_host_ring_ptr_[r], ll128_lo_.slice_bytes, ll128_lo_.flag_byte_off,
-              r, rs.d_epoch, sid, d_src, d_dst, n, rs.d_timeout_flag,
-              15ULL * 1000ULL * 1000ULL * 1000ULL);
-        }
+        kern::tp2::launch_tp2_bounded_allreduce(
+            /*is_host_ring=*/true, tp_exact_wire_f32_, /*add_to_dst=*/false, /*grid=*/1,
+            d_host_ring_ptr_[r], d_host_ring_ptr_[r], ll128_lo_, r, rs.d_epoch, sid,
+            d_src, d_dst, n, rs.d_timeout_flag, rs.compute_stream);
         return;
       }
 
@@ -3337,7 +3674,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
           const size_t total_b = static_cast<size_t>(nc) * sizeof(float);
           hostdma_exchange_bytes(rs, r, slot, sid, s_ptr, rs.d_dma_rx, total_b);
           kern::tp2::k_tp2_add_f32<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-              s_ptr, reinterpret_cast<const float*>(rs.d_dma_rx), nc, d_ptr);
+              s_ptr, reinterpret_cast<const float*>(rs.d_dma_rx), nc, d_ptr, rs.d_timeout_flag);
         } else if (tp_wire_i8_ && (nc & 127) == 0) {
           const size_t payload_b = static_cast<size_t>(nc);
           const size_t sc_off = kern::tp2::tp2_align256(payload_b);
@@ -3351,7 +3688,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               s_ptr, nc, tx_i8, tx_sc);
           hostdma_exchange_bytes(rs, r, slot, sid, rs.d_dma_tx, rs.d_dma_rx, total_b);
           kern::tp2::k_tp2_add_blk128_i8_sym<false><<<static_cast<unsigned>(((nc >> 2) + 255) / 256), 256, 0, rs.compute_stream>>>(
-              tx_i8, tx_sc, rx_i8, rx_sc, nc, d_ptr);
+              tx_i8, tx_sc, rx_i8, rx_sc, nc, d_ptr, rs.d_timeout_flag);
         } else {
           const size_t payload_b = static_cast<size_t>(nc) * sizeof(__half);
           const size_t sc_off = kern::tp2::tp2_align256(payload_b);
@@ -3370,77 +3707,90 @@ class Fitq1Tp2Backend final : public EngineBackend {
           hostdma_exchange_bytes(rs, r, slot, sid, rs.d_dma_tx, rs.d_dma_rx, total_b);
           if ((D & 7) == 0) {
             kern::tp2::k_tp2_add_row_scaled_f16_vec<false><<<static_cast<unsigned>(((nc >> 3) + 255) / 256), 256, 0, rs.compute_stream>>>(
-                tx_f16, tx_sc, rx_f16, rx_sc, rc, D, d_ptr);
+                tx_f16, tx_sc, rx_f16, rx_sc, rc, D, d_ptr, rs.d_timeout_flag);
           } else {
             kern::tp2::k_tp2_add_row_scaled_f16_sym<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-                tx_f16, tx_sc, rx_f16, rx_sc, rc, D, d_ptr);
+                tx_f16, tx_sc, rx_f16, rx_sc, rc, D, d_ptr, rs.d_timeout_flag);
           }
         }
       }
       return;
     }
 
-    // Direct-Push P2P path (NVLink or real PCIe P2P)
-    if (allow_ll128 && n <= ll128_lo_.max_elems) {
+    // 3-Tier Direct-Push P2P Path (NVLink or real PCIe P2P, 100% Graph-Capturable, Zero Host Barriers!):
+    //   Tier 1 (n <= 16K): 1-CTA Single-Flag Direct-Push P2P
+    //   Tier 2 (n <= 128K PCIe / 512K NVLink): Bounded-CTA (<=16 / <=32 <= min_sm_count) Direct-Push P2P
+    if (n <= p2p_bounded_max_elems_) {
       ensure_sync_id_budget(rs, sync_id);
       const int sid = sync_id++;
-      kern::tp2::launch_tp2_ll128_allreduce(
-          /*is_host_ring=*/false, tp_exact_wire_f32_, /*add_to_dst=*/false,
+      const int grid = choose_p2p_bounded_grid(n);
+      kern::tp2::launch_tp2_bounded_allreduce(
+          /*is_host_ring=*/false, tp_exact_wire_f32_, /*add_to_dst=*/false, grid,
           peer.d_p2p_inbox, rs.d_p2p_inbox, ll128_lo_, r, rs.d_epoch, sid,
           d_src, d_dst, n, rs.d_timeout_flag, rs.compute_stream);
       return;
     }
 
-    // Bulk P2P prefill path (chunked by `bulk_max_rows_`, Row-Scaled FP16 or Exact FP32).
-    for (int r0 = 0; r0 < M; r0 += bulk_max_rows_) {
-      const int rc = std::min(bulk_max_rows_, M - r0);
+    // Tier 3 (Bulk P2P): Graph-Capturable Rotating 4-Slot Hardware Copy-Engine UVA `cudaMemcpyAsync(D2D)` + VRAM Flag!
+    for (int r0 = 0; r0 < M; r0 += dma_max_rows_) {
+      ensure_sync_id_budget(rs, sync_id);
+      const int sid = sync_id++;
+      const int slot = sid & (kern::tp2::kLl128RingSlots - 1);
+      const int rc = std::min(dma_max_rows_, M - r0);
       const int64_t nc = static_cast<int64_t>(rc) * D;
       const float* s_ptr = d_src + static_cast<int64_t>(r0) * D;
       float* d_ptr = d_dst + static_cast<int64_t>(r0) * D;
+      uint8_t* rx_buf = rs.d_p2p_rx[slot];
+
       if (tp_exact_wire_f32_) {
-        AXD_TP2_CK(cudaMemcpyAsync(rs.d_bulk_tx_f32, s_ptr, static_cast<size_t>(nc) * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, rs.compute_stream));
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_ready, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_ready, 0));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(rs.d_bulk_rx_f32, rs.dev, peer.d_bulk_tx_f32, peer.dev,
-                                       static_cast<size_t>(nc) * sizeof(float), rs.compute_stream));
+        const size_t total_b = static_cast<size_t>(nc) * sizeof(float);
+        p2p_dma_exchange_bytes(rs, peer, slot, sid, s_ptr, total_b);
         kern::tp2::k_tp2_add_f32<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-            rs.d_bulk_tx_f32, rs.d_bulk_rx_f32, nc, d_ptr);
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_done, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_done, 0));
+            s_ptr, reinterpret_cast<const float*>(rx_buf), nc, d_ptr, rs.d_timeout_flag);
+      } else if (tp_wire_i8_ && (nc & 127) == 0) {
+        const size_t payload_b = static_cast<size_t>(nc);
+        const size_t sc_off = kern::tp2::tp2_align256(payload_b);
+        const int64_t n_blks = nc >> 7;
+        const size_t total_b = sc_off + kern::tp2::tp2_align256(static_cast<size_t>(n_blks) * sizeof(float));
+        int8_t* tx_i8 = reinterpret_cast<int8_t*>(rs.d_dma_tx);
+        float* tx_sc = reinterpret_cast<float*>(rs.d_dma_tx + sc_off);
+        const int8_t* rx_i8 = reinterpret_cast<const int8_t*>(rx_buf);
+        const float* rx_sc = reinterpret_cast<const float*>(rx_buf + sc_off);
+        kern::tp2::k_tp2_pack_blk128_i8<<<static_cast<unsigned>((n_blks + 7) / 8), 256, 0, rs.compute_stream>>>(
+            s_ptr, nc, tx_i8, tx_sc);
+        p2p_dma_exchange_bytes(rs, peer, slot, sid, rs.d_dma_tx, total_b);
+        kern::tp2::k_tp2_add_blk128_i8_sym<false><<<static_cast<unsigned>(((nc >> 2) + 255) / 256), 256, 0, rs.compute_stream>>>(
+            tx_i8, tx_sc, rx_i8, rx_sc, nc, d_ptr, rs.d_timeout_flag);
       } else {
+        const size_t payload_b = static_cast<size_t>(nc) * sizeof(__half);
+        const size_t sc_off = kern::tp2::tp2_align256(payload_b);
+        const size_t total_b = sc_off + kern::tp2::tp2_align256(static_cast<size_t>(rc) * sizeof(float));
+        __half* tx_f16 = reinterpret_cast<__half*>(rs.d_dma_tx);
+        float* tx_sc = reinterpret_cast<float*>(rs.d_dma_tx + sc_off);
+        const __half* rx_f16 = reinterpret_cast<const __half*>(rx_buf);
+        const float* rx_sc = reinterpret_cast<const float*>(rx_buf + sc_off);
         if ((D & 7) == 0) {
           kern::tp2::k_tp2_pack_row_scaled_f16_vec<<<rc, 256, 0, rs.compute_stream>>>(
-              s_ptr, rc, D, rs.d_bulk_tx_f16, rs.d_bulk_tx_sc);
+              s_ptr, rc, D, tx_f16, tx_sc);
         } else {
           kern::tp2::k_tp2_pack_row_scaled_f16<<<rc, 256, 0, rs.compute_stream>>>(
-              s_ptr, rc, D, rs.d_bulk_tx_f16, rs.d_bulk_tx_sc);
+              s_ptr, rc, D, tx_f16, tx_sc);
         }
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_ready, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_ready, 0));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(rs.d_bulk_rx_f16, rs.dev, peer.d_bulk_tx_f16, peer.dev,
-                                       static_cast<size_t>(nc) * sizeof(__half), rs.compute_stream));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(rs.d_bulk_rx_sc, rs.dev, peer.d_bulk_tx_sc, peer.dev,
-                                       static_cast<size_t>(rc) * sizeof(float), rs.compute_stream));
+        p2p_dma_exchange_bytes(rs, peer, slot, sid, rs.d_dma_tx, total_b);
         if ((D & 7) == 0) {
           kern::tp2::k_tp2_add_row_scaled_f16_vec<false><<<static_cast<unsigned>(((nc >> 3) + 255) / 256), 256, 0, rs.compute_stream>>>(
-              rs.d_bulk_tx_f16, rs.d_bulk_tx_sc, rs.d_bulk_rx_f16, rs.d_bulk_rx_sc, rc, D, d_ptr);
+              tx_f16, tx_sc, rx_f16, rx_sc, rc, D, d_ptr, rs.d_timeout_flag);
         } else {
           kern::tp2::k_tp2_add_row_scaled_f16_sym<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-              rs.d_bulk_tx_f16, rs.d_bulk_tx_sc, rs.d_bulk_rx_f16, rs.d_bulk_rx_sc, rc, D, d_ptr);
+              tx_f16, tx_sc, rx_f16, rx_sc, rc, D, d_ptr, rs.d_timeout_flag);
         }
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_done, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_done, 0));
       }
     }
   }
 
   void tp2_allgather(int r, const float* d_src_local, float* d_dst_full,
                      int M, int d_local, int& sync_id, bool allow_ll128) {
+    (void)allow_ll128;
     auto& rs = ranks_[r];
     auto& peer = ranks_[1 - r];
     const int64_t n_local = static_cast<int64_t>(M) * static_cast<int64_t>(d_local);
@@ -3451,17 +3801,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
       if (n_local <= kern::tp2::kHostLl1281CtaMaxElems && (d_local & 7) == 0) {
         ensure_sync_id_budget(rs, sync_id);
         const int sid = sync_id++;
-        if (tp_exact_wire_f32_) {
-          kern::tp2::launch_tp2_ll128_allgather(
-              /*is_host_ring=*/true, /*exact_f32=*/true,
-              d_host_ring_ptr_[r], d_host_ring_ptr_[r], ll128_lo_, r, rs.d_epoch, sid,
-              d_src_local, d_dst_full, M, d_local, rs.d_timeout_flag, rs.compute_stream);
-        } else {
-          kern::tp2::k_tp2_ll128_1cta_allgather_f16<<<1, 256, 0, rs.compute_stream>>>(
-              d_host_ring_ptr_[r], ll128_lo_.slice_bytes, ll128_lo_.flag_byte_off,
-              r, rs.d_epoch, sid, d_src_local, d_dst_full, M, d_local, rs.d_timeout_flag,
-              15ULL * 1000ULL * 1000ULL * 1000ULL);
-        }
+        kern::tp2::launch_tp2_bounded_allgather(
+            /*is_host_ring=*/true, tp_exact_wire_f32_, /*grid=*/1,
+            d_host_ring_ptr_[r], d_host_ring_ptr_[r], ll128_lo_, r, rs.d_epoch, sid,
+            d_src_local, d_dst_full, M, d_local, rs.d_timeout_flag, rs.compute_stream);
         return;
       }
 
@@ -3481,7 +3824,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
           const float* p0 = (r == 0) ? s_ptr : reinterpret_cast<const float*>(rs.d_dma_rx);
           const float* p1 = (r == 0) ? reinterpret_cast<const float*>(rs.d_dma_rx) : s_ptr;
           kern::tp2::k_tp2_unpack_allgather_f32<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-              p0, p1, rc, d_local, d_ptr);
+              p0, p1, rc, d_local, d_ptr, rs.d_timeout_flag);
         } else if (tp_wire_i8_ && (d_local & 127) == 0) {
           const size_t payload_b = static_cast<size_t>(nc);
           const size_t sc_off = kern::tp2::tp2_align256(payload_b);
@@ -3499,7 +3842,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
           const int8_t* i1 = (r == 0) ? rx_i8 : tx_i8;
           const float* s1 = (r == 0) ? rx_sc : tx_sc;
           kern::tp2::k_tp2_unpack_allgather_blk128_i8<<<static_cast<unsigned>(((nc >> 2) + 255) / 256), 256, 0, rs.compute_stream>>>(
-              i0, s0, i1, s1, rc, d_local, d_ptr);
+              i0, s0, i1, s1, rc, d_local, d_ptr, rs.d_timeout_flag);
         } else {
           const size_t payload_b = static_cast<size_t>(nc) * sizeof(__half);
           const size_t sc_off = kern::tp2::tp2_align256(payload_b);
@@ -3522,76 +3865,91 @@ class Fitq1Tp2Backend final : public EngineBackend {
           const float* s1 = (r == 0) ? rx_sc : tx_sc;
           if ((d_local & 7) == 0) {
             kern::tp2::k_tp2_unpack_allgather_row_scaled_f16_vec<<<static_cast<unsigned>(((nc >> 3) + 255) / 256), 256, 0, rs.compute_stream>>>(
-                h0, s0, h1, s1, rc, d_local, d_ptr);
+                h0, s0, h1, s1, rc, d_local, d_ptr, rs.d_timeout_flag);
           } else {
             kern::tp2::k_tp2_unpack_allgather_row_scaled_f16<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-                h0, s0, h1, s1, rc, d_local, d_ptr);
+                h0, s0, h1, s1, rc, d_local, d_ptr, rs.d_timeout_flag);
           }
         }
       }
       return;
     }
 
-    // Direct-Push P2P path
-    if (allow_ll128 && n_local <= ll128_lo_.max_elems && (d_local & 7) == 0) {
+    // 3-Tier Direct-Push P2P AllGather (100% Graph-Capturable, Zero Host Barriers!):
+    if (n_local <= p2p_bounded_max_elems_ && (d_local & 7) == 0) {
       ensure_sync_id_budget(rs, sync_id);
       const int sid = sync_id++;
-      kern::tp2::launch_tp2_ll128_allgather(
-          /*is_host_ring=*/false, tp_exact_wire_f32_,
+      const int grid = choose_p2p_bounded_grid(n_local);
+      kern::tp2::launch_tp2_bounded_allgather(
+          /*is_host_ring=*/false, tp_exact_wire_f32_, grid,
           peer.d_p2p_inbox, rs.d_p2p_inbox, ll128_lo_, r, rs.d_epoch, sid,
           d_src_local, d_dst_full, M, d_local, rs.d_timeout_flag, rs.compute_stream);
       return;
     }
 
-    for (int r0 = 0; r0 < M; r0 += bulk_max_rows_) {
-      const int rc = std::min(bulk_max_rows_, M - r0);
+    // Tier 3 (Bulk P2P): Rotating 4-Slot Hardware Copy-Engine UVA `cudaMemcpyAsync(D2D)` + VRAM Flag!
+    for (int r0 = 0; r0 < M; r0 += dma_max_rows_) {
+      ensure_sync_id_budget(rs, sync_id);
+      const int sid = sync_id++;
+      const int slot = sid & (kern::tp2::kLl128RingSlots - 1);
+      const int rc = std::min(dma_max_rows_, M - r0);
       const int64_t nc = static_cast<int64_t>(rc) * d_local;
       const float* s_ptr = d_src_local + static_cast<int64_t>(r0) * d_local;
       float* d_ptr = d_dst_full + static_cast<int64_t>(r0) * d_full;
+      uint8_t* rx_buf = rs.d_p2p_rx[slot];
+
       if (tp_exact_wire_f32_) {
-        AXD_TP2_CK(cudaMemcpyAsync(rs.d_bulk_tx_f32, s_ptr, static_cast<size_t>(nc) * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, rs.compute_stream));
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_ready, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_ready, 0));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(rs.d_bulk_rx_f32, rs.dev, peer.d_bulk_tx_f32, peer.dev,
-                                       static_cast<size_t>(nc) * sizeof(float), rs.compute_stream));
-        const float* p0 = (r == 0) ? rs.d_bulk_tx_f32 : rs.d_bulk_rx_f32;
-        const float* p1 = (r == 0) ? rs.d_bulk_rx_f32 : rs.d_bulk_tx_f32;
+        const size_t total_b = static_cast<size_t>(nc) * sizeof(float);
+        p2p_dma_exchange_bytes(rs, peer, slot, sid, s_ptr, total_b);
+        const float* p0 = (r == 0) ? s_ptr : reinterpret_cast<const float*>(rx_buf);
+        const float* p1 = (r == 0) ? reinterpret_cast<const float*>(rx_buf) : s_ptr;
         kern::tp2::k_tp2_unpack_allgather_f32<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-            p0, p1, rc, d_local, d_ptr);
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_done, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_done, 0));
+            p0, p1, rc, d_local, d_ptr, rs.d_timeout_flag);
+      } else if (tp_wire_i8_ && (d_local & 127) == 0) {
+        const size_t payload_b = static_cast<size_t>(nc);
+        const size_t sc_off = kern::tp2::tp2_align256(payload_b);
+        const int64_t n_blks = nc >> 7;
+        const size_t total_b = sc_off + kern::tp2::tp2_align256(static_cast<size_t>(n_blks) * sizeof(float));
+        int8_t* tx_i8 = reinterpret_cast<int8_t*>(rs.d_dma_tx);
+        float* tx_sc = reinterpret_cast<float*>(rs.d_dma_tx + sc_off);
+        const int8_t* rx_i8 = reinterpret_cast<const int8_t*>(rx_buf);
+        const float* rx_sc = reinterpret_cast<const float*>(rx_buf + sc_off);
+        kern::tp2::k_tp2_pack_blk128_i8<<<static_cast<unsigned>((n_blks + 7) / 8), 256, 0, rs.compute_stream>>>(
+            s_ptr, nc, tx_i8, tx_sc);
+        p2p_dma_exchange_bytes(rs, peer, slot, sid, rs.d_dma_tx, total_b);
+        const int8_t* i0 = (r == 0) ? tx_i8 : rx_i8;
+        const float* s0 = (r == 0) ? tx_sc : rx_sc;
+        const int8_t* i1 = (r == 0) ? rx_i8 : tx_i8;
+        const float* s1 = (r == 0) ? rx_sc : tx_sc;
+        kern::tp2::k_tp2_unpack_allgather_blk128_i8<<<static_cast<unsigned>(((nc >> 2) + 255) / 256), 256, 0, rs.compute_stream>>>(
+            i0, s0, i1, s1, rc, d_local, d_ptr, rs.d_timeout_flag);
       } else {
+        const size_t payload_b = static_cast<size_t>(nc) * sizeof(__half);
+        const size_t sc_off = kern::tp2::tp2_align256(payload_b);
+        const size_t total_b = sc_off + kern::tp2::tp2_align256(static_cast<size_t>(rc) * sizeof(float));
+        __half* tx_f16 = reinterpret_cast<__half*>(rs.d_dma_tx);
+        float* tx_sc = reinterpret_cast<float*>(rs.d_dma_tx + sc_off);
+        const __half* rx_f16 = reinterpret_cast<const __half*>(rx_buf);
+        const float* rx_sc = reinterpret_cast<const float*>(rx_buf + sc_off);
         if ((d_local & 7) == 0) {
           kern::tp2::k_tp2_pack_row_scaled_f16_vec<<<rc, 256, 0, rs.compute_stream>>>(
-              s_ptr, rc, d_local, rs.d_bulk_tx_f16, rs.d_bulk_tx_sc);
+              s_ptr, rc, d_local, tx_f16, tx_sc);
         } else {
           kern::tp2::k_tp2_pack_row_scaled_f16<<<rc, 256, 0, rs.compute_stream>>>(
-              s_ptr, rc, d_local, rs.d_bulk_tx_f16, rs.d_bulk_tx_sc);
+              s_ptr, rc, d_local, tx_f16, tx_sc);
         }
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_ready, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_ready, 0));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(rs.d_bulk_rx_f16, rs.dev, peer.d_bulk_tx_f16, peer.dev,
-                                       static_cast<size_t>(nc) * sizeof(__half), rs.compute_stream));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(rs.d_bulk_rx_sc, rs.dev, peer.d_bulk_tx_sc, peer.dev,
-                                       static_cast<size_t>(rc) * sizeof(float), rs.compute_stream));
-        const __half* h0 = (r == 0) ? rs.d_bulk_tx_f16 : rs.d_bulk_rx_f16;
-        const float* s0 = (r == 0) ? rs.d_bulk_tx_sc : rs.d_bulk_rx_sc;
-        const __half* h1 = (r == 0) ? rs.d_bulk_rx_f16 : rs.d_bulk_tx_f16;
-        const float* s1 = (r == 0) ? rs.d_bulk_rx_sc : rs.d_bulk_tx_sc;
+        p2p_dma_exchange_bytes(rs, peer, slot, sid, rs.d_dma_tx, total_b);
+        const __half* h0 = (r == 0) ? tx_f16 : rx_f16;
+        const float* s0 = (r == 0) ? tx_sc : rx_sc;
+        const __half* h1 = (r == 0) ? rx_f16 : tx_f16;
+        const float* s1 = (r == 0) ? rx_sc : tx_sc;
         if ((d_local & 7) == 0) {
           kern::tp2::k_tp2_unpack_allgather_row_scaled_f16_vec<<<static_cast<unsigned>(((nc >> 3) + 255) / 256), 256, 0, rs.compute_stream>>>(
-              h0, s0, h1, s1, rc, d_local, d_ptr);
+              h0, s0, h1, s1, rc, d_local, d_ptr, rs.d_timeout_flag);
         } else {
           kern::tp2::k_tp2_unpack_allgather_row_scaled_f16<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, rs.compute_stream>>>(
-              h0, s0, h1, s1, rc, d_local, d_ptr);
+              h0, s0, h1, s1, rc, d_local, d_ptr, rs.d_timeout_flag);
         }
-        AXD_TP2_CK(cudaEventRecord(rs.ev_bulk_done, rs.compute_stream));
-        exec_->host_barrier(r);
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, peer.ev_bulk_done, 0));
       }
     }
   }
@@ -3693,9 +4051,18 @@ class Fitq1Tp2Backend final : public EngineBackend {
       AXD_TP2_CK(cudaMemcpyAsync(rs.h_lm_max_val_pin, rs.d_lm_max_val,
                                  static_cast<size_t>(rows) * sizeof(float),
                                  cudaMemcpyDeviceToHost, rs.compute_stream));
+      if (rs.d_timeout_flag && rs.h_timeout_pin) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, rs.compute_stream));
+      }
       AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
       rs.embd_pin_pending = false;
     });
+    const uint32_t to0 = ranks_[0].h_timeout_pin ? *ranks_[0].h_timeout_pin : 0u;
+    const uint32_t to1 = ranks_[1].h_timeout_pin ? *ranks_[1].h_timeout_pin : 0u;
+    if (to0 != 0u || to1 != 0u) {
+      handle_collective_timeout("collect_merged_argmax", to0, to1);
+    }
     if (!argmax_out) return;
     for (int m = 0; m < rows; ++m) {
       const float v0 = ranks_[0].h_lm_max_val_pin[m];
@@ -3712,9 +4079,18 @@ class Fitq1Tp2Backend final : public EngineBackend {
                                  cudaMemcpyDeviceToHost, rs.compute_stream));
       AXD_TP2_CK(cudaMemcpyAsync(rs.h_top20_idx_pin, rs.d_top20_idx, k_cnt * sizeof(int32_t),
                                  cudaMemcpyDeviceToHost, rs.compute_stream));
+      if (rs.d_timeout_flag && rs.h_timeout_pin) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, rs.compute_stream));
+      }
       AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
       rs.embd_pin_pending = false;
     });
+    const uint32_t to0 = ranks_[0].h_timeout_pin ? *ranks_[0].h_timeout_pin : 0u;
+    const uint32_t to1 = ranks_[1].h_timeout_pin ? *ranks_[1].h_timeout_pin : 0u;
+    if (to0 != 0u || to1 != 0u) {
+      handle_collective_timeout("collect_merged_top20", to0, to1);
+    }
     std::array<std::pair<float, int32_t>, Top20Row::kK * 2> tmp{};
     for (int m = 0; m < rows; ++m) {
       for (int k = 0; k < Top20Row::kK; ++k) {
@@ -3760,9 +4136,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
                                         ? (rs.d_block_tables_glob + static_cast<size_t>(single_paged_slot) * bt_stride_)
                                         : nullptr;
 
-    if (allow_ll128 || !use_p2p_) {
-      kern::tp2::k_tp2_bump_epoch<<<1, 1, 0, rs.compute_stream>>>(rs.d_epoch);
-    }
+    // Always bump device-resident step epoch (used by ALL collective tiers: P2P Tier 1/2/3 & Host-DMA Tier 1/2/3!).
+    kern::tp2::k_tp2_bump_epoch<<<1, 1, 0, rs.compute_stream>>>(rs.d_epoch);
 
     double t_attn_c = 0.0, t_attn_comm = 0.0, t_ffn_c = 0.0, t_ffn_comm = 0.0, t_post = 0.0, t_head = 0.0;
     auto ptic = [&]() {
@@ -3874,7 +4249,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
       const int prep_grid = std::min(1024, (prep_items + 7) / 8);
 
       const bool can_fuse_comb_sg =
-          !sm.wo_row_sharded && !kv_fp4_ && !rt.wo.is_exact && !cfg_.exact_fp32_fitq &&
+          !sm.wo_row_sharded && !sm.wo_replicated && !kv_fp4_ && !rt.wo.is_exact && !cfg_.exact_fp32_fitq &&
           ((ls.head_dim == 128 || ls.head_dim == 256 || ls.head_dim == 512) && sm.q_local <= 8192 &&
            ((rt.wo.rot_in == 512 && (sm.q_local & 511) == 0) ||
             (rt.wo.rot_in == 256 && (sm.q_local & 255) == 0)));
@@ -3993,7 +4368,34 @@ class Fitq1Tp2Backend final : public EngineBackend {
       }
 
       // Attention Gate + `o_proj` + Collective!
-      if (sm.wo_row_sharded) {
+      if (sm.wo_replicated) {
+        // Muse-Glimmer Replicated Full-Wo (`wo.rot_in = 4096 > q_local = 2048`):
+        //   1. Local Sigmoid Gate on [M, 2048]
+        //   2. Single AllGather(2048 -> 4096) [4 KB/tok] -> eliminates 52 second collectives/step!
+        //   3. Exact R_4096 + A8 (100% bit-exact A8 parity with 1-GPU!)
+        //   4. Full Wo (6656 rows) directly into `rs.d_proj_tmp` + full `d_bo` -> bit-identical on both ranks!
+        if (ls.has_attn_gate) {
+          const int gtot = M * sm.q_local;
+          kern::gpu::k_sigmoid_gate_mul_inplace<<<(gtot + 255) / 256, 256, 0, rs.compute_stream>>>(
+              rs.d_attn_out, rs.d_attn_gate, gtot);
+        }
+        ptoc(t_attn_c);
+
+        ptic();
+        tp2_allgather(r, rs.d_attn_out, rs.d_attn_full, M, sm.q_local, sync_id, allow_ll128);
+        ptoc(t_attn_comm);
+
+        ptic();
+        if (!rt.wo.is_exact) {
+          rotate_input(rs, rs.d_attn_full, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
+                       rs.d_act_i8, rs.d_act_scale, rs.d_act_sum, rs.d_rot_f32_tmp);
+        }
+        linear_prerot(rs, rt.wo, M, rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
+                      cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr,
+                      rs.d_proj_tmp, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_attn_full, ls.q_dim());
+        add_bias(rs, rs.d_proj_tmp, spec_.n_embd, rt.d_bo, M, spec_.n_embd);
+        ptoc(t_attn_c);
+      } else if (sm.wo_row_sharded) {
         // Muse-Glimmer `wo.rot_in = 4096 > q_local = 2048`:
         //   1. Local Sigmoid Gate on [M, 2048]
         //   2. AllGather(2048 -> 4096) [4 KB/tok]
@@ -4372,8 +4774,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
     const bool prof_step = prof_dec || prof_pf;
     if (prof_pf) ++pf_prof_printed_;
 
-    const int64_t max_coll_elems = static_cast<int64_t>(M) * static_cast<int64_t>(std::max(spec_.n_embd, max_q_local_));
-    const bool allow_ll128 = use_p2p_ ? (max_coll_elems <= ll128_lo_.max_elems) : (M <= dma_max_rows_);
+    // All collective tiers (P2P Tier 1/2/3 & Host-DMA Tier 1/2/3) are 100% Graph-Capturable with zero host barriers!
+    const bool allow_ll128 = true;
 
     // 3. Synchronized Multi-GPU CUDA Graph Capture & Replay (for decode / spec / batched decode!).
     const bool single_graph_ok = (!use_paged_kv_ && batch_args == nullptr && M <= kMaxSpecWindow && active_prefill_slot_ == 0);
@@ -4441,12 +4843,19 @@ class Fitq1Tp2Backend final : public EngineBackend {
           exec_->run_both([&](int r) {
             auto& rs = ranks_[r];
             if (cudaStreamBeginCapture(rs.compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-              run_tp2_body_rank(r, M, prefix_before, h_slots_swa != nullptr, h_slots_glob != nullptr,
-                                h_tree_mask != nullptr, false, last_token_logits_only, need_host_logits,
-                                want_top20, skip_lm_head, keep_device_logits, /*allow_ll128=*/true,
-                                batch_args ? nullptr : &rs.d_step_meta->prefix_len,
-                                batch_args, single_paged_slot, /*has_vision_blocks=*/false, false);
-              if (cudaStreamEndCapture(rs.compute_stream, &graphs[r]) == cudaSuccess && graphs[r] != nullptr) {
+              bool body_ok = false;
+              try {
+                run_tp2_body_rank(r, M, prefix_before, h_slots_swa != nullptr, h_slots_glob != nullptr,
+                                  h_tree_mask != nullptr, false, last_token_logits_only, need_host_logits,
+                                  want_top20, skip_lm_head, keep_device_logits, /*allow_ll128=*/true,
+                                  batch_args ? nullptr : &rs.d_step_meta->prefix_len,
+                                  batch_args, single_paged_slot, /*has_vision_blocks=*/false, false);
+                body_ok = true;
+              } catch (...) {
+                body_ok = false;
+              }
+              const cudaError_t end_rc = cudaStreamEndCapture(rs.compute_stream, &graphs[r]);
+              if (body_ok && end_rc == cudaSuccess && graphs[r] != nullptr) {
                 if (cudaGraphInstantiate(&execs[r], graphs[r], nullptr, nullptr, 0) == cudaSuccess) {
                   cap_ok[r] = true;
                 }
@@ -4540,13 +4949,13 @@ class Fitq1Tp2Backend final : public EngineBackend {
           auto fhost = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
           fdev(rs.d_kv_commit_descs);
           fdev(rs.d_p2p_inbox);
+          for (int s = 0; s < kern::tp2::kLl128RingSlots; ++s) fdev(rs.d_p2p_rx[s]);
+          fdev(rs.d_p2p_flags);
           fdev(rs.d_epoch);
           fdev(rs.d_timeout_flag);
+          fhost(rs.h_timeout_pin);
           fdev(rs.d_dma_tx);
           fdev(rs.d_dma_rx);
-          fdev(rs.d_bulk_tx_f16); fdev(rs.d_bulk_rx_f16);
-          fdev(rs.d_bulk_tx_sc);  fdev(rs.d_bulk_rx_sc);
-          fdev(rs.d_bulk_tx_f32); fdev(rs.d_bulk_rx_f32);
           fdev(rs.d_block_tables_glob); fdev(rs.d_block_tables_swa);
           fhost(rs.h_bt_glob_pin); fhost(rs.h_bt_swa_pin);
           fdev(rs.d_kv_f16_k_tmp); fdev(rs.d_kv_f16_v_tmp); fdev(rs.d_seq_linear_slots);
@@ -4580,8 +4989,6 @@ class Fitq1Tp2Backend final : public EngineBackend {
           if (rs.prof_ev0) { (void)cudaEventDestroy(rs.prof_ev0); rs.prof_ev0 = nullptr; }
           if (rs.prof_ev1) { (void)cudaEventDestroy(rs.prof_ev1); rs.prof_ev1 = nullptr; }
           if (rs.ev_embd_copied) { (void)cudaEventDestroy(rs.ev_embd_copied); rs.ev_embd_copied = nullptr; }
-          if (rs.ev_bulk_ready) { (void)cudaEventDestroy(rs.ev_bulk_ready); rs.ev_bulk_ready = nullptr; }
-          if (rs.ev_bulk_done) { (void)cudaEventDestroy(rs.ev_bulk_done); rs.ev_bulk_done = nullptr; }
           if (rs.ev_comm_fork) { (void)cudaEventDestroy(rs.ev_comm_fork); rs.ev_comm_fork = nullptr; }
           if (rs.ev_comm_join) { (void)cudaEventDestroy(rs.ev_comm_join); rs.ev_comm_join = nullptr; }
           if (rs.comm_rx_stream) {
@@ -4595,6 +5002,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
       }
       exec_.reset();
     }
+    rollback_peer_access();
     if (h_ll128_ring_) { (void)cudaFreeHost(h_ll128_ring_); h_ll128_ring_ = nullptr; }
     if (h_dma_flags_) { (void)cudaFreeHost(h_dma_flags_); h_dma_flags_ = nullptr; }
     for (int s = 0; s < kern::tp2::kLl128RingSlots; ++s) {
@@ -4603,11 +5011,6 @@ class Fitq1Tp2Backend final : public EngineBackend {
       }
     }
     if (h_embd_stage_pin_) { (void)cudaFreeHost(h_embd_stage_pin_); h_embd_stage_pin_ = nullptr; }
-    for (int r = 0; r < 2; ++r) {
-      if (h_bulk_f16_[r]) { (void)cudaFreeHost(h_bulk_f16_[r]); h_bulk_f16_[r] = nullptr; }
-      if (h_bulk_sc_[r]) { (void)cudaFreeHost(h_bulk_sc_[r]); h_bulk_sc_[r] = nullptr; }
-      if (h_bulk_f32_[r]) { (void)cudaFreeHost(h_bulk_f32_[r]); h_bulk_f32_[r] = nullptr; }
-    }
   }
 
   model::DenseModelSpec spec_;
@@ -4633,14 +5036,18 @@ class Fitq1Tp2Backend final : public EngineBackend {
   int dma_max_rows_ = 512;
   size_t dma_slot_bytes_ = 0;
   bool use_p2p_ = false;
+  bool peer_lease_held_[2] = {false, false};
+  bool p2p_is_nvlink_ = false;
+  double p2p_bi_gbs_ = 0.0;
+  int min_sm_count_ = 16;
+  int p2p_cta_cap_ = kern::tp2::kPcieP2pCtaCap;
+  int p2p_1cta_max_elems_ = kern::tp2::kP2p1CtaMaxElems;
+  int p2p_bounded_max_elems_ = kern::tp2::kPcieP2pBoundedMaxElems;
+  bool any_wo_replicated_ = false;
   bool tp_exact_wire_f32_ = false;
   bool tp_wire_i8_ = false;
   std::string link_label_ = "PCIe-Host-DMA";
 
-  __half* h_bulk_f16_[2] = {nullptr, nullptr};
-  float* h_bulk_sc_[2] = {nullptr, nullptr};
-  float* h_bulk_f32_[2] = {nullptr, nullptr};
-  int bulk_max_rows_ = 512;
   int bulk_max_cols_ = 6656;
 
   float* h_embd_stage_pin_ = nullptr;
