@@ -241,10 +241,11 @@ const CHAT_SYNC_PING_KEY = "axd_sync_ping";
 const FALLBACK_JOURNAL_KEY = "axd_fallback_journal_v1";
 const TOMBSTONE_MIRROR_KEY = "axd_deleted_mirror_v1";
 const PENDING_IMG_GC_KEY = "axd_pending_img_gc";
+const DEFERRED_HYDRATION_KEY = "axd_deferred_hydr_ids";
 const IDB_NAME = "axd_webui_v2";
 const RESERVED_LS_KEYS = new Set([
   CHAT_INDEX_KEY, CHAT_MIGRATED_KEY, CHAT_SYNC_PING_KEY,
-  FALLBACK_JOURNAL_KEY, TOMBSTONE_MIRROR_KEY, PENDING_IMG_GC_KEY,
+  FALLBACK_JOURNAL_KEY, TOMBSTONE_MIRROR_KEY, PENDING_IMG_GC_KEY, DEFERRED_HYDRATION_KEY,
   "axd_chats", "axd_theme", "axd_lang"
 ]);
 let legacyMigrationBlocked = false;
@@ -366,16 +367,59 @@ function recordPendingImgGc(refs){
     if (changed) writePendingImgGcMap(map);
   } catch {}
 }
+function clearPendingImgGcKeys(keysIter){
+  if (!keysIter) return;
+  try {
+    if (localStorage.getItem(PENDING_IMG_GC_KEY) === null) return;
+    const map = readPendingImgGcMap();
+    let changed = false;
+    for (const k of keysIter) {
+      if (map[k]) { delete map[k]; changed = true; }
+    }
+    if (changed) writePendingImgGcMap(map);
+  } catch {}
+}
+function readPersistedDeferredIds(){
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEFERRED_HYDRATION_KEY) || "null");
+    if (raw && typeof raw === "object") return Object.assign({}, raw);
+  } catch {}
+  return {};
+}
+function markPersistedDeferredChat(cid){
+  if (!cid || !IDB_FACTORY) return;
+  try {
+    const map = readPersistedDeferredIds();
+    if (!map[cid]) {
+      map[cid] = 1;
+      localStorage.setItem(DEFERRED_HYDRATION_KEY, JSON.stringify(map));
+    }
+  } catch {}
+}
+function clearPersistedDeferredChat(cid){
+  if (!cid) return;
+  try {
+    if (localStorage.getItem(DEFERRED_HYDRATION_KEY) === null) return;
+    const map = readPersistedDeferredIds();
+    if (map[cid]) {
+      delete map[cid];
+      if (Object.keys(map).length === 0) localStorage.removeItem(DEFERRED_HYDRATION_KEY);
+      else localStorage.setItem(DEFERRED_HYDRATION_KEY, JSON.stringify(map));
+    }
+  } catch {}
+}
 function reclaimUnreferencedImageBlobs(protectedKeys){
   const prot = protectedKeys instanceof Set ? protectedKeys : new Set(Array.isArray(protectedKeys) ? protectedKeys : []);
   const exclusiveLock = hasExclusiveWebLock();
   let reclaimed = 0;
   try {
-    // R13 P1-1 + P1-2: Build candidate list FIRST (in lockless mode ONLY keys explicitly registered in
-    // `PENDING_IMG_GC_KEY` plus legacy pre-R9 unscoped global hash keys lacking `__` — NEVER arbitrary
-    // modern chat-scoped `axd_img_<cid>__*` keys another tab may be writing, and NEVER pre-deleting
-    // currently committed same-chat blobs!). Then check `collectCommittedLocalImgRefs()` AFTER candidate
-    // enumeration right before each `removeItem(k)`!
+    // R13 P1-1 + R14 P1-1: Dekker-fenced reclamation!
+    // 1) In lockless mode, ONLY consider keys explicitly registered in `PENDING_IMG_GC_KEY` plus legacy
+    //    pre-R9 unscoped global hash keys lacking `__`.
+    // 2) Pre-delete check via `collectCommittedLocalImgRefs()` AFTER candidate enumeration.
+    // 3) Save `backupVal`, execute `removeItem(k)`, then IMMEDIATELY run post-delete Dekker fence
+    //    `collectCommittedLocalImgRefs()`: if another tab committed a ref to `k` between our pre-check
+    //    and `removeItem(k)`, restore `k` immediately BEFORE any new blob write and do NOT count reclaimed!
     const pendingMap = readPendingImgGcMap();
     let pendingChanged = false;
     const candidates = [];
@@ -393,18 +437,29 @@ function reclaimUnreferencedImageBlobs(protectedKeys){
     }
     for (const k of candidates) {
       if (prot.has(k)) continue;
-      const liveNow = collectCommittedLocalImgRefs();
-      if (liveNow.has(k)) {
+      const liveBefore = collectCommittedLocalImgRefs();
+      if (liveBefore.has(k)) {
         if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
         continue;
       }
-      if (localStorage.getItem(k) !== null) {
-        localStorage.removeItem(k);
-        reclaimed++;
+      const backupVal = localStorage.getItem(k);
+      if (backupVal === null) {
         if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
-        break;
+        continue;
       }
+      localStorage.removeItem(k);
+      const liveAfter = collectCommittedLocalImgRefs();
+      if (liveAfter.has(k)) {
+        // Post-delete Dekker fence caught a concurrent reuse commit! Restore immediately!
+        try {
+          if (localStorage.getItem(k) === null) localStorage.setItem(k, backupVal);
+        } catch {}
+        if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
+        continue;
+      }
+      reclaimed++;
       if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
+      break;
     }
     if (pendingChanged) writePendingImgGcMap(pendingMap);
   } catch {}
@@ -426,21 +481,22 @@ function setBlobWithQuotaReclaim(key, val, protectedKeys){
 }
 function findExistingChatImageKey(cid, img, extraCandidateRefs, committedRefs){
   const live = committedRefs instanceof Set ? committedRefs : collectCommittedLocalImgRefs();
+  const pendingGc = readPendingImgGcMap();
   const preferredKey = FB_IMG_PREFIX + cid + "__" + hashString64(img);
   try {
-    if (live.has(preferredKey) && localStorage.getItem(preferredKey) === img) return preferredKey;
+    if (!pendingGc[preferredKey] && live.has(preferredKey) && localStorage.getItem(preferredKey) === img) return preferredKey;
   } catch {}
   const pref = FB_IMG_PREFIX + cid + "__";
   try {
     for (const k of live) {
-      if (!k || !k.startsWith(pref) || k === preferredKey) continue;
+      if (!k || !k.startsWith(pref) || k === preferredKey || pendingGc[k]) continue;
       if (localStorage.getItem(k) === img) return k;
     }
   } catch {}
   if (extraCandidateRefs) {
     for (const k of extraCandidateRefs) {
       try {
-        if (live.has(k) && localStorage.getItem(k) === img) return k;
+        if (!pendingGc[k] && live.has(k) && localStorage.getItem(k) === img) return k;
       } catch {}
     }
   }
@@ -1356,6 +1412,10 @@ function ensureStoreReady(){
       if (ro && ro.alreadyMigrated && !ro.anyNewDel) {
         idbActive = true;
         legacyMigrationBlocked = false;
+        _deferredHydrationSigByChat.clear();
+        try {
+          if (localStorage.getItem(DEFERRED_HYDRATION_KEY) !== null) localStorage.removeItem(DEFERRED_HYDRATION_KEY);
+        } catch {}
         for (const did of Object.keys(ro.idbDeleted || {})) _syncedIdbDeletedIds.add(did);
         return false;
       }
@@ -1515,9 +1575,16 @@ function ensureStoreReady(){
       for (const did of Object.keys(res.idbDeleted || {})) {
         _syncedIdbDeletedIds.add(did);
         _deferredHydrationSigByChat.delete(did);
+        clearPersistedDeferredChat(did);
       }
-      for (const cid of committedById.keys()) _deferredHydrationSigByChat.delete(cid);
-      for (const cid of deferredHydr) _deferredHydrationSigByChat.set(cid, computeLocalChatRawSig(cid));
+      for (const cid of committedById.keys()) {
+        _deferredHydrationSigByChat.delete(cid);
+        clearPersistedDeferredChat(cid);
+      }
+      for (const cid of deferredHydr) {
+        _deferredHydrationSigByChat.set(cid, computeLocalChatRawSig(cid));
+        markPersistedDeferredChat(cid);
+      }
       if (res.idbDeleted) mergeTombstoneMirror(res.idbDeleted);
       const prunedIds = new Set();
       const candidateImgRefs = new Set();
@@ -2003,9 +2070,19 @@ function computeChatMutation(existing, idx, chat, opts){
           return { abort: "edit_images_recovered_conflict" };
         }
         editedMsg.images = latestTarget.images.slice();
-        delete editedMsg._missingImages;
-        delete editedMsg._hydrationFailed;
-        delete editedMsg._missingImgRefs;
+        if (latestComplete) {
+          delete editedMsg._missingImages;
+          delete editedMsg._hydrationFailed;
+          delete editedMsg._missingImgRefs;
+        } else {
+          // R14 P1-3: Partial recovery (e.g. X recovered in [X, Y, Z], Y still missing!) —
+          // keep remaining `_missingImages`, `_hydrationFailed`, and exact-index `_missingImgRefs`!
+          editedMsg._missingImages = latestTarget._missingImages;
+          editedMsg._hydrationFailed = true;
+          if (Array.isArray(latestTarget._missingImgRefs) && latestTarget._missingImgRefs.length) {
+            editedMsg._missingImgRefs = latestTarget._missingImgRefs.map(x => (x && typeof x === "object") ? Object.assign({}, x) : x);
+          }
+        }
       } else if (!opts.editUserModifiedImages && msgImagesMissing(latestTarget) &&
                  Array.isArray(latestTarget._missingImgRefs) && latestTarget._missingImgRefs.length) {
         editedMsg._missingImages = latestTarget._missingImages;
@@ -2210,7 +2287,12 @@ function saveChat(chat, optsOrMove = false){
     const readRes = readChatItemWithKeys(chat.id, idbBase);
     existing = readRes.chat;
     supersededKeys = readRes.keys;
-    const mutOpts = idbBase ? Object.assign({}, opts, { preserveFullDeletedIds: true }) : opts;
+    // R14 P1-4: Whenever IndexedDB is supported (`IDB_FACTORY`), ANY localStorage fallback save
+    // (including IDB outages where `idbBase === null`) may later reconcile against a long IDB record —
+    // keep full untruncated `deletedMsgIds` until IDB reconciliation commits & cleans local keys!
+    const mutOpts = (idbBase || IDB_FACTORY)
+        ? Object.assign({}, opts, { preserveFullDeletedIds: true })
+        : opts;
     mut = computeChatMutation(existing, idx, chat, mutOpts);
     if (mut.abort) {
       if (mut.abort === "merge_dropped" && Array.isArray(mut.missingIds)) {
@@ -2234,6 +2316,7 @@ function saveChat(chat, optsOrMove = false){
         setBlobWithQuotaReclaim(imgKey, imgData, ext.protectedKeys);
       }
     }
+    clearPendingImgGcKeys(ext.usedImgMap.keys());
     try {
       writeChatIndex(mut.nextIdx);
     } catch (idxErr) {
@@ -2323,6 +2406,7 @@ function saveChat(chat, optsOrMove = false){
         for (const [imgKey, imgData] of dExt.usedImgMap.entries()) {
           if (localStorage.getItem(imgKey) === null) localStorage.setItem(imgKey, imgData);
         }
+        clearPendingImgGcKeys(dExt.usedImgMap.keys());
         writeChatIndex(mut.nextIdx);
         const fbWarn = (IDB_FACTORY && !idbActive && !recordFallbackDirty(chat.id));
         commitMutationSuccess(chat, mut);
@@ -2354,15 +2438,22 @@ function saveChat(chat, optsOrMove = false){
       : { moveToFront: Boolean(optsOrMove) };
   let reconcileAfterUnlock = false;
   return ensureStoreReady().then(() => withOriginLock(async () => {
-    // R11 P1-3 + R12 P1-1/P1-3: Keep saving to localStorage fallback while a chat has unresolved deferred
-    // hydration, ALWAYS reading and passing its IndexedDB record as the FIRST merge base so incremental
-    // answers & edit context/tombstones span BOTH IDB and localStorage cleanly!
-    if (!idbActive || _deferredHydrationSigByChat.has(chat.id)) {
+    // R11 P1-3 + R12 P1-1/P1-3 + R14 P1-2: Keep saving to localStorage fallback while a chat has
+    // unresolved deferred hydration, ALWAYS requiring its IndexedDB base record INDEPENDENT of `idbActive`
+    // (even if a prior sync or restore threw and flipped `idbActive = false`!).
+    const hasLocalChatKeys = localStorage.getItem(CHAT_PREFIX + chat.id) !== null || hasFallbackKeysForChat(chat.id);
+    if (!hasLocalChatKeys) {
+      _deferredHydrationSigByChat.delete(chat.id);
+      clearPersistedDeferredChat(chat.id);
+    }
+    const isDeferredChat = hasLocalChatKeys && (_deferredHydrationSigByChat.has(chat.id) ||
+        Boolean(IDB_FACTORY && readPersistedDeferredIds()[chat.id]));
+    if (!idbActive || isDeferredChat) {
       let idbBase = null;
       let idbDeletedMap = null;
-      if (idbActive) {
-        // R13 P1-4: Retry once on transient IDB read failure; if read still fails, ABORT cleanly
-        // (never proceeding with `idbBase = null` which would omit or resurrect IDB-only turns)!
+      if (isDeferredChat) {
+        // R13 P1-4 + R14 P1-2: Retry once on transient IDB read failure regardless of `idbActive`;
+        // if read still fails, ABORT cleanly (never proceeding with `idbBase = null`)!
         let idbReadOk = false;
         for (let attempt = 0; attempt < 2 && !idbReadOk; attempt++) {
           try {
@@ -2384,12 +2475,14 @@ function saveChat(chat, optsOrMove = false){
         }
       }
       const fbRes = saveChat(chat, Object.assign({}, opts, { idbBaseRecord: idbBase, idbDeletedMap }));
-      if (fbRes && fbRes.ok && idbActive && _deferredHydrationSigByChat.has(chat.id)) {
+      if (fbRes && fbRes.ok && isDeferredChat) {
         const reloaded = readChatItem(chat.id, idbBase);
         if (reloaded && (reloaded._hydrationFailed || reloaded.messages.some(m => msgImagesMissing(m)))) {
           _deferredHydrationSigByChat.set(chat.id, computeLocalChatRawSig(chat.id));
+          markPersistedDeferredChat(chat.id);
         } else {
           _deferredHydrationSigByChat.delete(chat.id);
+          clearPersistedDeferredChat(chat.id);
           reconcileAfterUnlock = true;
         }
       }
@@ -2453,6 +2546,8 @@ function deleteChatFromStorage(chatId){
       return false;
     }
     _locallyDeletedChatIds.add(chatId);
+    _deferredHydrationSigByChat.delete(chatId);
+    clearPersistedDeferredChat(chatId);
     if (IDB_FACTORY) {
       const j = readFallbackJournal();
       if (!j.deleted[chatId]) showStorageFullBanner();
@@ -2482,6 +2577,7 @@ function deleteChatFromStorage(chatId){
       _locallyDeletedChatIds.add(chatId);
       _syncedIdbDeletedIds.add(chatId);
       _deferredHydrationSigByChat.delete(chatId);
+      clearPersistedDeferredChat(chatId);
       // Mirror deletion tombstone & purge any stale localStorage payload (no journal dirty entry needed since IDB succeeded!)
       mergeTombstoneMirror({ [chatId]: delTs });
       try {
@@ -2524,6 +2620,7 @@ function deleteChatFromStorage(chatId){
       }
       _locallyDeletedChatIds.add(chatId);
       _deferredHydrationSigByChat.delete(chatId);
+      clearPersistedDeferredChat(chatId);
       notifyStorageSync(chatId);
       return true;
     });

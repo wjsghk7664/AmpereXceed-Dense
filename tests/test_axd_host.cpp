@@ -5836,6 +5836,9 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("idb_read_error") != std::string::npos &&
                        html.find("hadMissingImagesAtStart") != std::string::npos &&
                        html.find("fullDeletedSet") != std::string::npos &&
+                       html.find("DEFERRED_HYDRATION_KEY") != std::string::npos &&
+                       html.find("clearPendingImgGcKeys") != std::string::npos &&
+                       html.find("liveAfter") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
