@@ -5618,11 +5618,12 @@ void test_v080_usability_hub_protocols_and_webui() {
         const auto& html = axd::server::webui_playground_html();
         AXD_EXPECT(html.find("const CHAT_MIGRATED_KEY = \"axd_chat_migrated_v2\"") != std::string::npos &&
                        html.find("function mergeConcurrentMessages(") != std::string::npos &&
-                       html.find("if (idx.deleted[chat.id] && !allowCreate)") != std::string::npos &&
+                       html.find("if (idx.deleted[chat.id]") != std::string::npos &&
+                       html.find("delete nextIdx.deleted[chat.id]") == std::string::npos &&
                        html.find("turnBaseRev") != std::string::npos &&
                        html.find("touchedMsgIds") != std::string::npos &&
                        html.find("async function refreshModelCatalog(") != std::string::npos,
-                   "R2 P1 #7/#8 & VXD P1-7: WebUI has baseRev merge, tombstone rejection, atomic migration marker, and error-state catalog refresh");
+                   "R2 P1 #7/#8 & VXD P1-7 & R5 P1-4: WebUI has baseRev merge, unconditional tombstone rejection, atomic migration marker, and error-state catalog refresh");
       }
 
       // R2 P1 #9: Offline HF revision check validates auto-selected companions (drafter + mmproj) AND resolved commit SHA
@@ -5774,8 +5775,8 @@ void test_v080_usability_hub_protocols_and_webui() {
                    "R3 P1 #4: accept_chunk_tool_calls assigns unique sequential IDs for multi-tool chunks and enforces parallel_tool_calls=false cap=1");
       }
 
-      // R3 P1 #5/#6/#7 + CX R3 P0-1/P1-5 + R4 P1-1..P1-6 + CX R4 P0-1: WebUI origin lock, IndexedDB readwrite tx,
-      // pinned turn, non-destructive regenerate with sawFinishReason guard, dynamic edit findIndex, and unsavedMsgIds!
+      // R3..R5 + CX R3/R4: WebUI origin lock, IndexedDB readwrite tx, decoupled streaming DOM,
+      // newChat create serialization, reasoning-only length regen guard, tombstone precedence, and IDB fallback journal!
       {
         const auto& html = axd::server::webui_playground_html();
         AXD_EXPECT(html.find("navigator.locks.request") != std::string::npos &&
@@ -5790,11 +5791,16 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("editTargetMsgId") != std::string::npos &&
                        html.find("replaceAsstMsgId") != std::string::npos &&
                        html.find("sawFinishReason") != std::string::npos &&
+                       html.find("getStreamingDomTarget") != std::string::npos &&
+                       html.find("hasFinalAnswer") != std::string::npos &&
+                       html.find("FALLBACK_JOURNAL_KEY") != std::string::npos &&
+                       html.find("TOMBSTONE_MIRROR_KEY") != std::string::npos &&
+                       html.find("storageQuotaExceeded") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
                        html.find("reason: \"quota\"") != std::string::npos,
-                   "R4 WebUI: origin-wide lock + IDB readwrite tx + pinned turn + dynamic edit + explicit regen guard + unsavedMsgIds");
+                   "R5 WebUI: origin lock + IDB fallback/recovery journal + decoupled DOM + newChat serialization + reasoning-only regen guard + unconditional tombstones");
       }
 
       // R4 P1-7: Sidecar refresh MUST re-validate live files AFTER acquiring `RepoPullLock`!
