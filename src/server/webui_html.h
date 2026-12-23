@@ -180,6 +180,13 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
           <span id="editBannerTxt"></span>
           <button class="sec" id="cancelEditBtn" style="padding:3px 9px;font-size:11px">Cancel</button>
         </div>
+        <div id="recoverBanner" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:8px;border:1px solid var(--warn);background:var(--bg3);font-size:12px;color:var(--fg)">
+          <span id="recoverBannerTxt"></span>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button class="sec" id="restoreDraftBtn" style="padding:3px 9px;font-size:11px">Restore</button>
+            <button class="sec" id="discardDraftBtn" style="padding:3px 9px;font-size:11px">Discard</button>
+          </div>
+        </div>
         <div class="comp-row">
           <input id="imgFile" type="file" accept="image/*" multiple style="display:none"/>
           <button class="sec" id="attachBtn" title="Attach image">Img</button>
@@ -202,6 +209,8 @@ const I18N = {
     emptyDesc: "Zero-dependency Ampere inference UI with OpenAI / Anthropic / Ollama APIs, Paged KV prefix cache, Vision paste/drop, and live telemetry.",
     thinking: "Thinking", copy: "Copy", copied: "Copied", regen: "Regenerate", edit: "Edit",
     editingMsg: "Editing message (sending will replace subsequent turns)", cancelEdit: "Cancel",
+    restoreDraft: "Restore", discardDraft: "Discard",
+    recoveredEditMsg: "Edit rejected due to a conflict — saved for recovery",
     storageFull: "Browser storage is full — older chats were NOT deleted; export/delete old chats to save new ones.",
     loadingModel: "Loading model weights into GPU VRAM...", ready: "ready", offline: "offline"
   },
@@ -213,6 +222,8 @@ const I18N = {
     emptyDesc: "OpenAI / Anthropic / Ollama API, Paged KV 프리픽스 캐시, 비전 이미지 드래그·붙여넣기, 실시간 속도를 지원하는 오프라인 WebUI입니다.",
     thinking: "추론 과정", copy: "복사", copied: "복사됨", regen: "재생성", edit: "편집",
     editingMsg: "메시지 편집 중 (전송 시 이후 대화가 새 응답으로 대체됩니다)", cancelEdit: "취소",
+    restoreDraft: "복원", discardDraft: "폐기",
+    recoveredEditMsg: "충돌로 거부된 편집 내용을 임시 보관했습니다",
     storageFull: "브라우저 저장 공간이 가득 찼습니다 — 기존 대화는 삭제하지 않았습니다. 오래된 대화를 내보내거나 정리하세요.",
     loadingModel: "GPU VRAM에 모델 가중치를 불러오는 중입니다...", ready: "준비됨", offline: "오프라인"
   }
@@ -241,8 +252,14 @@ let _globalSubmitEpochSeq = 1;
 const _locallyDeletedChatIds = new Set();
 const _pendingDeleteChatIds = new Set();
 const _syncedIdbDeletedIds = new Set();
+const _deferredHydrationSigByChat = new Map();
 const chatDrafts = new Map();
+const recoveredDrafts = [];
 const chatSubmitEpochs = new Map();
+
+function hasExclusiveWebLock(){
+  return Boolean(typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function");
+}
 
 function isChatRecordKey(k){
   return typeof k === "string" && k.startsWith(CHAT_PREFIX) && !RESERVED_LS_KEYS.has(k) && k.length > CHAT_PREFIX.length;
@@ -300,29 +317,94 @@ function hashString64(s){
   }
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0") + "_" + s.length.toString(36);
 }
-// R8 P1-2 + R9 P1-3/P1-5 + R10 P1-4: Per-chat content-addressed image blob externalization
-// (`axd_img_<chatId>__<hash64>`) — 100% isolated across different chats (zero cross-chat lockless GC races!),
-// reuses existing blobs on same-chat follow-ups AND text edits (0 duplicate 3 MiB writes under 5 MiB quota!),
+// R8 P1-2 + R9 P1-3/P1-5 + R10 P1-4 + R11 P1-2/P1-4: Per-chat image blob externalization
+// reuses ALL existing identical blobs for `chatId` (including legacy `<chatId>__<msgId>__<idx>` and
+// `7bf2afb` hash keys referenced by superseded records!), migrates to canonical hash keys only when
+// exclusive Web Locks + quota permit, tags brand-new lockless blobs with a unique generation suffix,
 // and immediately rolls back partial multi-image writes on QuotaExceededError!
-function externalizeChatImages(toStore, newlyWrittenImgKeys){
+function findExistingChatImageKey(cid, img, extraCandidateRefs){
+  const preferredKey = FB_IMG_PREFIX + cid + "__" + hashString64(img);
+  try {
+    if (localStorage.getItem(preferredKey) === img) return preferredKey;
+  } catch {}
+  const pref = FB_IMG_PREFIX + cid + "__";
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(pref) || k === preferredKey) continue;
+      if (localStorage.getItem(k) === img) return k;
+    }
+  } catch {}
+  if (extraCandidateRefs) {
+    for (const k of extraCandidateRefs) {
+      try {
+        if (localStorage.getItem(k) === img) return k;
+      } catch {}
+    }
+  }
+  return null;
+}
+function externalizeChatImages(toStore, newlyWrittenImgKeys, existingChatImgRefs){
   const tracked = Array.isArray(newlyWrittenImgKeys) ? newlyWrittenImgKeys : [];
   const usedImgMap = new Map();
   const cid = String(toStore && toStore.id ? toStore.id : "chat");
+  const exclusiveLock = hasExclusiveWebLock();
   let changed = false;
   const outMsgs = toStore.messages.map(m => {
-    if (!m || !Array.isArray(m.images) || !m.images.length) return m;
-    let msgChanged = false;
-    const nextImgs = m.images.map(img => {
+    if (!m || typeof m !== "object") return m;
+    const hasImgs = Array.isArray(m.images) && m.images.length > 0;
+    const hasMissingRefs = Array.isArray(m._missingImgRefs) && m._missingImgRefs.length > 0;
+    const hasInternalFlags = Boolean(m._missingImages || m._hydrationFailed || hasMissingRefs);
+    if (!hasImgs && !hasInternalFlags) return m;
+    let msgChanged = hasInternalFlags;
+    const nextImgs = (hasImgs ? m.images : []).map(img => {
       if (typeof img === "string" && img.length >= 256) {
-        let imgKey = FB_IMG_PREFIX + cid + "__" + hashString64(img);
-        const cur = localStorage.getItem(imgKey);
-        if (cur === null) {
-          localStorage.setItem(imgKey, img);
-          tracked.push(imgKey);
-        } else if (cur !== img) {
-          imgKey = imgKey + "_" + (++_fbSeq);
-          localStorage.setItem(imgKey, img);
-          tracked.push(imgKey);
+        const chatScopePrefix = FB_IMG_PREFIX + cid + "__";
+        const preferredKey = chatScopePrefix + hashString64(img);
+        const existingKey = findExistingChatImageKey(cid, img, existingChatImgRefs);
+        let imgKey = "";
+        if (existingKey !== null) {
+          const isChatScoped = existingKey.startsWith(chatScopePrefix);
+          if (isChatScoped && (existingKey === preferredKey || !exclusiveLock)) {
+            imgKey = existingKey;
+          } else {
+            // Migrate unscoped legacy blobs (e.g. `7bf2afb` global hash keys) to per-chat scoped keys
+            // whenever quota permits, or migrate chat-scoped legacy blobs to canonical hash under Web Lock;
+            // on tight 5 MiB quota, cleanly reuse existing blob with 0 extra bytes!
+            const targetKey = exclusiveLock
+                ? preferredKey
+                : (preferredKey + "__g" + (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 6));
+            try {
+              const cur = localStorage.getItem(targetKey);
+              if (cur === null) {
+                localStorage.setItem(targetKey, img);
+                tracked.push(targetKey);
+                imgKey = targetKey;
+              } else if (cur === img) {
+                imgKey = targetKey;
+              } else {
+                const genKey = preferredKey + "__g" + (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 6);
+                localStorage.setItem(genKey, img);
+                tracked.push(genKey);
+                imgKey = genKey;
+              }
+            } catch {
+              imgKey = existingKey;
+            }
+          }
+        } else {
+          imgKey = exclusiveLock
+              ? preferredKey
+              : (preferredKey + "__g" + (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 6));
+          const cur = localStorage.getItem(imgKey);
+          if (cur === null) {
+            localStorage.setItem(imgKey, img);
+            tracked.push(imgKey);
+          } else if (cur !== img) {
+            imgKey = preferredKey + "__g" + (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 6);
+            localStorage.setItem(imgKey, img);
+            tracked.push(imgKey);
+          }
         }
         usedImgMap.set(imgKey, img);
         msgChanged = true;
@@ -330,9 +412,19 @@ function externalizeChatImages(toStore, newlyWrittenImgKeys){
       }
       return img;
     });
+    if (hasMissingRefs) {
+      for (const mr of m._missingImgRefs) {
+        if (typeof mr === "string" && mr) nextImgs.push({ __imgRef: mr });
+      }
+      msgChanged = true;
+    }
     if (!msgChanged) return m;
     changed = true;
-    return Object.assign({}, m, { images: nextImgs });
+    const cleaned = Object.assign({}, m, { images: nextImgs });
+    delete cleaned._missingImages;
+    delete cleaned._hydrationFailed;
+    delete cleaned._missingImgRefs;
+    return cleaned;
   });
   return {
     record: changed ? Object.assign({}, toStore, { messages: outMsgs }) : toStore,
@@ -340,12 +432,43 @@ function externalizeChatImages(toStore, newlyWrittenImgKeys){
     usedImgMap
   };
 }
+function msgImagesMissing(m){
+  return Boolean(m && ((m._missingImages || 0) > 0 || m._hydrationFailed));
+}
+function pickBetterMessageImages(primary, secondary){
+  if (!secondary || !Array.isArray(secondary.images)) return primary;
+  const pMissing = msgImagesMissing(primary);
+  const sMissing = msgImagesMissing(secondary);
+  const pLen = Array.isArray(primary.images) ? primary.images.length : 0;
+  const sLen = secondary.images.length;
+  // R11 P1-1: ALWAYS prefer a complete (zero-missing) image array over a partially hydrated one;
+  // on equal completeness, prefer the larger valid image array!
+  const takeSecondary = (pMissing && !sMissing && sLen >= pLen) ||
+                        (pMissing === sMissing && sLen > pLen);
+  if (!takeSecondary) return primary;
+  const out = Object.assign({}, primary, { images: secondary.images.slice() });
+  if (!sMissing) {
+    delete out._missingImages;
+    delete out._hydrationFailed;
+    delete out._missingImgRefs;
+  } else {
+    out._missingImages = secondary._missingImages;
+    out._hydrationFailed = Boolean(secondary._hydrationFailed);
+    if (Array.isArray(secondary._missingImgRefs) && secondary._missingImgRefs.length) {
+      out._missingImgRefs = secondary._missingImgRefs.slice();
+    } else {
+      delete out._missingImgRefs;
+    }
+  }
+  return out;
+}
 function hydrateChatImages(chatObj){
   if (!chatObj || !Array.isArray(chatObj.messages)) return chatObj;
   let missingCount = 0;
   for (const m of chatObj.messages) {
     if (!m || !Array.isArray(m.images) || !m.images.length) continue;
     const resolved = [];
+    const missingRefs = [];
     for (const entry of m.images) {
       if (entry && typeof entry === "object" && typeof entry.__imgRef === "string") {
         let raw = null;
@@ -355,12 +478,15 @@ function hydrateChatImages(chatObj){
         } else {
           missingCount++;
           m._missingImages = (m._missingImages || 0) + 1;
+          m._hydrationFailed = true;
+          missingRefs.push(entry.__imgRef);
         }
       } else if (typeof entry === "string" && entry.length > 0) {
         resolved.push(entry);
       }
     }
     m.images = resolved;
+    if (missingRefs.length) m._missingImgRefs = missingRefs;
   }
   if (missingCount > 0) {
     chatObj._hydrationFailed = true;
@@ -383,8 +509,18 @@ function extractImgRefsFromRaw(rawStr, outSet){
     }
   } catch {}
 }
-function gcLocalImageBlobs(candidateRefs){
+function gcLocalImageBlobs(candidateRefs, gcOpts = {}){
   if (!candidateRefs || candidateRefs.size === 0) return;
+  // R11 P1-2: Without a real cross-tab Web Lock, DEFER routine/post-recovery/post-save GC of blobs
+  // belonging to non-deleted chats so a concurrent lockless tab reusing the blob can NEVER lose it!
+  // Only allow lockless deletion for: (a) synchronous QuotaExceededError rollback of newly written blobs,
+  // or (b) blobs strictly scoped to a confirmed-deleted chat ID!
+  const exclusiveLock = hasExclusiveWebLock();
+  const allowRollback = Boolean(gcOpts && gcOpts.allowRollback);
+  const delCid = (gcOpts && typeof gcOpts.confirmedDeletedChatId === "string" && gcOpts.confirmedDeletedChatId)
+      ? gcOpts.confirmedDeletedChatId : "";
+  if (!exclusiveLock && !allowRollback && !delCid) return;
+  const delPref = delCid ? (FB_IMG_PREFIX + delCid + "__") : "";
   const liveRefs = new Set();
   try {
     for (let i = 0; i < localStorage.length; i++) {
@@ -393,14 +529,16 @@ function gcLocalImageBlobs(candidateRefs){
       extractImgRefsFromRaw(localStorage.getItem(k), liveRefs);
     }
     for (const ref of candidateRefs) {
+      if (!exclusiveLock && !allowRollback && delPref && !ref.startsWith(delPref)) continue;
       if (!liveRefs.has(ref) && localStorage.getItem(ref) !== null) {
         localStorage.removeItem(ref);
       }
     }
   } catch {}
 }
+)HTML";
 
-function newChatId(){
+    static constexpr std::string_view kPart2_img2 = R"HTML(function newChatId(){
   return "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
 }
 function newMsgId(){
@@ -527,7 +665,9 @@ function mergeStoredVersions(records, id, baseRecord = null){
       persisted: true
     });
   }
-  if (hadHydrationFail && acc.messages.some(m => m && m._missingImages > 0 && (!m.images || !m.images.length))) {
+  // R11 P1-1: Propagate `_hydrationFailed` whenever ANY message has `_missingImages > 0`
+  // (even if `images.length > 0` from partial 1-of-2 hydration)!
+  if (acc.messages.some(m => msgImagesMissing(m))) {
     acc._hydrationFailed = true;
   }
   return acc;
@@ -670,13 +810,59 @@ function readPerChatDeletedMap(){
   } catch {}
   return map;
 }
+function computeLocalChatRawSig(cid){
+  const parts = [];
+  const refs = new Set();
+  try {
+    const legKey = CHAT_PREFIX + cid;
+    const legRaw = localStorage.getItem(legKey);
+    if (legRaw !== null) {
+      parts.push(legKey + ":" + legRaw.length);
+      extractImgRefsFromRaw(legRaw, refs);
+    }
+    const fbPref = FB_CHAT_PREFIX + cid + "__";
+    const fbKeys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(fbPref)) fbKeys.push(k);
+    }
+    fbKeys.sort();
+    for (const k of fbKeys) {
+      const r = localStorage.getItem(k) || "";
+      parts.push(k + ":" + r.length);
+      extractImgRefsFromRaw(r, refs);
+    }
+    const sortedRefs = Array.from(refs).sort();
+    for (const ref of sortedRefs) {
+      parts.push(ref + "=" + (localStorage.getItem(ref) !== null ? "1" : "0"));
+    }
+  } catch {}
+  return parts.join("|");
+}
 function hasPendingLocalReconcile(){
   if (!IDB_FACTORY) return false;
-  if (hasFallbackJournal()) return true;
+  const checkedDeferred = new Set();
+  const isDeferredUnchanged = (cid) => {
+    if (!_deferredHydrationSigByChat.has(cid)) return false;
+    if (checkedDeferred.has(cid)) return true;
+    checkedDeferred.add(cid);
+    return _deferredHydrationSigByChat.get(cid) === computeLocalChatRawSig(cid);
+  };
+  const j = readFallbackJournal();
+  if (Object.keys(j.deleted).length > 0) return true;
+  for (const cid of Object.keys(j.dirty)) {
+    if (!isDeferredUnchanged(cid)) return true;
+  }
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (isChatRecordKey(k) || isFallbackChatKey(k)) return true;
+      let cid = "";
+      if (isChatRecordKey(k)) cid = k.slice(CHAT_PREFIX.length);
+      else if (isFallbackChatKey(k)) cid = parseFallbackChatId(k);
+      if (cid) {
+        if (isDeferredUnchanged(cid)) continue;
+        return true;
+      }
       if (isDeleteTombstoneKey(k)) {
         const did = parseDeleteTombstoneChatId(k);
         if (did && !_syncedIdbDeletedIds.has(did)) return true;
@@ -722,7 +908,7 @@ function recordFallbackDeleted(chatId, ts){
   if (mergeTombstoneMirror({ [chatId]: ts || Date.now() })) ok = true;
   return ok;
 }
-function removeLocalChatPayloads(chatId){
+function removeLocalChatPayloads(chatId, isConfirmedDeleted = true){
   const removedRefs = new Set();
   try {
     const legRaw = localStorage.getItem(CHAT_PREFIX + chatId);
@@ -743,7 +929,7 @@ function removeLocalChatPayloads(chatId){
       localStorage.removeItem(k);
     }
   } catch {}
-  gcLocalImageBlobs(removedRefs);
+  gcLocalImageBlobs(removedRefs, isConfirmedDeleted ? { confirmedDeletedChatId: chatId } : {});
 }
 function persistLocalTombstone(chatId, delTs){
   // R7 P1-3 + R8 P1-3: Persist independent per-chat tombstone `axd_del_<chatId>` FIRST
@@ -1088,10 +1274,9 @@ function ensureStoreReady(){
               const prev = idbById.get(cid) || null;
               const fc = mergeStoredVersions(recs, cid, prev);
               if (!fc) continue;
-              // R10 P1-3: If hydrating any snapshotted record STILL has unresolved missing images
-              // (e.g., Tab B migrated legacy hash blob -> per-chat blob and cleaned old blob during delay),
-              // DEFER committing & cleaning this chat so the retry pass picks up Tab B's intact migrated record!
-              if (fc._hydrationFailed) {
+              // R10 P1-3 + R11 P1-1: Defer committing & cleaning whenever ANY message has partial or full
+              // hydration failure (`_hydrationFailed` OR `_missingImages > 0`)!
+              if (fc._hydrationFailed || fc.messages.some(m => msgImagesMissing(m))) {
                 deferredHydrationIds.add(cid);
                 continue;
               }
@@ -1149,18 +1334,27 @@ function ensureStoreReady(){
         if (deferredHydr.has(cid)) return false;
         if (!parsedRec || !Array.isArray(parsedRec.messages)) return true;
         const comm = committedById.get(cid);
-        if (!comm) return false;
-        const commIds = new Set(comm.messages.map(m => m && m.id).filter(Boolean));
+        if (!comm || comm._hydrationFailed || comm.messages.some(m => msgImagesMissing(m))) return false;
+        const commById = new Map(comm.messages.filter(m => m && m.id).map(m => [m.id, m]));
         const commDel = new Set(comm.deletedMsgIds || []);
         for (const m of parsedRec.messages) {
           if (!m || !m.id) continue;
           if (commDel.has(m.id)) continue;
           if (m.role === "assistant" && m.parentUserMsgId && commDel.has(m.parentUserMsgId)) continue;
-          if (!commIds.has(m.id)) return false;
+          const cm = commById.get(m.id);
+          if (!cm || msgImagesMissing(cm)) return false;
+          const expectedImgs = (Array.isArray(m.images) ? m.images.length : 0) + (m._missingImages || 0);
+          const actualImgs = Array.isArray(cm.images) ? cm.images.length : 0;
+          if (actualImgs < expectedImgs) return false;
         }
         return true;
       };
-      for (const did of Object.keys(res.idbDeleted || {})) _syncedIdbDeletedIds.add(did);
+      for (const did of Object.keys(res.idbDeleted || {})) {
+        _syncedIdbDeletedIds.add(did);
+        _deferredHydrationSigByChat.delete(did);
+      }
+      for (const cid of committedById.keys()) _deferredHydrationSigByChat.delete(cid);
+      for (const cid of deferredHydr) _deferredHydrationSigByChat.set(cid, computeLocalChatRawSig(cid));
       if (res.idbDeleted) mergeTombstoneMirror(res.idbDeleted);
       const prunedIds = new Set();
       const candidateImgRefs = new Set();
@@ -1229,7 +1423,7 @@ function ensureStoreReady(){
             const hasRemaining = localStorage.getItem(CHAT_PREFIX + cid) !== null || hasFallbackKeysForChat(cid);
             if (curJ.dirty[cid] === tok && !hasRemaining) {
               delete curJ.dirty[cid];
-            } else if (curJ.dirty[cid]) {
+            } else if (curJ.dirty[cid] && (!deferredHydr.has(cid) || curJ.dirty[cid] !== tok)) {
               needsAnotherPass = true;
             }
           }
@@ -1237,9 +1431,13 @@ function ensureStoreReady(){
             if (curJ.deleted[cid] === tok) delete curJ.deleted[cid];
             else if (curJ.deleted[cid]) needsAnotherPass = true;
           }
-          if (Object.keys(curJ.dirty).length > 0 || Object.keys(curJ.deleted).length > 0) {
+          const remDirtyKeys = Object.keys(curJ.dirty);
+          const remDelKeys = Object.keys(curJ.deleted);
+          if (remDirtyKeys.length > 0 || remDelKeys.length > 0) {
             localStorage.setItem(FALLBACK_JOURNAL_KEY, JSON.stringify(curJ));
-            needsAnotherPass = true;
+            if (remDelKeys.length > 0 || remDirtyKeys.some(cid => !deferredHydr.has(cid))) {
+              needsAnotherPass = true;
+            }
           } else {
             localStorage.removeItem(FALLBACK_JOURNAL_KEY);
           }
@@ -1265,7 +1463,7 @@ function ensureStoreReady(){
           }
         }
       } catch {}
-      if (!needsAnotherPass && deferredHydr.size === 0 && hasPendingLocalReconcile()) needsAnotherPass = true;
+      if (!needsAnotherPass && hasPendingLocalReconcile()) needsAnotherPass = true;
     }
     return needsAnotherPass;
   }).then(needsAnotherPass => {
@@ -1286,6 +1484,34 @@ function ensureStoreReady(){
     migrateLegacyChats();
   });
   return _storeInitPromise;
+}
+function overlayPendingLocalChats(idbIdx, idbList){
+  // R11 P1-3: Keep deferred / un-migrated localStorage fallback chats (including healthy text turns
+  // and recoverable images) visible & readable across boot, sync, `readChatItemFromStore()`, and reload!
+  const localList = loadAllChatsFromLocalStorage();
+  if (!localList.length) return { idx: idbIdx, list: idbList };
+  const mirrorDel = IDB_FACTORY ? readTombstoneMirror() : {};
+  const perDel = readPerChatDeletedMap();
+  const isDel = (id) => Boolean(idbIdx.deleted[id] || mirrorDel[id] || perDel[id] || _locallyDeletedChatIds.has(id));
+  const outIdx = { order: idbIdx.order.slice(), deleted: Object.assign({}, idbIdx.deleted) };
+  const byId = new Map(idbList.map(c => [c.id, c]));
+  const outList = idbList.slice();
+  for (const lc of localList) {
+    if (!lc || !lc.id || isDel(lc.id)) continue;
+    if (byId.has(lc.id)) {
+      const merged = mergeStoredVersions([lc], lc.id, byId.get(lc.id));
+      if (merged) {
+        byId.set(lc.id, merged);
+        const pos = outList.findIndex(x => x.id === lc.id);
+        if (pos >= 0) outList[pos] = merged;
+      }
+    } else {
+      byId.set(lc.id, lc);
+      outList.push(lc);
+      if (!outIdx.order.includes(lc.id)) outIdx.order.unshift(lc.id);
+    }
+  }
+  return { idx: outIdx, list: outList };
 }
 function readAllFromIdb(){
   return runIdbTx("readonly", (_tx, chatsStore, metaStore, setRes) => {
@@ -1310,7 +1536,7 @@ function readAllFromIdb(){
         for (const [id, c] of byId.entries()) {
           if (!seen.has(id)) { seen.add(id); list.push(c); }
         }
-        setRes({ idx, list });
+        setRes(overlayPendingLocalChats(idx, list));
       };
     };
   });
@@ -1323,11 +1549,12 @@ function readChatItemFromStore(id){
     return Promise.resolve(readChatItem(id));
   }
   return ensureStoreReady().then(() => {
+    const mir = readTombstoneMirror();
+    const perDel = readPerChatDeletedMap();
+    if (mir[id] || perDel[id] || _locallyDeletedChatIds.has(id)) return null;
     if (!idbActive) {
       const idx = readChatIndex();
-      const mir = readTombstoneMirror();
-      const perDel = readPerChatDeletedMap();
-      if (idx.deleted[id] || mir[id] || perDel[id] || _locallyDeletedChatIds.has(id)) return null;
+      if (idx.deleted[id]) return null;
       return readChatItem(id);
     }
     return runIdbTx("readonly", (_tx, chatsStore, metaStore, setRes) => {
@@ -1336,7 +1563,12 @@ function readChatItemFromStore(id){
         const idx = normalizeIndexObject(idxReq.result);
         if (idx.deleted[id]) { setRes(null); return; }
         const req = chatsStore.get(id);
-        req.onsuccess = () => setRes(normalizeChatObject(req.result, id));
+        req.onsuccess = () => {
+          const idbRec = normalizeChatObject(req.result, id);
+          const localRec = readChatItem(id);
+          if (idbRec && localRec) setRes(mergeStoredVersions([localRec], id, idbRec));
+          else setRes(idbRec || localRec || null);
+        };
       };
     }).catch(() => readChatItem(id));
   });
@@ -1377,17 +1609,9 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds, deletedIds){
       const exIdx = byId.get(mid);
       const exMsg = merged[exIdx];
       if (hasTouched && touchedIds.has(mid)) {
-        const nextM = Object.assign({}, lm);
-        if ((!nextM.images || !nextM.images.length) && exMsg && Array.isArray(exMsg.images) && exMsg.images.length) {
-          nextM.images = exMsg.images.slice();
-          delete nextM._missingImages;
-        }
-        merged[exIdx] = nextM;
-      } else if ((!exMsg.images || !exMsg.images.length) && Array.isArray(lm.images) && lm.images.length) {
-        // R10 P1-3: Bidirectionally prefer non-empty images whenever merging two copies of the same msg.id!
-        const rescued = Object.assign({}, exMsg, { images: lm.images.slice() });
-        delete rescued._missingImages;
-        merged[exIdx] = rescued;
+        merged[exIdx] = pickBetterMessageImages(Object.assign({}, lm), exMsg);
+      } else {
+        merged[exIdx] = pickBetterMessageImages(exMsg, lm);
       }
       continue;
     }
@@ -1749,10 +1973,12 @@ function saveChat(chat, optsOrMove = false){
       }
       return { ok: false, reason: mut.abort };
     }
-    // R7 P1-2 + R8 P1-2 + R9 P1-3/P1-5: Externalize images into per-(chatId, msgId, idx) blobs with
-    // immediate partial-write rollback tracking; if full write hits quota while a pre-existing base record
-    // holds heavy legacy inline images (R9 P1-4), fall back to a lightweight immutable delta record!
-    const ext = externalizeChatImages(mut.toStore, newlyWrittenImgKeys);
+    const existingChatImgRefs = new Set();
+    for (const sk of supersededKeys) extractImgRefsFromRaw(sk.raw, existingChatImgRefs);
+    // R7 P1-2 + R8 P1-2 + R9 P1-3/P1-5 + R11 P1-2/P1-4: Reuse ALL existing identical blobs for this chat
+    // (including legacy `<chatId>__<msgId>__<idx>` and hash keys!), track partial writes for immediate rollback,
+    // and defer routine lockless GC of non-deleted chats!
+    const ext = externalizeChatImages(mut.toStore, newlyWrittenImgKeys, existingChatImgRefs);
     itemKey = FB_CHAT_PREFIX + chat.id + "__" + mut.candidateRev + "_" + Date.now() + "_" +
               (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 8);
     localStorage.setItem(itemKey, JSON.stringify(ext.record));
@@ -1783,7 +2009,7 @@ function saveChat(chat, optsOrMove = false){
       try { localStorage.removeItem(itemKey); } catch {}
     }
     if (newlyWrittenImgKeys.length > 0) {
-      gcLocalImageBlobs(new Set(newlyWrittenImgKeys));
+      gcLocalImageBlobs(new Set(newlyWrittenImgKeys), { allowRollback: true });
     }
     // R9 P1-4: Lightweight immutable delta fallback when an existing localStorage base record already
     // holds older heavy inline-image messages (preserving base untouched while persisting new turns!).
@@ -1792,6 +2018,8 @@ function saveChat(chat, optsOrMove = false){
       let deltaKey = "";
       const deltaImgKeys = [];
       try {
+        const existRefs = new Set();
+        for (const sk of supersededKeys) extractImgRefsFromRaw(sk.raw, existRefs);
         const existById = new Map();
         for (const em of (existing.messages || [])) {
           if (em && em.id) existById.set(em.id, em);
@@ -1820,7 +2048,7 @@ function saveChat(chat, optsOrMove = false){
           _isDelta: true
         };
         if (mut.toStore.deletedMsgIds) deltaStore.deletedMsgIds = mut.toStore.deletedMsgIds;
-        const dExt = externalizeChatImages(deltaStore, deltaImgKeys);
+        const dExt = externalizeChatImages(deltaStore, deltaImgKeys, existRefs);
         deltaKey = FB_CHAT_PREFIX + chat.id + "__" + mut.candidateRev + "_" + Date.now() + "_" +
                    (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 8);
         localStorage.setItem(deltaKey, JSON.stringify(dExt.record));
@@ -1835,7 +2063,7 @@ function saveChat(chat, optsOrMove = false){
           try { localStorage.removeItem(deltaKey); } catch {}
         }
         if (deltaImgKeys.length > 0) {
-          gcLocalImageBlobs(new Set(deltaImgKeys));
+          gcLocalImageBlobs(new Set(deltaImgKeys), { allowRollback: true });
         }
       }
     }
@@ -1849,7 +2077,21 @@ function saveChatLocked(chat, optsOrMove = false){
       ? optsOrMove
       : { moveToFront: Boolean(optsOrMove) };
   return ensureStoreReady().then(() => withOriginLock(() => {
-    if (!idbActive) return saveChat(chat, opts);
+    // R11 P1-3: Keep saving to localStorage fallback while a chat has unresolved deferred hydration
+    // so new turns merge cleanly with its local fallback record without losing unresolved `__imgRef`s;
+    // once a save produces a fully healthy chat (e.g. broken msg edited away), unlock IDB migration!
+    if (!idbActive || _deferredHydrationSigByChat.has(chat.id)) {
+      const fbRes = saveChat(chat, opts);
+      if (fbRes && fbRes.ok && idbActive && _deferredHydrationSigByChat.has(chat.id)) {
+        const reloaded = readChatItem(chat.id);
+        if (reloaded && (reloaded._hydrationFailed || reloaded.messages.some(m => msgImagesMissing(m)))) {
+          _deferredHydrationSigByChat.set(chat.id, computeLocalChatRawSig(chat.id));
+        } else {
+          _deferredHydrationSigByChat.delete(chat.id);
+        }
+      }
+      return fbRes;
+    }
     let seenExisting = null;
     let seenMut = null;
     return runIdbTx("readwrite", (_tx, chatsStore, metaStore, setRes) => {
@@ -1933,12 +2175,25 @@ function deleteChatFromStorage(chatId){
     }).then(() => {
       _locallyDeletedChatIds.add(chatId);
       _syncedIdbDeletedIds.add(chatId);
+      _deferredHydrationSigByChat.delete(chatId);
       // Mirror deletion tombstone & purge any stale localStorage payload (no journal dirty entry needed since IDB succeeded!)
       mergeTombstoneMirror({ [chatId]: delTs });
       try {
         removeLocalChatPayloads(chatId);
         if (localStorage.getItem(FB_DEL_PREFIX + chatId) !== null) {
           localStorage.removeItem(FB_DEL_PREFIX + chatId);
+        }
+        if (localStorage.getItem(FALLBACK_JOURNAL_KEY) !== null) {
+          const curJ = readFallbackJournal();
+          if (curJ.dirty[chatId] || curJ.deleted[chatId]) {
+            delete curJ.dirty[chatId];
+            delete curJ.deleted[chatId];
+            if (Object.keys(curJ.dirty).length > 0 || Object.keys(curJ.deleted).length > 0) {
+              localStorage.setItem(FALLBACK_JOURNAL_KEY, JSON.stringify(curJ));
+            } else {
+              localStorage.removeItem(FALLBACK_JOURNAL_KEY);
+            }
+          }
         }
         const lsIdx = readChatIndex();
         const prevOrderLen = lsIdx.order.length;
@@ -1962,6 +2217,7 @@ function deleteChatFromStorage(chatId){
         return false;
       }
       _locallyDeletedChatIds.add(chatId);
+      _deferredHydrationSigByChat.delete(chatId);
       notifyStorageSync(chatId);
       return true;
     });
@@ -2132,6 +2388,77 @@ function syncChatsFromStorage(){
   });
 }
 
+// R11 P1-5: Independent recovered-draft queue + non-destructive Restore/Discard banner so rejected
+// edits during lock wait are NEVER lost even if user already typed a new draft or switched chats!
+function renderRecoveredDraftBanner(){
+  const b = $("recoverBanner");
+  if (!b) return;
+  if (!recoveredDrafts.length) {
+    b.style.display = "none";
+    return;
+  }
+  const latest = recoveredDrafts[recoveredDrafts.length - 1];
+  const snip = (latest.text || "").replace(/\s+/g, " ").slice(0, 36);
+  const imgN = Array.isArray(latest.images) ? latest.images.length : 0;
+  const extra = recoveredDrafts.length > 1 ? ` (+${recoveredDrafts.length - 1})` : "";
+  const txtEl = $("recoverBannerTxt");
+  if (txtEl) {
+    txtEl.textContent = `${t("recoveredEditMsg")}${extra}: "${snip}"${imgN ? ` [${imgN} img]` : ""}`;
+  }
+  const rBtn = $("restoreDraftBtn");
+  if (rBtn) rBtn.textContent = t("restoreDraft");
+  const dBtn = $("discardDraftBtn");
+  if (dBtn) dBtn.textContent = t("discardDraft");
+  b.style.display = "flex";
+}
+function stashRecoveredDraft(entry){
+  if (!entry || (!entry.text && (!entry.images || !entry.images.length))) return null;
+  const item = {
+    id: "rd_" + Date.now() + "_" + (++_fbSeq),
+    chatId: entry.chatId || activeChatId || "",
+    editMessageId: entry.editMessageId || null,
+    text: entry.text || "",
+    images: Array.isArray(entry.images) ? entry.images.slice() : [],
+    reason: entry.reason || "conflict",
+    createdAt: Date.now()
+  };
+  recoveredDrafts.push(item);
+  if (recoveredDrafts.length > 20) recoveredDrafts.shift();
+  renderRecoveredDraftBanner();
+  return item;
+}
+function restoreRecoveredDraft(draftId = null){
+  if (!recoveredDrafts.length) return false;
+  const idx = draftId ? recoveredDrafts.findIndex(d => d.id === draftId) : (recoveredDrafts.length - 1);
+  if (idx < 0) return false;
+  const [item] = recoveredDrafts.splice(idx, 1);
+  if (item.chatId && item.chatId !== activeChatId && chats.some(c => c.id === item.chatId)) {
+    switchActiveChat(item.chatId);
+  }
+  clearEditMode(false);
+  // Never silently overwrite a non-empty composer draft on Restore — stash it back into `recoveredDrafts`!
+  const curText = (promptEl && promptEl.value) ? promptEl.value : "";
+  const curImgs = pendingImages.slice();
+  if (curText || curImgs.length) {
+    stashRecoveredDraft({ chatId: activeChatId, text: curText, images: curImgs, reason: "stashed_draft" });
+  }
+  if (promptEl) {
+    promptEl.value = item.text || "";
+    promptEl.style.height = "auto";
+  }
+  pendingImages = Array.isArray(item.images) ? item.images.slice() : [];
+  renderImageStrip();
+  renderRecoveredDraftBanner();
+  return true;
+}
+function discardRecoveredDraft(draftId = null){
+  if (!recoveredDrafts.length) return false;
+  const idx = draftId ? recoveredDrafts.findIndex(d => d.id === draftId) : (recoveredDrafts.length - 1);
+  if (idx < 0) return false;
+  recoveredDrafts.splice(idx, 1);
+  renderRecoveredDraftBanner();
+  return true;
+}
 function clearEditMode(resetDraft = false){
   editingState = null;
   const eb = $("editBanner");
@@ -2169,6 +2496,7 @@ function applyI18n(){
     $("editBannerTxt").textContent = t("editingMsg");
     $("cancelEditBtn").textContent = t("cancelEdit");
   }
+  renderRecoveredDraftBanner();
   renderChat();
 }
 
@@ -3045,19 +3373,32 @@ async function sendOrStop(){
       if (!wasEdit) c.messages = c.messages.filter(m => m && m.id !== uMsg.id);
       c.title = prevTitle;
       if (saveRes.reason === "edit_missing" || saveRes.reason === "edit_order_conflict") {
-        // R10 P1-5: Restore rejected edit text & images into active composer OR into `chatDrafts[targetChatId]`
-        // when user switched chats while waiting on the store lock!
+        // R10 P1-5 + R11 P1-5: Restore directly only when composer/`chatDrafts[targetChatId]` is empty;
+        // whenever a newer draft already exists, preserve it untouched AND stash the rejected edit+images
+        // into `recoveredDrafts` with the Restore/Discard banner!
+        let restoredDirectly = false;
         if (activeChatId === targetChatId) {
           if (!promptEl.value && !pendingImages.length) {
             promptEl.value = rawPromptText;
             pendingImages = draftImgs.slice();
             renderImageStrip();
+            restoredDirectly = true;
           }
         } else {
           const curDraft = chatDrafts.get(targetChatId);
           if (!curDraft || (!curDraft.text && (!curDraft.images || !curDraft.images.length))) {
             chatDrafts.set(targetChatId, { text: rawPromptText, images: draftImgs.slice() });
+            restoredDirectly = true;
           }
+        }
+        if (!restoredDirectly) {
+          stashRecoveredDraft({
+            chatId: targetChatId,
+            editMessageId: editTargetMsgId,
+            text: rawPromptText,
+            images: draftImgs,
+            reason: saveRes.reason
+          });
         }
       }
       if (saveRes.reason === "edit_order_conflict") {
@@ -3079,6 +3420,8 @@ async function sendOrStop(){
 }
 
 $("cancelEditBtn").onclick = () => clearEditMode(true);
+$("restoreDraftBtn").onclick = () => restoreRecoveredDraft();
+$("discardDraftBtn").onclick = () => discardRecoveredDraft();
 sendBtn.onclick = sendOrStop;
 promptEl.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229){
@@ -3168,13 +3511,14 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart2_img.size() + kPart2a.size() + kPart2b.size() +
+    combined.reserve(kPart1.size() + kPart2.size() + kPart2_img.size() + kPart2_img2.size() + kPart2a.size() + kPart2b.size() +
                      kPart2b1.size() + kPart2b1b.size() + kPart2b2.size() + kPart2b2a.size() + kPart2b2b.size() +
                      kPart2b3.size() + kPart2b3b.size() + kPart2c.size() + kPart3.size() + kPart4.size() +
                      kPart4a.size() + kPart4b.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart2_img);
+    combined.append(kPart2_img2);
     combined.append(kPart2a);
     combined.append(kPart2b);
     combined.append(kPart2b1);

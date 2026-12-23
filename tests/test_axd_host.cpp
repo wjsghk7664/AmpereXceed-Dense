@@ -5821,6 +5821,12 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("deferredHydrationIds") != std::string::npos &&
                        html.find("allMsgsCommitted") != std::string::npos &&
                        html.find("beforeUnion") != std::string::npos &&
+                       html.find("function pickBetterMessageImages(") != std::string::npos &&
+                       html.find("function hasExclusiveWebLock(") != std::string::npos &&
+                       html.find("function findExistingChatImageKey(") != std::string::npos &&
+                       html.find("function overlayPendingLocalChats(") != std::string::npos &&
+                       html.find("function stashRecoveredDraft(") != std::string::npos &&
+                       html.find("recoverBanner") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
