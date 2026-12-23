@@ -2694,6 +2694,75 @@ std::vector<std::string> filter_ambiguous_vision_candidates(
   return out;
 }
 
+RemoteWeightPullPlan plan_remote_weight_pull(
+    const std::vector<std::string>& all_weight_names,
+    std::string_view filter,
+    bool auto_drafter,
+    bool auto_vision,
+    std::string_view repo_id,
+    const std::filesystem::path& repo_dir,
+    const std::function<GgufRole(std::string_view filename)>& remote_role_probe,
+    const std::unordered_map<std::string, uint64_t>* remote_sizes) {
+  RemoteWeightPullPlan plan{};
+  std::vector<std::string> matched_vec;
+  std::vector<std::string> ambig_vision_vec;
+  const std::vector<std::string> initial_sel_names = select_remote_weight_filenames(
+      all_weight_names, filter, auto_drafter, auto_vision, repo_id, &matched_vec, &ambig_vision_vec);
+
+  // R22 P0-1: Expand direct `:filter` split-GGUF shard groups from `all_weight_names` FIRST so
+  // sibling shards of a partially matched split model (e.g. `:Q4_K_M-00001` -> shard 1 + shard 2)
+  // share the EXACT SAME expanded direct-matched set across pre-filtering, header verification,
+  // and post-stage pruning (and can NEVER leak into `remaining_ambig_names`!).
+  std::set<std::string> direct_set(matched_vec.begin(), matched_vec.end());
+  if (!direct_set.empty()) {
+    std::set<std::pair<std::string, int>> direct_split_groups;
+    for (const auto& fn : direct_set) {
+      const SplitNameInfo si = parse_split_gguf_name(fn);
+      if (si.is_split) direct_split_groups.insert({si.base_stem, si.shard_total});
+    }
+    if (!direct_split_groups.empty()) {
+      for (const auto& fn : all_weight_names) {
+        const SplitNameInfo si = parse_split_gguf_name(fn);
+        if (si.is_split && direct_split_groups.count({si.base_stem, si.shard_total}) > 0) {
+          direct_set.insert(fn);
+        }
+      }
+    }
+  }
+  plan.direct_matched_names.assign(direct_set.begin(), direct_set.end());
+
+  std::vector<std::string> non_direct_ambig;
+  non_direct_ambig.reserve(ambig_vision_vec.size());
+  for (const auto& fn : ambig_vision_vec) {
+    if (direct_set.count(fn) == 0) non_direct_ambig.push_back(fn);
+  }
+
+  // R22 P2: Filter ambiguous heuristic `vision` candidates (dropping unselected MainModel quantizations)
+  // BEFORE running `expand_and_validate_split_selection()`, so an incomplete unselected remote quantization
+  // (e.g. broken Q8 split) cannot block pulling a healthy `:Q4_K_M` model!
+  const std::vector<std::string> filtered_initial_names = filter_ambiguous_vision_candidates(
+      initial_sel_names, plan.direct_matched_names, non_direct_ambig, repo_dir, remote_role_probe, remote_sizes);
+
+  plan.selected_names = expand_and_validate_split_selection(all_weight_names, filtered_initial_names);
+
+  if (!non_direct_ambig.empty()) {
+    std::set<std::string> ambig_input_set(non_direct_ambig.begin(), non_direct_ambig.end());
+    std::set<std::pair<std::string, int>> ambig_split_groups;
+    for (const auto& fn : non_direct_ambig) {
+      const SplitNameInfo si = parse_split_gguf_name(fn);
+      if (si.is_split) ambig_split_groups.insert({si.base_stem, si.shard_total});
+    }
+    for (const auto& fn : plan.selected_names) {
+      if (direct_set.count(fn) > 0) continue;
+      const SplitNameInfo si = parse_split_gguf_name(fn);
+      const bool is_ambig = ambig_input_set.count(fn) > 0 ||
+                            (si.is_split && ambig_split_groups.count({si.base_stem, si.shard_total}) > 0);
+      if (is_ambig) plan.remaining_ambig_names.push_back(fn);
+    }
+  }
+  return plan;
+}
+
 void prune_non_vision_ambiguous_staged(
     const std::filesystem::path& repo_dir,
     const std::vector<std::string>& ambiguous_remaining_names,
@@ -2705,6 +2774,11 @@ void prune_non_vision_ambiguous_staged(
   if (ambiguous_remaining_names.empty()) return;
 
   std::map<std::pair<std::string, int>, std::string> split_shard1;
+  for (const auto& [fn, path] : staged_or_live_path) {
+    (void)path;
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split && si.shard_no == 1) split_shard1[{si.base_stem, si.shard_total}] = fn;
+  }
   for (const auto& fn : ambiguous_remaining_names) {
     const SplitNameInfo si = parse_split_gguf_name(fn);
     if (si.is_split && si.shard_no == 1) split_shard1[{si.base_stem, si.shard_total}] = fn;
@@ -3122,20 +3196,9 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     by_name[rf.local_name] = rf;
   }
 
-  std::vector<std::string> matched_vec;
-  std::vector<std::string> ambig_vision_vec;
-  const std::vector<std::string> initial_sel_names = select_remote_weight_filenames(
-      all_weight_names, spec.filter, opts.auto_drafter, opts.auto_vision, spec.repo_id(),
-      &matched_vec, &ambig_vision_vec);
-  std::set<std::string> filter_matched_names(matched_vec.begin(), matched_vec.end());
-
-  const std::vector<std::string> raw_expanded_names =
-      expand_and_validate_split_selection(all_weight_names, initial_sel_names);
-
-  // R21 P1-1: Header-verify ambiguous heuristic `vision` candidates (cached locally OR via lightweight
-  // HTTP Range header peek) BEFORE building `selected`, so non-filter-matched MainModel quantizations
-  // (e.g. `Llama-3.2-11B-Vision-Instruct-Q8_0.gguf` during `:Q4_K_M`) are NEVER downloaded and NEVER
-  // have their cached `.axd_rev` overwritten!
+  // R21 P1-1 + R22 P0-1 & P2: Select weights, expand direct `:filter` split groups FIRST, header-verify
+  // ambiguous heuristic `vision` candidates BEFORE split completeness checks or downloading/refreshing
+  // `.axd_rev`, and retain ONLY genuine non-direct ambiguous candidates in `remaining_ambig_names`!
   std::unordered_map<std::string, uint64_t> remote_sizes_by_name;
   remote_sizes_by_name.reserve(weight_files.size());
   for (const auto& rf : weight_files) remote_sizes_by_name[rf.local_name] = rf.size;
@@ -3150,23 +3213,13 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     return classify_gguf_role_from_header_bytes(
         reinterpret_cast<const uint8_t*>(hdr_bytes.data()), hdr_bytes.size(), fname);
   };
-  const std::vector<std::string> expanded_names = filter_ambiguous_vision_candidates(
-      raw_expanded_names, matched_vec, ambig_vision_vec, repo_dir, remote_role_probe, &remote_sizes_by_name);
-
-  std::set<std::string> ambig_input_set(ambig_vision_vec.begin(), ambig_vision_vec.end());
-  std::set<std::pair<std::string, int>> ambig_split_groups;
-  for (const auto& fn : ambig_vision_vec) {
-    const SplitNameInfo si = parse_split_gguf_name(fn);
-    if (si.is_split) ambig_split_groups.insert({si.base_stem, si.shard_total});
-  }
-  std::vector<std::string> remaining_ambig_names;
-  for (const auto& fn : expanded_names) {
-    if (filter_matched_names.count(fn) > 0) continue;
-    const SplitNameInfo si = parse_split_gguf_name(fn);
-    const bool is_ambig = ambig_input_set.count(fn) > 0 ||
-                          (si.is_split && ambig_split_groups.count({si.base_stem, si.shard_total}) > 0);
-    if (is_ambig) remaining_ambig_names.push_back(fn);
-  }
+  const RemoteWeightPullPlan pull_plan = plan_remote_weight_pull(
+      all_weight_names, spec.filter, opts.auto_drafter, opts.auto_vision, spec.repo_id(),
+      repo_dir, remote_role_probe, &remote_sizes_by_name);
+  const std::vector<std::string>& expanded_names = pull_plan.selected_names;
+  const std::set<std::string> filter_matched_names(
+      pull_plan.direct_matched_names.begin(), pull_plan.direct_matched_names.end());
+  const std::vector<std::string>& remaining_ambig_names = pull_plan.remaining_ambig_names;
 
   std::vector<RemoteFile> selected;
   selected.reserve(expanded_names.size() + fitq_meta_files.size());
@@ -3188,21 +3241,6 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     const auto req_comps = select_fitq_required_companions(all_tree_names, true, spec.repo_id(), pinned_rev);
     for (const auto& cname : req_comps) {
       selected.push_back(meta_by_name.at(cname));
-    }
-  }
-  // If `:filter` matched any split shard, include all shards of that `(base_stem, shard_total)` group in
-  // `filter_matched_names` so GGUF metadata header verification checks shard 1 carrying model architecture/tokens!
-  if (!filter_matched_names.empty()) {
-    std::set<std::pair<std::string, int>> matched_groups;
-    for (const auto& fn : filter_matched_names) {
-      const SplitNameInfo si = parse_split_gguf_name(fn);
-      if (si.is_split) matched_groups.insert({si.base_stem, si.shard_total});
-    }
-    for (const auto& fn : expanded_names) {
-      const SplitNameInfo si = parse_split_gguf_name(fn);
-      if (si.is_split && matched_groups.count({si.base_stem, si.shard_total}) > 0) {
-        filter_matched_names.insert(fn);
-      }
     }
   }
 

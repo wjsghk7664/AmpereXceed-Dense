@@ -7316,6 +7316,98 @@ void test_v080_usability_hub_protocols_and_webui() {
                        fs::exists(q4_dl, ec) && fs::exists(g4v_dl, ec) &&
                        live_q8_rev == (sha_a + "|q8oid|" + std::to_string(q8_sz) + "|v1"),
                    "R21 P1-1(d): defense-in-depth post-stage pruning discards MainModel staged files preserving @v1 .axd_rev");
+
+        // (e) R22 P0-1 exact repro: partial filter `:Q4_K_M-00001` on 2-shard split VLM where shard 1 carries
+        //     model metadata and shard 2 has tensors/split info only (no arch KV):
+        //     BOTH shards MUST be in `direct_matched_names`, `remaining_ambig_names` MUST be EMPTY, and
+        //     both fresh pull AND `@v1 -> @v2` atomic commit MUST preserve/update BOTH shards + sidecars consistently!
+        {
+          const fs::path r22_dir = reg_dir / "r22_p0_1_partial_split";
+          fs::create_directories(r22_dir, ec);
+          const std::string s1_name = "Llama-3.2-11B-Vision-Instruct-Q4_K_M-00001-of-00002.gguf";
+          const std::string s2_name = "Llama-3.2-11B-Vision-Instruct-Q4_K_M-00002-of-00002.gguf";
+          const std::vector<std::string> partial_repo = {s1_name, s2_name};
+
+          // Minimal shard 2 GGUF header (valid GGUF v3 magic + 0 KV metadata -> classify_gguf_role_from_file_header == Unknown!)
+          auto write_shard2_no_arch = [](const fs::path& p, uint64_t pad_bytes) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            const uint32_t magic = 0x46554747u, ver = 3u;
+            const uint64_t nt = 0, nkv = 0;
+            out.write(reinterpret_cast<const char*>(&magic), 4);
+            out.write(reinterpret_cast<const char*>(&ver), 4);
+            out.write(reinterpret_cast<const char*>(&nt), 8);
+            out.write(reinterpret_cast<const char*>(&nkv), 8);
+            std::string pad(static_cast<size_t>(pad_bytes), 'X');
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+          };
+
+          // (1) Fresh pull into empty dir with partial filter `:Q4_K_M-00001`:
+          const auto plan_fresh = axd::cli::plan_remote_weight_pull(
+              partial_repo, "Q4_K_M-00001", /*auto_drafter=*/true, /*auto_vision=*/true, "org/vlm", r22_dir);
+          AXD_EXPECT(plan_fresh.selected_names.size() == 2 &&
+                         has(plan_fresh.selected_names, s1_name) && has(plan_fresh.selected_names, s2_name) &&
+                         plan_fresh.direct_matched_names.size() == 2 &&
+                         has(plan_fresh.direct_matched_names, s1_name) && has(plan_fresh.direct_matched_names, s2_name) &&
+                         plan_fresh.remaining_ambig_names.empty(),
+                     "R22 P0-1(fresh): partial filter :Q4_K_M-00001 expands BOTH shards into direct_matched_names with empty remaining_ambig_names");
+
+          // (2) Existing `@v1` cache updated to `@v2` via partial filter `:Q4_K_M-00001`:
+          const fs::path s1_dst = r22_dir / s1_name;
+          const fs::path s2_dst = r22_dir / s2_name;
+          const fs::path s1_rev = r22_dir / (s1_name + ".axd_rev");
+          const fs::path s2_rev = r22_dir / (s2_name + ".axd_rev");
+          write_meta_gguf(s1_dst, "llama", 40, 4096, true);
+          write_shard2_no_arch(s2_dst, 16);
+          { std::ofstream o(s1_rev, std::ios::binary | std::ios::trunc); o << sha_a << "|s1v1|" << fs::file_size(s1_dst, ec) << "|v1\n"; }
+          { std::ofstream o(s2_rev, std::ios::binary | std::ios::trunc); o << sha_a << "|s2v1|" << fs::file_size(s2_dst, ec) << "|v1\n"; }
+
+          const auto plan_upd = axd::cli::plan_remote_weight_pull(
+              partial_repo, "Q4_K_M-00001", /*auto_drafter=*/true, /*auto_vision=*/true, "org/vlm", r22_dir);
+          const fs::path s1_dl = r22_dir / (s1_name + ".axd_dl");
+          const fs::path s2_dl = r22_dir / (s2_name + ".axd_dl");
+          const fs::path s1_rev_dl = r22_dir / (s1_name + ".axd_rev.axd_dl");
+          const fs::path s2_rev_dl = r22_dir / (s2_name + ".axd_rev.axd_dl");
+          write_meta_gguf(s1_dl, "llama", 40, 4096, true);
+          write_shard2_no_arch(s2_dl, 32);
+          const uint64_t s1_v2_sz = fs::file_size(s1_dl, ec);
+          const uint64_t s2_v2_sz = fs::file_size(s2_dl, ec);
+          { std::ofstream o(s1_rev_dl, std::ios::binary | std::ios::trunc); o << sha_b << "|s1v2|" << s1_v2_sz << "|v2\n"; }
+          { std::ofstream o(s2_rev_dl, std::ios::binary | std::ios::trunc); o << sha_b << "|s2v2|" << s2_v2_sz << "|v2\n"; }
+
+          std::unordered_map<std::string, fs::path> smap22 = {{s1_name, s1_dl}, {s2_name, s2_dl}};
+          std::vector<std::pair<fs::path, fs::path>> sw22 = {
+              {s1_dl, s1_dst}, {s1_rev_dl, s1_rev}, {s2_dl, s2_dst}, {s2_rev_dl, s2_rev}};
+          std::vector<fs::path> rem22, meta22, vp22 = {s1_dst, s2_dst};
+          axd::cli::prune_non_vision_ambiguous_staged(
+              r22_dir, plan_upd.remaining_ambig_names, smap22, sw22, rem22, meta22, vp22);
+          axd::cli::commit_staged_files_atomic(sw22, rem22);
+          const auto v2_off = axd::cli::discover_and_validate_offline_bundle(
+              r22_dir, "Q4_K_M", "v2", /*auto_drafter=*/false, /*auto_vision=*/false);
+          AXD_EXPECT(plan_upd.remaining_ambig_names.empty() && sw22.size() == 4 && vp22.size() == 2 &&
+                         fs::file_size(s2_dst, ec) == s2_v2_sz && v2_off.shard_paths.size() == 2,
+                     "R22 P0-1(update): @v1->@v2 partial filter commits BOTH shards & sidecars atomically without mixing");
+
+          // (3) R22 P2: Incomplete unselected remote Q8 split group (missing shard 2) does NOT block pulling
+          //     healthy `:Q4_K_M`, while an incomplete directly matched `:Q4_K_M-00001` STILL fails loudly!
+          const std::vector<std::string> broken_q8_repo = {
+              s1_name, s2_name, "Llama-3.2-11B-Vision-Instruct-Q8_0-00001-of-00002.gguf"};
+          const auto plan_p2_ok = axd::cli::plan_remote_weight_pull(
+              broken_q8_repo, "Q4_K_M-00001", /*auto_drafter=*/true, /*auto_vision=*/true, "org/vlm", empty_cache,
+              [&](std::string_view fn) {
+                return axd::cli::classify_gguf_role_from_header_bytes(q8_bytes.data(), q8_bytes.size(), fn);
+              });
+          bool threw_incomplete_direct = false;
+          try {
+            (void)axd::cli::plan_remote_weight_pull(
+                {s1_name}, "Q4_K_M-00001", /*auto_drafter=*/true, /*auto_vision=*/true, "org/vlm", empty_cache);
+          } catch (const std::exception&) {
+            threw_incomplete_direct = true;
+          }
+          AXD_EXPECT(plan_p2_ok.selected_names.size() == 2 && has(plan_p2_ok.selected_names, s1_name) &&
+                         has(plan_p2_ok.selected_names, s2_name) && plan_p2_ok.remaining_ambig_names.empty() &&
+                         threw_incomplete_direct,
+                     "R22 P2: incomplete unselected remote Q8 split does not block :Q4_K_M, while incomplete direct split fails");
+        }
       }
     }
 

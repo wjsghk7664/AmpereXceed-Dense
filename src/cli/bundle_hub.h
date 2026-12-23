@@ -250,6 +250,28 @@ std::vector<std::string> filter_ambiguous_vision_candidates(
     const std::function<GgufRole(std::string_view filename)>& remote_role_probe = {},
     const std::unordered_map<std::string, uint64_t>* remote_sizes = nullptr);
 
+// Unified online weight selection + direct split-group expansion + ambiguous vision header filtering +
+// split completeness validation used directly by `pull_hf_model()`.
+// Expands direct `:filter` split groups BEFORE filtering and before constructing `remaining_ambig_names`
+// so sibling shards of a partially matched split GGUF (e.g. `:Q4_K_M-00001`) are ALWAYS protected as
+// direct matches and NEVER pruned; also filters unselected ambiguous quantizations BEFORE checking
+// split completeness so an incomplete unselected remote quantization cannot block a healthy `:filter` pull.
+struct RemoteWeightPullPlan {
+  std::vector<std::string> selected_names;         // Final split-validated weight filenames to pull/verify
+  std::vector<std::string> direct_matched_names;   // Direct `:filter` matches expanded to full split groups
+  std::vector<std::string> remaining_ambig_names;  // Non-direct ambiguous `vision` candidates for post-stage check
+};
+
+RemoteWeightPullPlan plan_remote_weight_pull(
+    const std::vector<std::string>& all_weight_names,
+    std::string_view filter,
+    bool auto_drafter,
+    bool auto_vision,
+    std::string_view repo_id,
+    const std::filesystem::path& repo_dir,
+    const std::function<GgufRole(std::string_view filename)>& remote_role_probe = {},
+    const std::unordered_map<std::string, uint64_t>* remote_sizes = nullptr);
+
 // Defense-in-depth post-stage filter: removes any non-filter-matched ambiguous heuristic `vision`
 // candidate whose staged/live GGUF header does NOT classify as `VisionMmproj`, deleting its staged
 // temp files so a non-selected `MainModel` can NEVER be committed or overwrite its `.axd_rev`.
