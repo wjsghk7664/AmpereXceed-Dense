@@ -5774,18 +5774,143 @@ void test_v080_usability_hub_protocols_and_webui() {
                    "R3 P1 #4: accept_chunk_tool_calls assigns unique sequential IDs for multi-tool chunks and enforces parallel_tool_calls=false cap=1");
       }
 
-      // R3 P1 #5/#6/#7 + CX R3 P0-1/P1-5: WebUI Web Locks, parentUserMsgId, deletedMsgIds, buildApiMessagesForTurn, and structured quota/deleted result
+      // R3 P1 #5/#6/#7 + CX R3 P0-1/P1-5 + R4 P1-1..P1-6 + CX R4 P0-1: WebUI origin lock, IndexedDB readwrite tx,
+      // pinned turn, non-destructive regenerate with sawFinishReason guard, dynamic edit findIndex, and unsavedMsgIds!
       {
         const auto& html = axd::server::webui_playground_html();
         AXD_EXPECT(html.find("navigator.locks.request") != std::string::npos &&
+                       html.find("axd_store_lock") != std::string::npos &&
+                       html.find("window.indexedDB") != std::string::npos &&
                        html.find("function withChatLock(") != std::string::npos &&
                        html.find("parentUserMsgId") != std::string::npos &&
                        html.find("deletedMsgIds") != std::string::npos &&
                        html.find("removedMsgIds") != std::string::npos &&
+                       html.find("unsavedMsgIds") != std::string::npos &&
+                       html.find("activeTurnChatId") != std::string::npos &&
+                       html.find("editTargetMsgId") != std::string::npos &&
+                       html.find("replaceAsstMsgId") != std::string::npos &&
+                       html.find("sawFinishReason") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
-                       html.find("reason: \"deleted\"") != std::string::npos &&
+                       html.find("abort: \"deleted\"") != std::string::npos &&
+                       html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
                        html.find("reason: \"quota\"") != std::string::npos,
-                   "R3 P1 #5/#6/#7 + CX R3 P0-1/P1-5: WebUI serializes saves with Web Locks, links parentUserMsgId, tracks deletedMsgIds on edit/regenerate, orders API prompt last, and distinguishes deleted vs quota");
+                   "R4 WebUI: origin-wide lock + IDB readwrite tx + pinned turn + dynamic edit + explicit regen guard + unsavedMsgIds");
+      }
+
+      // R4 P1-7: Sidecar refresh MUST re-validate live files AFTER acquiring `RepoPullLock`!
+      // Simulates concurrent `pull @B` replacing File A with same-size File B before `pull @A` acquires lock.
+      {
+        const fs::path lock_race_dir = reg_dir / "r4_p17_lock_race";
+        fs::create_directories(lock_race_dir, ec);
+        const fs::path target_p = lock_race_dir / "model-q4.gguf";
+        const fs::path sidecar_p = lock_race_dir / "model-q4.gguf.axd_rev";
+        const std::string payload_a(128, 'A');
+        const std::string payload_b(128, 'B');  // Exact same byte size (128 B), different SHA-256!
+        {
+          std::ofstream o(target_p, std::ios::binary | std::ios::trunc);
+          o.write(payload_a.data(), static_cast<std::streamsize>(payload_a.size()));
+        }
+        const std::string sha_a = axd::cli::sha256_file_hex(target_p);
+        const std::string rev_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const std::string rev_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        {
+          std::ofstream o(sidecar_p, std::ios::binary | std::ios::trunc);
+          o << "0000000000000000000000000000000000000000|" << sha_a << "|128\n";
+        }
+        // Step 1: Pre-lock SHA matches A, then concurrent `pull @B` swaps in same-size File B + sidecar B right before lock!
+        bool ran_recheck = false;
+        const auto st_race = axd::cli::refresh_cached_sidecars_under_lock(
+            lock_race_dir,
+            [&]() -> bool {
+              ran_recheck = true;
+              return axd::cli::sha256_file_hex(target_p) == sha_a;
+            },
+            [&]() -> std::vector<std::pair<std::string, std::string>> {
+              return {{"model-q4.gguf", rev_a + "|" + sha_a + "|128|main\n"}};
+            },
+            [&]() {
+              // Concurrent `pull @B` atomically replaces File A with same-size File B + commit B sidecar!
+              {
+                std::ofstream o(target_p, std::ios::binary | std::ios::trunc);
+                o.write(payload_b.data(), static_cast<std::streamsize>(payload_b.size()));
+              }
+              const std::string sha_b = axd::cli::sha256_file_hex(target_p);
+              std::ofstream s(sidecar_p, std::ios::binary | std::ios::trunc);
+              s << rev_b << "|" << sha_b << "|128|v2\n";
+            });
+        std::string sidecar_after_race;
+        {
+          std::ifstream in(sidecar_p, std::ios::binary);
+          std::getline(in, sidecar_after_race);
+        }
+        AXD_EXPECT(ran_recheck &&
+                       st_race == axd::cli::SidecarRefreshStatus::StaleAfterLock &&
+                       sidecar_after_race.rfind(rev_b, 0) == 0,
+                   "R4 P1-7: post-lock re-validation detects same-size concurrent replacement, returns StaleAfterLock, and NEVER stamps rev_a onto file B");
+
+        // Step 2: When file B is NOT replaced before lock, refresh succeeds atomically and stamps commit B's refreshed sidecar!
+        const std::string sha_b = axd::cli::sha256_file_hex(target_p);
+        const auto st_ok = axd::cli::refresh_cached_sidecars_under_lock(
+            lock_race_dir,
+            [&]() -> bool { return axd::cli::sha256_file_hex(target_p) == sha_b; },
+            [&]() -> std::vector<std::pair<std::string, std::string>> {
+              return {{"model-q4.gguf", rev_b + "|" + sha_b + "|128|v2-refreshed\n"}};
+            });
+        std::string sidecar_after_ok;
+        {
+          std::ifstream in(sidecar_p, std::ios::binary);
+          std::getline(in, sidecar_after_ok);
+        }
+        AXD_EXPECT(st_ok == axd::cli::SidecarRefreshStatus::Committed &&
+                       sidecar_after_ok.find("v2-refreshed") != std::string::npos,
+                   "R4 P1-7: post-lock re-validation commits refreshed sidecar cleanly when file is unchanged");
+      }
+
+      // R4 P1-8: Manual `--tensor-split 90,10` MUST fail loudly when only 1 GPU is detected or selected!
+      {
+        const auto q32 = axd::model::make_preset_spec("qwen3-32b");
+        const auto hw3060 = axd::plan::make_preset_card("rtx3060-12g");
+        std::vector<axd::plan::GpuCandidate> one_gpu;
+        {
+          axd::plan::GpuCandidate g0;
+          g0.device_id = 0;
+          g0.name = hw3060.gpu_name;
+          g0.cc_major = 8;
+          g0.cc_minor = 6;
+          g0.vram_total_bytes = hw3060.vram_total_bytes;
+          g0.vram_free_bytes = hw3060.vram_free_bytes;
+          g0.hbm_bw_gbs = hw3060.gddr_bw_gbs;
+          g0.is_wddm = hw3060.is_wddm;
+          one_gpu.push_back(g0);
+        }
+        axd::plan::PlanOptions po_mismatch;
+        po_mismatch.spec_window_m = 1;
+        po_mismatch.max_context = 2048;
+        po_mismatch.tensor_split = {90.0f, 10.0f};
+        bool threw_topo = false, threw_auto = false, threw_ctx = false, threw_plan = false;
+        try {
+          (void)axd::plan::select_optimal_gpu_topology(q32, one_gpu, {}, po_mismatch);
+        } catch (const std::exception& e) {
+          threw_topo = std::string(e.what()).find("--tensor-split") != std::string::npos;
+        }
+        try {
+          (void)axd::plan::resolve_auto_topology_and_context(q32, one_gpu, {}, po_mismatch);
+        } catch (const std::exception& e) {
+          threw_auto = std::string(e.what()).find("--tensor-split") != std::string::npos;
+        }
+        po_mismatch.devices = {0};
+        try {
+          (void)axd::plan::recommend_auto_context_length(q32, hw3060, po_mismatch);
+        } catch (const std::exception& e) {
+          threw_ctx = std::string(e.what()).find("--tensor-split") != std::string::npos;
+        }
+        try {
+          (void)axd::plan::build_split_plan(q32, hw3060, po_mismatch);
+        } catch (const std::exception& e) {
+          threw_plan = std::string(e.what()).find("--tensor-split") != std::string::npos;
+        }
+        AXD_EXPECT(threw_topo && threw_auto && threw_ctx && threw_plan,
+                   "R4 P1-8: --tensor-split 90,10 fails loudly with configuration error when only 1 GPU is detected/selected (auto-topo, auto-ctx, and explicit ctx)");
       }
 
       // CX R3 P0-3: Fatal cleanup secondary-CUDA-exception guard (host test + real ContinuousBatchScheduler under CUDA)

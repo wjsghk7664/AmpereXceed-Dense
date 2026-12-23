@@ -3,9 +3,11 @@
 // Config File (.json / .toml) Loader, and Strict Flag Parsing for AmpereXceed-Dense (`axd`).
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace axd::cli {
@@ -148,6 +150,21 @@ bool sidecar_needs_provenance_refresh(std::string_view existing_sidecar,
                                       std::string_view resolved_commit_sha,
                                       bool has_immutable_rev,
                                       std::string_view requested_rev);
+
+// R4 P1-7: Atomically commits refreshed `.axd_rev` sidecars under `RepoPullLock` ONLY AFTER
+// re-validating every live cached file under the lock! Returns `StaleAfterLock` if any file was
+// replaced by a concurrent pull before the lock was acquired so the caller falls through to download.
+enum class SidecarRefreshStatus : uint8_t {
+  Committed = 0,
+  StaleAfterLock = 1,
+  ReadOnlySkipped = 2,
+};
+
+SidecarRefreshStatus refresh_cached_sidecars_under_lock(
+    const std::filesystem::path& repo_dir,
+    const std::function<bool()>& recheck_all_valid_under_lock,
+    const std::function<std::vector<std::pair<std::string, std::string>>()>& collect_sidecar_updates,
+    const std::function<void()>& before_lock_hook = {});
 
 // Validates offline cached bundle provenance against an explicitly requested `@revision` / `@tag` / `@sha`
 // (or resolved commit SHA). When `requested_rev` is empty, validates FITQ tokenizer presence only.

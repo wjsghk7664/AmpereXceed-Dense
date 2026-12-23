@@ -107,10 +107,14 @@ void parse_devices_arg(std::string_view arg, std::vector<int>& out_devs, bool& o
   out_devs = parse_int_csv(arg, "--devices", 0, 64);
 }
 
-void validate_tensor_split_for_devices(const std::vector<int>& devices, const std::vector<float>& tensor_split) {
-  if (!tensor_split.empty() && devices.size() > 1 && tensor_split.size() != devices.size()) {
-    vx::fail("--tensor-split count ({}) must match --devices count ({})",
-             tensor_split.size(), devices.size());
+void validate_tensor_split_for_devices(const std::vector<int>& devices,
+                                       const std::vector<float>& tensor_split,
+                                       bool devices_auto = false) {
+  if (tensor_split.empty() || devices_auto) return;
+  const size_t eff_devs = devices.empty() ? 1u : devices.size();
+  if (tensor_split.size() != eff_devs) {
+    vx::fail("--tensor-split count ({}) must match selected --devices count ({})",
+             tensor_split.size(), eff_devs);
   }
 }
 
@@ -203,6 +207,11 @@ void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
   std::vector<axd::plan::GpuCandidate> cands;
   std::vector<axd::plan::GpuPairLink> links;
   collect_probe_gpu_topology(pr, cands, links);
+  // R4 P1-8: Fail loudly if manual `--tensor-split` requests more GPUs than auto-detected!
+  if (!base_opts.tensor_split.empty() && cands.size() < base_opts.tensor_split.size()) {
+    vx::fail("--tensor-split specifies {} GPU ratio(s), but only {} GPU(s) were detected",
+             base_opts.tensor_split.size(), cands.size());
+  }
   if (cands.size() >= 2) {
     axd::plan::PlanOptions opts = base_opts;
     opts.parallel_pref = parallel_pref;
@@ -221,6 +230,7 @@ void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
       primary_device = devices_list[0];
       out_tp_nvlink = sel.tp_nvlink;
       if (out_tp_world) *out_tp_world = sel.tp_world;
+      validate_tensor_split_for_devices(devices_list, base_opts.tensor_split, /*devices_auto=*/false);
       std::printf("[TOPO] --devices auto -> GPUs [");
       for (size_t i = 0; i < devices_list.size(); ++i) std::printf("%s%d", i ? "," : "", devices_list[i]);
       std::printf("] (%s)\n", sel.reason.c_str());
@@ -231,6 +241,7 @@ void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
     primary_device = cands[0].device_id;
     devices_list = {primary_device};
   }
+  validate_tensor_split_for_devices(devices_list, base_opts.tensor_split, /*devices_auto=*/false);
 }
 
 void resolve_auto_devices_and_context(const axd::model::DenseModelSpec& model_spec,
@@ -267,6 +278,7 @@ void resolve_auto_devices_and_context(const axd::model::DenseModelSpec& model_sp
   out_tp_nvlink = res.topology.tp_nvlink;
   out_max_ctx = res.max_context;
   if (out_tp_world) *out_tp_world = res.topology.tp_world;
+  validate_tensor_split_for_devices(devices_list, base_opts.tensor_split, /*devices_auto=*/false);
   std::printf("[TOPO] --devices auto -> GPUs [");
   for (size_t i = 0; i < devices_list.size(); ++i) std::printf("%s%d", i ? "," : "", devices_list[i]);
   std::printf("] (%s)\n", res.topology.reason.c_str());
@@ -795,7 +807,7 @@ int cmd_plan(int argc, char** argv) {
   (void)tensor_split_auto;
   if (!auto_ctx && popts.max_context < 128) vx::fail("axd plan: --ctx must be >= 128");
   if (popts.spec_window_m < 1 || popts.spec_window_m > 32) vx::fail("axd plan: --spec-m must be in [1, 32]");
-  validate_tensor_split_for_devices(popts.devices, popts.tensor_split);
+  validate_tensor_split_for_devices(popts.devices, popts.tensor_split, plan_devices_auto);
 
   axd::model::DenseModelSpec mspec;
   if (!model_path.empty()) {
@@ -877,6 +889,7 @@ int cmd_plan(int argc, char** argv) {
     cards.push_back(axd::plan::make_preset_card(card));
   }
   axd::plan::validate_parallel_devices(popts.parallel_pref, popts.devices, "axd plan");
+  validate_tensor_split_for_devices(popts.devices, popts.tensor_split, /*devices_auto=*/false);
 
   const bool multi_card_sweep = (card == "all-sm86" || card == "all-volta");
   int succeeded = 0;
@@ -1734,7 +1747,7 @@ int cmd_run(int argc, char** argv) {
   if (max_tokens < 1) vx::fail("axd run: --max-tokens must be >= 1");
   if (spec_m < 0 || spec_m > 32) vx::fail("axd run: --spec-m must be 0 (auto) or in [1, 32]");
   if (device < 0) vx::fail("axd run: --device must be >= 0");
-  validate_tensor_split_for_devices(devices_list, tensor_split);
+  validate_tensor_split_for_devices(devices_list, tensor_split, devices_auto);
   if (temps.empty()) temps.push_back(0.0f);
   int max_pf_len = 0;
   for (int pf_len : prefill_only_lens) {
@@ -2865,7 +2878,7 @@ int cmd_serve(int argc, char** argv) {
   if (!lp.auto_ctx && lp.max_ctx < 128) vx::fail("axd serve: --ctx must be >= 128");
   if (lp.spec_m < 0 || lp.spec_m > 32) vx::fail("axd serve: --spec-m must be 0 (auto) or in [1, 32]");
   if (lp.device < 0) vx::fail("axd serve: --device must be >= 0");
-  validate_tensor_split_for_devices(lp.devices, lp.tensor_split);
+  validate_tensor_split_for_devices(lp.devices, lp.tensor_split, lp.devices_auto);
   if (!lp.devices.empty()) lp.device = lp.devices[0];
   srv_cfg.port = static_cast<uint16_t>(port_int);
   srv_cfg.max_context = lp.max_ctx;
@@ -3253,7 +3266,7 @@ int cmd_chat(int argc, char** argv) {
   (void)tensor_split_auto;
   if (model_path.empty()) vx::fail("axd chat: specify a model path, directory, or hf:org/repo (or --model <path>)");
   if (!auto_ctx && max_ctx < 128) vx::fail("axd chat: --ctx must be >= 128");
-  validate_tensor_split_for_devices(devices_list, tensor_split);
+  validate_tensor_split_for_devices(devices_list, tensor_split, devices_auto);
   if (!devices_list.empty()) device = devices_list[0];
 
   vx::probe::Options po;
@@ -4122,7 +4135,7 @@ int cmd_bench_serve(int argc, char** argv) {
   (void)tensor_split_auto;
   if (model_path.empty()) vx::fail("axd bench-serve: --model (or positional model/dir) is required");
   if (prompt_file.empty()) vx::fail("axd bench-serve: --prompt-file is required");
-  validate_tensor_split_for_devices(devices_list, tensor_split);
+  validate_tensor_split_for_devices(devices_list, tensor_split, devices_auto);
   if (concurrencies.empty()) concurrencies = {1, 4, 8, 16};
   int max_c = 1;
   for (int c : concurrencies) max_c = std::max(max_c, c);

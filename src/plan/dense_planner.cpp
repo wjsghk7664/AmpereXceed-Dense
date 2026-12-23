@@ -293,6 +293,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       (opts.devices.size() != 2 || opts.devices[0] == opts.devices[1])) {
     vx::fail("dense_planner: TP=2 requires exactly 2 distinct GPUs, got {} device(s)", opts.devices.size());
   }
+  // R4 P1-8: Enforce `--tensor-split` count matches selected device count even on single GPU!
+  if (!opts.tensor_split.empty()) {
+    const size_t eff_devs = opts.devices.empty() ? 1u : opts.devices.size();
+    if (opts.tensor_split.size() != eff_devs) {
+      vx::fail("dense_planner: --tensor-split count ({}) must match selected --devices count ({})",
+               opts.tensor_split.size(), eff_devs);
+    }
+  }
 
   const bool explicit_tp2 = (opts.tp_world == 2) ||
                             (opts.parallel_pref == ParallelPref::TensorParallel);
@@ -1035,11 +1043,16 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   sel.link_label = "single-gpu";
   sel.reason = "single GPU selected";
 
-  // P1 #2: Manual `--tensor-split` explicitly requests multi-GPU Pipeline Parallelism (PP),
-  // so NEVER consider automatic TP=2 candidates when `tensor_split` is non-empty!
+  // P1 #2 + R4 P1-8: Manual `--tensor-split` explicitly requests Pipeline Parallelism (PP) across
+  // `tensor_split.size()` GPUs. NEVER consider automatic TP=2 candidates, and fail loudly if fewer
+  // GPUs are available than requested in `--tensor-split`!
   if (!base_opts.tensor_split.empty()) {
     const size_t want_n = base_opts.tensor_split.size();
-    if (gpus.size() >= want_n && want_n >= 2) {
+    if (gpus.size() < want_n) {
+      vx::fail("dense_planner: --tensor-split specifies {} GPU ratio(s), but only {} GPU(s) were detected",
+               want_n, gpus.size());
+    }
+    if (want_n >= 2) {
       std::vector<size_t> order(gpus.size());
       for (size_t i = 0; i < gpus.size(); ++i) order[i] = i;
       std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -1135,10 +1148,12 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
       (base_opts.devices.size() != 2 || base_opts.devices[0] == base_opts.devices[1])) {
     vx::fail("dense_planner: TP=2 requires exactly 2 distinct GPUs, got {}", base_opts.devices.size());
   }
-  if (!base_opts.tensor_split.empty() && base_opts.devices.size() > 1 &&
-      base_opts.tensor_split.size() != base_opts.devices.size()) {
-    vx::fail("dense_planner: --tensor-split count ({}) must match --devices count ({})",
-             base_opts.tensor_split.size(), base_opts.devices.size());
+  if (!base_opts.tensor_split.empty()) {
+    const size_t eff_devs = base_opts.devices.empty() ? 1u : base_opts.devices.size();
+    if (base_opts.tensor_split.size() != eff_devs) {
+      vx::fail("dense_planner: --tensor-split count ({}) must match selected --devices count ({})",
+               base_opts.tensor_split.size(), eff_devs);
+    }
   }
   if (base_opts.max_slots < 1) {
     vx::fail("dense_planner: --max-slots must be >= 1, got {}", base_opts.max_slots);
@@ -1326,8 +1341,11 @@ AutoTopologyContextResult resolve_auto_topology_and_context(
   }
 
   // `ParallelPref::Auto` or `ParallelPref::Pipeline` with `--devices auto`:
-  // P1 #2: Manual `--tensor-split` excludes automatic TP=2 candidates and runs both topology selection
-  // AND auto-context recommendation in Pipeline Parallelism (`tp_world = 1`) matching final `build_split_plan`!
+  // P1 #2 + R4 P1-8: Enforce `--tensor-split` GPU count upfront before single-GPU fallback!
+  if (!base_opts.tensor_split.empty() && gpus.size() < base_opts.tensor_split.size()) {
+    vx::fail("dense_planner: --tensor-split specifies {} GPU ratio(s), but only {} GPU(s) were detected",
+             base_opts.tensor_split.size(), gpus.size());
+  }
   const bool eff_allow_tp2 =
       allow_tp2 && base_opts.tensor_split.empty() && (base_opts.parallel_pref != ParallelPref::Pipeline);
   TopologySelection sel;

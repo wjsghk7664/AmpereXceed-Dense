@@ -10,6 +10,7 @@
 #include <ctime>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -2018,6 +2019,60 @@ void require_verifiable_pull_identity(std::string_view expected_sha_hex,
   }
 }
 
+SidecarRefreshStatus refresh_cached_sidecars_under_lock(
+    const std::filesystem::path& repo_dir,
+    const std::function<bool()>& recheck_all_valid_under_lock,
+    const std::function<std::vector<std::pair<std::string, std::string>>()>& collect_sidecar_updates,
+    const std::function<void()>& before_lock_hook) {
+  if (before_lock_hook) before_lock_hook();
+  std::optional<RepoPullLock> prov_lock;
+  try {
+    prov_lock.emplace(repo_dir);
+  } catch (const std::exception&) {
+    return SidecarRefreshStatus::ReadOnlySkipped;
+  }
+  // R4 P1-7: Re-validate EVERY live file AFTER acquiring `RepoPullLock` so a concurrent `pull @B`
+  // replacing files while waiting for the lock can NEVER get commit A's sidecar stamped onto file B!
+  try {
+    if (recheck_all_valid_under_lock && !recheck_all_valid_under_lock()) {
+      return SidecarRefreshStatus::StaleAfterLock;
+    }
+  } catch (const std::exception&) {
+    return SidecarRefreshStatus::StaleAfterLock;
+  }
+  std::vector<std::pair<fs::path, fs::path>> prov_swaps;
+  try {
+    const auto updates = collect_sidecar_updates ? collect_sidecar_updates()
+                                                 : std::vector<std::pair<std::string, std::string>>{};
+    for (const auto& [local_name, content] : updates) {
+      const fs::path prov_dst = repo_dir / vx::platform::utf8_path(local_name + ".axd_rev");
+      const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(local_name + ".axd_rev.axd_dl");
+      std::ofstream out(prov_tmp, std::ios::binary | std::ios::trunc);
+      if (out) {
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+      }
+      if (!out) {
+        std::error_code rec;
+        fs::remove(prov_tmp, rec);
+        vx::fail("axd pull: failed writing staged provenance sidecar '{}'", vx::platform::path_to_utf8(prov_tmp));
+      }
+      prov_swaps.emplace_back(prov_tmp, prov_dst);
+    }
+    if (!prov_swaps.empty()) {
+      commit_staged_files_atomic(prov_swaps);
+    }
+    return SidecarRefreshStatus::Committed;
+  } catch (const std::exception&) {
+    for (const auto& [tmp_p, dst_p] : prov_swaps) {
+      (void)dst_p;
+      std::error_code rec;
+      fs::remove(tmp_p, rec);
+    }
+    return SidecarRefreshStatus::ReadOnlySkipped;
+  }
+}
+
 DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) {
   if (!spec.valid) vx::fail("pull_hf_model: invalid HuggingFace repo spec");
   const fs::path cache_root = opts.cache_dir.empty() ? default_axd_cache_dir() : opts.cache_dir;
@@ -2410,38 +2465,47 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         }
       }
       if (any_sidecar_refresh) {
-        // Atomically update all refreshed `.axd_rev` sidecars together under `RepoPullLock` ONLY AFTER
-        // the entire bundle has passed verification! Best-effort on read-only mounts.
-        std::vector<std::pair<fs::path, fs::path>> prov_swaps;
-        try {
-          RepoPullLock prov_lock(repo_dir);
+        // R4 P1-7: Re-validate ALL live files AFTER acquiring `RepoPullLock`! If a concurrent pull
+        // replaced any file while waiting for the lock, DO NOT write sidecars — fall through to
+        // the normal locked download transaction!
+        const SidecarRefreshStatus rstatus = refresh_cached_sidecars_under_lock(
+            repo_dir,
+            [&]() -> bool {
+              for (const auto& rf : selected) {
+                if (!is_live_file_valid(rf, /*announce=*/false)) return false;
+              }
+              if (!check_filter_main_model(cached_paths)) return false;
+              if (selected_has_fitq) {
+                std::error_code tec;
+                const fs::path tok_p = repo_dir / "tokenizer.json";
+                if (!fs::is_regular_file(tok_p, tec) || fs::file_size(tok_p, tec) == 0) return false;
+              }
+              return true;
+            },
+            [&]() {
+              std::vector<std::pair<std::string, std::string>> updates;
+              for (const auto& rf : selected) {
+                if (!needs_sidecar_refresh(rf)) continue;
+                const std::string exp = expected_sha_for(rf);
+                const std::string want_id = provenance_token_for(rf, exp);
+                if (!want_id.empty()) {
+                  updates.emplace_back(rf.local_name, want_id + "\n");
+                }
+              }
+              return updates;
+            });
+        if (rstatus == SidecarRefreshStatus::StaleAfterLock) {
+          all_cached = false;
+        }
+      }
+      if (all_cached) {
+        if (!opts.quiet) {
           for (const auto& rf : selected) {
-            if (!needs_sidecar_refresh(rf)) continue;
-            const std::string exp = expected_sha_for(rf);
-            const std::string want_id = provenance_token_for(rf, exp);
-            if (want_id.empty()) continue;
-            const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev");
-            const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".axd_rev.axd_dl");
-            write_staged_text_strict(prov_tmp, want_id + "\n", "provenance sidecar");
-            prov_swaps.emplace_back(prov_tmp, prov_dst);
-          }
-          if (!prov_swaps.empty()) {
-            commit_staged_files_atomic(prov_swaps);
-          }
-        } catch (const std::exception&) {
-          for (const auto& [tmp_p, dst_p] : prov_swaps) {
-            (void)dst_p;
-            std::error_code rec;
-            fs::remove(tmp_p, rec);
+            std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
           }
         }
+        return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
       }
-      if (!opts.quiet) {
-        for (const auto& rf : selected) {
-          std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
-        }
-      }
-      return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
     }
   }
 
