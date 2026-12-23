@@ -5818,6 +5818,9 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("edit_order_conflict") != std::string::npos &&
                        html.find("_isDelta: true") != std::string::npos &&
                        html.find("_hydrationFailed") != std::string::npos &&
+                       html.find("deferredHydrationIds") != std::string::npos &&
+                       html.find("allMsgsCommitted") != std::string::npos &&
+                       html.find("beforeUnion") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&

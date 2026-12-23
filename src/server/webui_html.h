@@ -300,31 +300,29 @@ function hashString64(s){
   }
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0") + "_" + s.length.toString(36);
 }
-// R8 P1-2 + R9 P1-3/P1-5: Per-chat/per-message scoped image blob externalization (`axd_img_<chatId>__<msgId>__<idx>`)
-// with immediate caller-tracked partial-write rollback (zero orphan blobs on multi-image QuotaExceededError!)
-// and zero cross-chat lockless GC races!
+// R8 P1-2 + R9 P1-3/P1-5 + R10 P1-4: Per-chat content-addressed image blob externalization
+// (`axd_img_<chatId>__<hash64>`) — 100% isolated across different chats (zero cross-chat lockless GC races!),
+// reuses existing blobs on same-chat follow-ups AND text edits (0 duplicate 3 MiB writes under 5 MiB quota!),
+// and immediately rolls back partial multi-image writes on QuotaExceededError!
 function externalizeChatImages(toStore, newlyWrittenImgKeys){
   const tracked = Array.isArray(newlyWrittenImgKeys) ? newlyWrittenImgKeys : [];
   const usedImgMap = new Map();
   const cid = String(toStore && toStore.id ? toStore.id : "chat");
   let changed = false;
-  const outMsgs = toStore.messages.map((m, mIdx) => {
+  const outMsgs = toStore.messages.map(m => {
     if (!m || !Array.isArray(m.images) || !m.images.length) return m;
-    const mid = (typeof m.id === "string" && m.id) ? m.id : ("m" + mIdx);
     let msgChanged = false;
-    const nextImgs = m.images.map((img, imgIdx) => {
+    const nextImgs = m.images.map(img => {
       if (typeof img === "string" && img.length >= 256) {
-        let imgKey = FB_IMG_PREFIX + cid + "__" + mid + "__" + imgIdx;
+        let imgKey = FB_IMG_PREFIX + cid + "__" + hashString64(img);
         const cur = localStorage.getItem(imgKey);
         if (cur === null) {
           localStorage.setItem(imgKey, img);
           tracked.push(imgKey);
         } else if (cur !== img) {
-          imgKey = imgKey + "_" + hashString64(img);
-          if (localStorage.getItem(imgKey) !== img) {
-            localStorage.setItem(imgKey, img);
-            tracked.push(imgKey);
-          }
+          imgKey = imgKey + "_" + (++_fbSeq);
+          localStorage.setItem(imgKey, img);
+          tracked.push(imgKey);
         }
         usedImgMap.set(imgKey, img);
         msgChanged = true;
@@ -473,6 +471,7 @@ function normalizeChatObject(item, fallbackId){
     updatedAt: (typeof item.updatedAt === "number") ? item.updatedAt : 0,
     persisted: true
   });
+  if (item._isDelta) c._isDelta = true;
   hydrateChatImages(c);
   ensureMsgIds(c);
   return c;
@@ -492,12 +491,29 @@ function chatContentSig(c){
   const dSig = Array.isArray(c.deletedMsgIds) ? c.deletedMsgIds.slice().sort().join(",") : "";
   return (c.title || "") + "#" + mSig + "#" + dSig;
 }
-function mergeStoredVersions(records, id){
-  if (!records.length) return null;
-  records.sort((a, b) => (a.rev - b.rev) || (a.updatedAt - b.updatedAt));
-  let acc = records[0];
-  for (let i = 1; i < records.length; i++) {
-    const nxt = records[i];
+function mergeStoredVersions(records, id, baseRecord = null){
+  if (!records.length && !baseRecord) return null;
+  // R10 P1-1: Fold non-delta base records before deltas, and if an existing IDB `baseRecord`
+  // is supplied, start directly from `baseRecord` so delta replies never orphan when their parent is in IDB!
+  const sorted = records.slice().sort((a, b) =>
+      ((a && a._isDelta ? 1 : 0) - (b && b._isDelta ? 1 : 0)) ||
+      ((a.rev || 0) - (b.rev || 0)) ||
+      ((a.updatedAt || 0) - (b.updatedAt || 0)));
+  let acc = baseRecord ? ensureChatTracking({
+    id: baseRecord.id || id,
+    title: baseRecord.title || "",
+    messages: (baseRecord.messages || []).map(m => Object.assign({}, m)),
+    deletedMsgIds: (baseRecord.deletedMsgIds || []).slice(),
+    rev: baseRecord.rev || 0,
+    baseRev: baseRecord.rev || 0,
+    updatedAt: baseRecord.updatedAt || 0,
+    persisted: true
+  }) : sorted.shift();
+  if (!acc) return null;
+  let hadHydrationFail = Boolean(acc._hydrationFailed);
+  for (let i = 0; i < sorted.length; i++) {
+    const nxt = sorted[i];
+    if (nxt._hydrationFailed) hadHydrationFail = true;
     const delUnion = new Set([...(acc.deletedMsgIds || []), ...(nxt.deletedMsgIds || [])]);
     const mergedMsgs = mergeConcurrentMessages(acc.messages, nxt.messages, null, delUnion);
     acc = ensureChatTracking({
@@ -510,6 +526,9 @@ function mergeStoredVersions(records, id){
       updatedAt: Math.max(acc.updatedAt || 0, nxt.updatedAt || 0),
       persisted: true
     });
+  }
+  if (hadHydrationFail && acc.messages.some(m => m && m._missingImages > 0 && (!m.images || !m.images.length))) {
+    acc._hydrationFailed = true;
   }
   return acc;
 }
@@ -1038,60 +1057,56 @@ function ensureStoreReady(){
             idbIdx.order = idbIdx.order.filter(id => !idbIdx.deleted[id]);
 
             const grouped = new Map();
+            const parsedByFbKey = new Map();
+            const parsedByRawCid = new Map();
             for (const [cid, rawStr] of txSnap.rawSnap.entries()) {
               if (idbIdx.deleted[cid]) continue;
               let fc = null;
               try { fc = normalizeChatObject(JSON.parse(rawStr), cid); } catch {}
               if (fc) {
+                parsedByRawCid.set(cid, fc);
                 if (!grouped.has(cid)) grouped.set(cid, []);
                 grouped.get(cid).push(fc);
               }
             }
-            for (const { chatId: cid, raw: rawStr } of txSnap.fbSnap.values()) {
+            for (const [fbKey, { chatId: cid, raw: rawStr }] of txSnap.fbSnap.entries()) {
               if (idbIdx.deleted[cid]) continue;
               let fc = null;
               try { fc = normalizeChatObject(JSON.parse(rawStr), cid); } catch {}
               if (fc) {
+                parsedByFbKey.set(fbKey, fc);
                 if (!grouped.has(cid)) grouped.set(cid, []);
                 grouped.get(cid).push(fc);
               }
             }
 
+            const deferredHydrationIds = new Set();
+            const committedById = new Map();
             for (const [cid, recs] of grouped.entries()) {
-              const fc = mergeStoredVersions(recs, cid);
+              // R10 P1-1: Pass existing IDB record `prev` FIRST as base into `mergeStoredVersions()`
+              // so incremental delta replies whose parent is already in IDB are NEVER orphaned!
+              const prev = idbById.get(cid) || null;
+              const fc = mergeStoredVersions(recs, cid, prev);
               if (!fc) continue;
-              const prev = idbById.get(cid);
-              if (fc._hydrationFailed && prev && Array.isArray(prev.messages)) {
-                const prevMap = new Map(prev.messages.map(m => [m && m.id, m]));
-                for (const fm of fc.messages) {
-                  if (fm && fm._missingImages > 0 && (!fm.images || !fm.images.length)) {
-                    const pm = prevMap.get(fm.id);
-                    if (pm && Array.isArray(pm.images) && pm.images.length) {
-                      fm.images = pm.images.slice();
-                      delete fm._missingImages;
-                    }
-                  }
-                }
+              // R10 P1-3: If hydrating any snapshotted record STILL has unresolved missing images
+              // (e.g., Tab B migrated legacy hash blob -> per-chat blob and cleaned old blob during delay),
+              // DEFER committing & cleaning this chat so the retry pass picks up Tab B's intact migrated record!
+              if (fc._hydrationFailed) {
+                deferredHydrationIds.add(cid);
+                continue;
               }
-              let outRec;
-              if (prev) {
-                const delUnion = new Set([...(prev.deletedMsgIds || []), ...(fc.deletedMsgIds || [])]);
-                const mergedMsgs = mergeConcurrentMessages(prev.messages, fc.messages, null, delUnion);
-                outRec = {
-                  id: cid,
-                  title: fc.title || prev.title || "",
-                  messages: mergedMsgs,
-                  rev: Math.max(prev.rev || 0, fc.rev || 0) + 1,
-                  updatedAt: Math.max(prev.updatedAt || 0, fc.updatedAt || 0, Date.now())
-                };
-                const dList = Array.from(delUnion);
-                if (dList.length) outRec.deletedMsgIds = dList.slice(-512);
-              } else {
-                outRec = { id: fc.id, title: fc.title, messages: fc.messages, rev: fc.rev, updatedAt: fc.updatedAt };
-                if (fc.deletedMsgIds.length) outRec.deletedMsgIds = fc.deletedMsgIds;
-              }
+              const outRec = {
+                id: cid,
+                title: fc.title || (prev ? prev.title : "") || "",
+                messages: fc.messages,
+                rev: prev ? (Math.max(prev.rev || 0, fc.rev || 0) + 1) : fc.rev,
+                updatedAt: prev ? Math.max(prev.updatedAt || 0, fc.updatedAt || 0, Date.now()) : fc.updatedAt
+              };
+              if (fc.deletedMsgIds.length) outRec.deletedMsgIds = fc.deletedMsgIds.slice(-512);
               chatsStore.put(outRec);
-              idbById.set(cid, normalizeChatObject(outRec, cid));
+              const normOut = normalizeChatObject(outRec, cid);
+              idbById.set(cid, normOut);
+              committedById.set(cid, normOut);
               if (!idbIdx.order.includes(cid)) {
                 if (alreadyMigrated) idbIdx.order.unshift(cid);
                 else idbIdx.order.push(cid);
@@ -1103,13 +1118,17 @@ function ensureStoreReady(){
                 if (idbIdx.deleted[lc.id] || idbById.has(lc.id) || grouped.has(lc.id)) continue;
                 chatsStore.put({ id: lc.id, title: lc.title, messages: lc.messages, rev: lc.rev, updatedAt: lc.updatedAt });
                 idbById.set(lc.id, lc);
+                committedById.set(lc.id, lc);
                 if (!idbIdx.order.includes(lc.id)) idbIdx.order.push(lc.id);
               }
             }
 
             metaStore.put({ key: "index", order: idbIdx.order, deleted: idbIdx.deleted });
             metaStore.put({ key: "migrated_v2", value: true });
-            setRes({ migrated: true, idbDeleted: idbIdx.deleted, snap: txSnap });
+            setRes({
+              migrated: true, idbDeleted: idbIdx.deleted, snap: txSnap,
+              deferredHydrationIds, committedById, parsedByFbKey, parsedByRawCid
+            });
           };
         };
       };
@@ -1121,14 +1140,53 @@ function ensureStoreReady(){
     let needsAnotherPass = false;
     if (res) {
       const txSnap = res.snap;
+      const deferredHydr = res.deferredHydrationIds || new Set();
+      const committedById = res.committedById || new Map();
+      const parsedByFbKey = res.parsedByFbKey || new Map();
+      const parsedByRawCid = res.parsedByRawCid || new Map();
+      const allMsgsCommitted = (cid, parsedRec) => {
+        if (res.idbDeleted && res.idbDeleted[cid]) return true;
+        if (deferredHydr.has(cid)) return false;
+        if (!parsedRec || !Array.isArray(parsedRec.messages)) return true;
+        const comm = committedById.get(cid);
+        if (!comm) return false;
+        const commIds = new Set(comm.messages.map(m => m && m.id).filter(Boolean));
+        const commDel = new Set(comm.deletedMsgIds || []);
+        for (const m of parsedRec.messages) {
+          if (!m || !m.id) continue;
+          if (commDel.has(m.id)) continue;
+          if (m.role === "assistant" && m.parentUserMsgId && commDel.has(m.parentUserMsgId)) continue;
+          if (!commIds.has(m.id)) return false;
+        }
+        return true;
+      };
       for (const did of Object.keys(res.idbDeleted || {})) _syncedIdbDeletedIds.add(did);
       if (res.idbDeleted) mergeTombstoneMirror(res.idbDeleted);
       const prunedIds = new Set();
       const candidateImgRefs = new Set();
       try {
-        // R7 P1-2: Remove ONLY exact committed immutable `axd_fb_*` keys (concurrent Tab B writes
-        // land under brand-new unique keys and can NEVER be deleted by Tab A's cleanup!).
+        // R7 P1-2 + R10 P1-1/P1-3: Remove ONLY exact committed immutable `axd_fb_*` keys AFTER
+        // confirming every non-deleted message from that key is present in (or tombstoned by) IDB
+        // and hydration succeeded cleanly!
+        const hasNewerFbKey = (cid) => {
+          const pref = FB_CHAT_PREFIX + cid + "__";
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(pref) && !txSnap.fbSnap.has(k)) return true;
+          }
+          return false;
+        };
         for (const [fbKey, info] of txSnap.fbSnap.entries()) {
+          if (deferredHydr.has(info.chatId)) {
+            if (localStorage.getItem(fbKey) !== info.raw || hasNewerFbKey(info.chatId)) {
+              needsAnotherPass = true;
+            }
+            continue;
+          }
+          if (!allMsgsCommitted(info.chatId, parsedByFbKey.get(fbKey))) {
+            needsAnotherPass = true;
+            continue;
+          }
           extractImgRefsFromRaw(info.raw, candidateImgRefs);
           if (localStorage.getItem(fbKey) !== null) {
             localStorage.removeItem(fbKey);
@@ -1136,6 +1194,16 @@ function ensureStoreReady(){
           prunedIds.add(info.chatId);
         }
         for (const [cid, snapRaw] of txSnap.rawSnap.entries()) {
+          if (deferredHydr.has(cid)) {
+            if (localStorage.getItem(CHAT_PREFIX + cid) !== snapRaw || hasNewerFbKey(cid)) {
+              needsAnotherPass = true;
+            }
+            continue;
+          }
+          if (!allMsgsCommitted(cid, parsedByRawCid.get(cid))) {
+            needsAnotherPass = true;
+            continue;
+          }
           const curRaw = localStorage.getItem(CHAT_PREFIX + cid);
           const curJNow = readFallbackJournal();
           const jTokMatch = !txSnap.dirtySnap[cid] || !curJNow.dirty[cid] || curJNow.dirty[cid] === txSnap.dirtySnap[cid];
@@ -1197,7 +1265,7 @@ function ensureStoreReady(){
           }
         }
       } catch {}
-      if (!needsAnotherPass && hasPendingLocalReconcile()) needsAnotherPass = true;
+      if (!needsAnotherPass && deferredHydr.size === 0 && hasPendingLocalReconcile()) needsAnotherPass = true;
     }
     return needsAnotherPass;
   }).then(needsAnotherPass => {
@@ -1298,6 +1366,7 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds, deletedIds){
   };
   let byId = rebuildIndex();
   const hasTouched = touchedIds && touchedIds.size > 0;
+  const deferredAssts = [];
   for (let i = 0; i < localMsgs.length; i++) {
     const lm = localMsgs[i];
     if (!lm || typeof lm !== "object") continue;
@@ -1305,14 +1374,27 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds, deletedIds){
     if (delSet.has(mid)) continue;
     if (lm.role === "assistant" && lm.parentUserMsgId && delSet.has(lm.parentUserMsgId)) continue;
     if (byId.has(mid)) {
+      const exIdx = byId.get(mid);
+      const exMsg = merged[exIdx];
       if (hasTouched && touchedIds.has(mid)) {
-        merged[byId.get(mid)] = Object.assign({}, lm);
+        const nextM = Object.assign({}, lm);
+        if ((!nextM.images || !nextM.images.length) && exMsg && Array.isArray(exMsg.images) && exMsg.images.length) {
+          nextM.images = exMsg.images.slice();
+          delete nextM._missingImages;
+        }
+        merged[exIdx] = nextM;
+      } else if ((!exMsg.images || !exMsg.images.length) && Array.isArray(lm.images) && lm.images.length) {
+        // R10 P1-3: Bidirectionally prefer non-empty images whenever merging two copies of the same msg.id!
+        const rescued = Object.assign({}, exMsg, { images: lm.images.slice() });
+        delete rescued._missingImages;
+        merged[exIdx] = rescued;
       }
       continue;
     }
     if (hasTouched && !touchedIds.has(mid)) continue;
     if (lm.role === "assistant" && typeof lm.parentUserMsgId === "string" && lm.parentUserMsgId) {
       if (!byId.has(lm.parentUserMsgId)) {
+        deferredAssts.push(lm);
         continue;
       }
       let insertAt = byId.get(lm.parentUserMsgId) + 1;
@@ -1336,6 +1418,17 @@ function mergeConcurrentMessages(remoteMsgs, localMsgs, touchedIds, deletedIds){
       continue;
     }
     merged.splice(insertAt, 0, Object.assign({}, lm));
+    byId = rebuildIndex();
+  }
+  for (const da of deferredAssts) {
+    if (delSet.has(da.id) || delSet.has(da.parentUserMsgId) || byId.has(da.id)) continue;
+    if (!byId.has(da.parentUserMsgId)) continue;
+    let insertAt = byId.get(da.parentUserMsgId) + 1;
+    while (insertAt < merged.length && merged[insertAt].role === "assistant" &&
+           merged[insertAt].parentUserMsgId === da.parentUserMsgId) {
+      insertAt++;
+    }
+    merged.splice(insertAt, 0, Object.assign({}, da));
     byId = rebuildIndex();
   }
   return dedupeConcurrentReplacements(merged, delSet);
@@ -1370,7 +1463,9 @@ function dedupeConcurrentReplacements(msgs, delSet){
   if (!winners.size) return msgs;
   return msgs.filter(m => !m || !m.id || !delSet.has(m.id));
 }
-// Pure transactional mutation planner shared identically by IndexedDB `readwrite` tx and `localStorage` fallback!
+)HTML";
+
+    static constexpr std::string_view kPart2b2a = R"HTML(// Pure transactional mutation planner shared identically by IndexedDB `readwrite` tx and `localStorage` fallback!
 // Implements R4 P1-2 (explicit-ID-only regenerate tombstones), P1-3 (dynamic `findIndex(editTargetMsgId)`),
 // P1-4 (`unsavedMsgIds` preservation across quota failure), CX R4 P0-1 (`parentUserMsgId` ordered insert),
 // and R8 P1-1/P1-3/P1-5 (parent inclusion across IDB outage, silent-drop guard, per-chat tombstones, single-winner regen).
@@ -1485,7 +1580,7 @@ function computeChatMutation(existing, idx, chat, opts){
     }
     if (Array.isArray(opts.editExpectedBeforeIds) && opts.editExpectedBeforeIds.length > 0) {
       const beforeSet = new Set(opts.editExpectedBeforeIds);
-      for (let k = editIdx + 1; k < baseMsgs.length; k++) {
+      for (let k = editIdx; k < baseMsgs.length; k++) {
         if (baseMsgs[k] && baseMsgs[k].id && beforeSet.has(baseMsgs[k].id)) {
           return { abort: "edit_order_conflict" };
         }
@@ -1936,7 +2031,9 @@ async function deleteChat(chatId){
         const nextMsgs = mergeConcurrentMessages(rc.messages, lc.messages, null, rDel);
         if (editingState && editingState.chatId === id && editingState.msgId &&
             !nextMsgs.some(m => m && m.id === editingState.msgId)) {
-          clearEditMode(true);
+          // R10 P1-5: Detach edit mode non-destructively so user's typed text & attached images stay preserved!
+          clearEditMode(false);
+          showTransientNotice("Edited message changed in another tab; draft kept in composer.");
         }
         lc.messages = nextMsgs;
         lc.deletedMsgIds = Array.from(rDel).slice(-512);
@@ -1955,6 +2052,11 @@ async function deleteChat(chatId){
         }
         lc.unsavedMsgIds = stillUnsaved;
         lc.messages = mergeConcurrentMessages(rc.messages, lc.messages, lc.unsavedMsgIds, rDel);
+        if (editingState && editingState.chatId === id && editingState.msgId &&
+            !lc.messages.some(m => m && m.id === editingState.msgId)) {
+          clearEditMode(false);
+          showTransientNotice("Edited message changed in another tab; draft kept in composer.");
+        }
         lc.deletedMsgIds = Array.from(rDel);
         lc.rev = Math.max(lc.rev || 0, rc.rev || 0);
         lc.baseRev = lc.rev;
@@ -1968,7 +2070,9 @@ async function deleteChat(chatId){
         // CX R3 P1-5 + R8 P1-6: Unmodified tab syncs on higher rev, newer updatedAt, OR same-rev merged content diff!
         if (editingState && editingState.chatId === id && editingState.msgId &&
             !rc.messages.some(m => m && m.id === editingState.msgId)) {
-          clearEditMode(true);
+          // R10 P1-5: Detach edit mode non-destructively so user's typed text & attached images stay preserved!
+          clearEditMode(false);
+          showTransientNotice("Edited message changed in another tab; draft kept in composer.");
         }
         merged.push(rc);
       } else {
@@ -2892,7 +2996,18 @@ async function sendOrStop(){
   const isNewUnsaved = !c.persisted;
   const wasEdit = Boolean(editingState && editingState.chatId === targetChatId && editingState.msgId);
   const editTargetMsgId = wasEdit ? editingState.msgId : null;
-  const editBeforeIds = (wasEdit && Array.isArray(editingState.beforeIds)) ? editingState.beforeIds.slice() : null;
+  // R10 P1-2: Protect BOTH edit-start predecessors AND live pre-submit predecessors visible in UI!
+  let editBeforeIds = null;
+  if (wasEdit) {
+    const beforeUnion = new Set(Array.isArray(editingState.beforeIds) ? editingState.beforeIds : []);
+    const liveEditIdx = c.messages.findIndex(m => m && m.id === editTargetMsgId);
+    if (liveEditIdx >= 0) {
+      for (let k = 0; k < liveEditIdx; k++) {
+        if (c.messages[k] && c.messages[k].id) beforeUnion.add(c.messages[k].id);
+      }
+    }
+    editBeforeIds = Array.from(beforeUnion);
+  }
   const prevTitle = c.title;
   const draftImgs = pendingImages.slice();
   const uMsg = { id: newMsgId(), role: "user", text, images: draftImgs };
@@ -2929,11 +3044,21 @@ async function sendOrStop(){
                         saveRes.reason === "edit_order_conflict")) {
       if (!wasEdit) c.messages = c.messages.filter(m => m && m.id !== uMsg.id);
       c.title = prevTitle;
-      if ((saveRes.reason === "edit_missing" || saveRes.reason === "edit_order_conflict") &&
-          activeChatId === targetChatId && !promptEl.value && !pendingImages.length) {
-        promptEl.value = rawPromptText;
-        pendingImages = draftImgs.slice();
-        renderImageStrip();
+      if (saveRes.reason === "edit_missing" || saveRes.reason === "edit_order_conflict") {
+        // R10 P1-5: Restore rejected edit text & images into active composer OR into `chatDrafts[targetChatId]`
+        // when user switched chats while waiting on the store lock!
+        if (activeChatId === targetChatId) {
+          if (!promptEl.value && !pendingImages.length) {
+            promptEl.value = rawPromptText;
+            pendingImages = draftImgs.slice();
+            renderImageStrip();
+          }
+        } else {
+          const curDraft = chatDrafts.get(targetChatId);
+          if (!curDraft || (!curDraft.text && (!curDraft.images || !curDraft.images.length))) {
+            chatDrafts.set(targetChatId, { text: rawPromptText, images: draftImgs.slice() });
+          }
+        }
       }
       if (saveRes.reason === "edit_order_conflict") {
         showTransientNotice("Conversation order changed in another tab; view synced before edit.");
@@ -3044,8 +3169,9 @@ setInterval(pollStatus, 4000);
 
     std::string combined;
     combined.reserve(kPart1.size() + kPart2.size() + kPart2_img.size() + kPart2a.size() + kPart2b.size() +
-                     kPart2b1.size() + kPart2b1b.size() + kPart2b2.size() + kPart2b2b.size() + kPart2b3.size() +
-                     kPart2b3b.size() + kPart2c.size() + kPart3.size() + kPart4.size() + kPart4a.size() + kPart4b.size());
+                     kPart2b1.size() + kPart2b1b.size() + kPart2b2.size() + kPart2b2a.size() + kPart2b2b.size() +
+                     kPart2b3.size() + kPart2b3b.size() + kPart2c.size() + kPart3.size() + kPart4.size() +
+                     kPart4a.size() + kPart4b.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart2_img);
@@ -3054,6 +3180,7 @@ setInterval(pollStatus, 4000);
     combined.append(kPart2b1);
     combined.append(kPart2b1b);
     combined.append(kPart2b2);
+    combined.append(kPart2b2a);
     combined.append(kPart2b2b);
     combined.append(kPart2b3);
     combined.append(kPart2b3b);
