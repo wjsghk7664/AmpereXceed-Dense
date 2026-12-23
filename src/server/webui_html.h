@@ -229,7 +229,10 @@ const TOMBSTONE_MIRROR_KEY = "axd_deleted_mirror_v1";
 const IDB_NAME = "axd_webui_v2";
 let legacyMigrationBlocked = false;
 let storageQuotaExceeded = false;
+let _fbSeq = 0;
 const _locallyDeletedChatIds = new Set();
+const _syncedIdbDeletedIds = new Set();
+const chatDrafts = new Map();
 
 function newChatId(){
   return "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
@@ -377,7 +380,7 @@ function readTombstoneMirror(){
   return {};
 }
 function mergeTombstoneMirror(deletedMap){
-  if (!IDB_FACTORY || !deletedMap || typeof deletedMap !== "object") return;
+  if (!IDB_FACTORY || !deletedMap || typeof deletedMap !== "object") return false;
   try {
     const cur = readTombstoneMirror();
     let changed = false;
@@ -385,7 +388,10 @@ function mergeTombstoneMirror(deletedMap){
       if (v && !cur[k]) { cur[k] = v; changed = true; }
     }
     if (changed) localStorage.setItem(TOMBSTONE_MIRROR_KEY, JSON.stringify(cur));
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 function readFallbackJournal(){
   try {
@@ -404,28 +410,99 @@ function hasFallbackJournal(){
   const j = readFallbackJournal();
   return Object.keys(j.dirty).length > 0 || Object.keys(j.deleted).length > 0;
 }
+function hasPendingLocalReconcile(){
+  if (!IDB_FACTORY) return false;
+  if (hasFallbackJournal()) return true;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CHAT_PREFIX)) return true;
+    }
+    if (localStorage.getItem(CHAT_MIGRATED_KEY) !== "1" && localStorage.getItem("axd_chats") !== null) {
+      return true;
+    }
+  } catch {}
+  const lsDel = readChatIndex().deleted;
+  for (const did of Object.keys(lsDel)) {
+    if (lsDel[did] && !_syncedIdbDeletedIds.has(did)) return true;
+  }
+  const mirDel = readTombstoneMirror();
+  for (const did of Object.keys(mirDel)) {
+    if (mirDel[did] && !_syncedIdbDeletedIds.has(did)) return true;
+  }
+  return false;
+}
 function recordFallbackDirty(chatId){
-  if (!IDB_FACTORY || !chatId) return;
+  if (!IDB_FACTORY || !chatId) return true;
   try {
     const j = readFallbackJournal();
-    if (j.deleted[chatId]) return;
-    j.dirty[chatId] = Date.now();
+    if (j.deleted[chatId]) return false;
+    j.dirty[chatId] = Date.now() + "_" + (++_fbSeq);
     localStorage.setItem(FALLBACK_JOURNAL_KEY, JSON.stringify(j));
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 function recordFallbackDeleted(chatId, ts){
-  if (!IDB_FACTORY || !chatId) return;
+  if (!IDB_FACTORY || !chatId) return true;
+  const stamp = String(ts || Date.now()) + "_" + (++_fbSeq);
+  let ok = false;
   try {
     const j = readFallbackJournal();
     delete j.dirty[chatId];
-    j.deleted[chatId] = ts || Date.now();
+    j.deleted[chatId] = stamp;
     localStorage.setItem(FALLBACK_JOURNAL_KEY, JSON.stringify(j));
+    ok = true;
   } catch {}
-  mergeTombstoneMirror({ [chatId]: ts || Date.now() });
+  if (mergeTombstoneMirror({ [chatId]: ts || Date.now() })) ok = true;
+  return ok;
 }
-function clearFallbackJournal(){
-  if (!IDB_FACTORY) return;
-  try { localStorage.removeItem(FALLBACK_JOURNAL_KEY); } catch {}
+function persistLocalTombstone(chatId, delTs){
+  let durable = false;
+  try { localStorage.removeItem(CHAT_PREFIX + chatId); } catch {}
+  try {
+    const idx = readChatIndex();
+    for (const lid of _locallyDeletedChatIds) {
+      idx.order = idx.order.filter(x => x !== lid);
+      if (!idx.deleted[lid]) idx.deleted[lid] = delTs;
+    }
+    idx.order = idx.order.filter(x => x !== chatId);
+    idx.deleted[chatId] = delTs;
+    writeChatIndex(idx);
+    durable = true;
+  } catch {}
+  if (IDB_FACTORY) {
+    const jOk = recordFallbackDeleted(chatId, delTs);
+    if (jOk) durable = true;
+  }
+  return durable;
+}
+function saveChatDraft(chatId){
+  if (!chatId || !promptEl) return;
+  const txt = promptEl.value || "";
+  const imgs = pendingImages.slice();
+  if (!txt && !imgs.length) chatDrafts.delete(chatId);
+  else chatDrafts.set(chatId, { text: txt, images: imgs });
+}
+function restoreChatDraft(chatId){
+  if (!promptEl) return;
+  const d = (chatId && chatDrafts.get(chatId)) || { text: "", images: [] };
+  promptEl.value = d.text || "";
+  promptEl.style.height = "auto";
+  pendingImages = Array.isArray(d.images) ? d.images.slice() : [];
+  renderImageStrip();
+}
+function switchActiveChat(nextChatId){
+  if (!nextChatId) return;
+  if (activeChatId && activeChatId !== nextChatId) {
+    saveChatDraft(activeChatId);
+    if (editingState && editingState.chatId !== nextChatId) clearEditMode(false);
+  }
+  activeChatId = nextChatId;
+  restoreChatDraft(activeChatId);
+  renderSidebar();
+  renderChat();
 }
 function loadAllChatsFromLocalStorage(){
   const idx = readChatIndex();
@@ -571,35 +648,57 @@ function runIdbTx(mode, fn){
 }
 function ensureStoreReady(){
   if (!IDB_FACTORY) return Promise.resolve();
-  if (idbActive && !hasFallbackJournal()) return Promise.resolve();
+  if (idbActive && !hasPendingLocalReconcile()) return Promise.resolve();
   if (_storeInitPromise) return _storeInitPromise;
-  _storeInitPromise = withOriginLock(() => runIdbTx("readwrite", (_tx, chatsStore, metaStore, setRes) => {
+  // R6 P1-1 & P1-5: Snapshot-versioned, residual-aware IDB reconciliation!
+  // Reconciles ALL residual `axd_chat_*` records and `axd_chat_index.deleted` tombstones even when
+  // `migrated_v2 === true` or the fallback journal is empty/failed, and ONLY prunes localStorage entries
+  // whose raw payload & journal token still match the exact snapshot committed (looping if Tab B wrote concurrently!).
+  const runPass = (passNum) => withOriginLock(() => runIdbTx("readwrite", (_tx, chatsStore, metaStore, setRes) => {
     const migReq = metaStore.get("migrated_v2");
     migReq.onsuccess = () => {
       const alreadyMigrated = Boolean(migReq.result && migReq.result.value === true);
       const journal = readFallbackJournal();
-      const dirtyIds = Object.keys(journal.dirty);
-      const jDelIds = Object.keys(journal.deleted);
-      if (alreadyMigrated && dirtyIds.length === 0 && jDelIds.length === 0) {
-        const idxOnly = metaStore.get("index");
-        idxOnly.onsuccess = () => {
-          const idbIdx = normalizeIndexObject(idxOnly.result);
-          setRes({ migrated: false, idbDeleted: idbIdx.deleted, purgedLsIds: [] });
-        };
-        return;
-      }
+      const lsIdx = readChatIndex();
+      const mirrorDel = readTombstoneMirror();
+      const rawSnap = new Map();
+      try {
+        for (const id of lsIdx.order) {
+          const r = localStorage.getItem(CHAT_PREFIX + id);
+          if (r !== null && !rawSnap.has(id)) rawSnap.set(id, r);
+        }
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k || !k.startsWith(CHAT_PREFIX)) continue;
+          const id = k.slice(CHAT_PREFIX.length);
+          const r = localStorage.getItem(k);
+          if (r !== null && !rawSnap.has(id)) rawSnap.set(id, r);
+        }
+      } catch {}
+      const dirtySnap = Object.assign({}, journal.dirty);
+      const delTokSnap = Object.assign({}, journal.deleted);
+      const legacyRawSnap = (localStorage.getItem(CHAT_MIGRATED_KEY) !== "1") ? localStorage.getItem("axd_chats") : null;
       const idxReq = metaStore.get("index");
       idxReq.onsuccess = () => {
+        const idbIdx = normalizeIndexObject(idxReq.result);
+        let anyNewDel = false;
+        for (const src of [lsIdx.deleted, journal.deleted, mirrorDel]) {
+          for (const [did, ts] of Object.entries(src)) {
+            if (ts && !idbIdx.deleted[did]) anyNewDel = true;
+          }
+        }
+        if (alreadyMigrated && rawSnap.size === 0 && Object.keys(dirtySnap).length === 0 &&
+            Object.keys(delTokSnap).length === 0 && !anyNewDel && legacyRawSnap === null) {
+          setRes({ migrated: false, idbDeleted: idbIdx.deleted, rawSnap, dirtySnap, delTokSnap, legacyRawSnap });
+          return;
+        }
         const allReq = chatsStore.getAll();
         allReq.onsuccess = () => {
-          const idbIdx = normalizeIndexObject(idxReq.result);
           const idbById = new Map();
           for (const raw of (allReq.result || [])) {
             const n = normalizeChatObject(raw, raw && raw.id);
             if (n) idbById.set(n.id, n);
           }
-          const lsIdx = readChatIndex();
-          const mirrorDel = readTombstoneMirror();
           for (const src of [lsIdx.deleted, journal.deleted, mirrorDel]) {
             for (const [did, ts] of Object.entries(src)) {
               if (ts && !idbIdx.deleted[did]) idbIdx.deleted[did] = ts;
@@ -612,49 +711,13 @@ function ensureStoreReady(){
             }
           }
           idbIdx.order = idbIdx.order.filter(id => !idbIdx.deleted[id]);
-          const purgedLsIds = [];
 
-          if (!alreadyMigrated) {
-            const importedIds = new Set(idbById.keys());
-            const lsV2List = [];
-            try {
-              for (const id of lsIdx.order) {
-                if (idbIdx.deleted[id] || importedIds.has(id)) continue;
-                const c = readChatItem(id);
-                if (c) { importedIds.add(id); lsV2List.push(c); }
-              }
-              for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (!k || !k.startsWith(CHAT_PREFIX)) continue;
-                const id = k.slice(CHAT_PREFIX.length);
-                if (idbIdx.deleted[id] || importedIds.has(id)) continue;
-                const c = readChatItem(id);
-                if (c) { importedIds.add(id); lsV2List.push(c); }
-              }
-            } catch {}
-            for (const c of lsV2List) {
-              const rec = { id: c.id, title: c.title, messages: c.messages, rev: c.rev, updatedAt: c.updatedAt };
-              if (c.deletedMsgIds.length) rec.deletedMsgIds = c.deletedMsgIds;
-              chatsStore.put(rec);
-              idbById.set(c.id, c);
-              if (!idbIdx.order.includes(c.id)) idbIdx.order.push(c.id);
-              purgedLsIds.push(c.id);
-            }
-            if (localStorage.getItem(CHAT_MIGRATED_KEY) !== "1") {
-              for (const lc of readLegacyChatsArray()) {
-                if (idbIdx.deleted[lc.id] || importedIds.has(lc.id)) continue;
-                importedIds.add(lc.id);
-                chatsStore.put({ id: lc.id, title: lc.title, messages: lc.messages, rev: lc.rev, updatedAt: lc.updatedAt });
-                idbById.set(lc.id, lc);
-                if (!idbIdx.order.includes(lc.id)) idbIdx.order.push(lc.id);
-              }
-            }
-          }
-
-          // R5 P1-6: Reconcile any chats created or updated during localStorage fallback!
-          for (const cid of dirtyIds) {
-            if (idbIdx.deleted[cid]) { purgedLsIds.push(cid); continue; }
-            const fc = readChatItem(cid);
+          // Reconcile ALL residual localStorage v2/fallback `axd_chat_*` records (from initial migration,
+          // fallback journal, journal-quota-failed fallback, OR a no-`indexedDB` session)!
+          for (const [cid, rawStr] of rawSnap.entries()) {
+            if (idbIdx.deleted[cid]) continue;
+            let fc = null;
+            try { fc = normalizeChatObject(JSON.parse(rawStr), cid); } catch {}
             if (!fc) continue;
             const prev = idbById.get(cid);
             let outRec;
@@ -676,37 +739,91 @@ function ensureStoreReady(){
             }
             chatsStore.put(outRec);
             idbById.set(cid, normalizeChatObject(outRec, cid));
-            if (!idbIdx.order.includes(cid)) idbIdx.order.unshift(cid);
-            purgedLsIds.push(cid);
+            if (!idbIdx.order.includes(cid)) {
+              if (alreadyMigrated) idbIdx.order.unshift(cid);
+              else idbIdx.order.push(cid);
+            }
+          }
+
+          if (legacyRawSnap !== null) {
+            for (const lc of readLegacyChatsArray()) {
+              if (idbIdx.deleted[lc.id] || idbById.has(lc.id) || rawSnap.has(lc.id)) continue;
+              chatsStore.put({ id: lc.id, title: lc.title, messages: lc.messages, rev: lc.rev, updatedAt: lc.updatedAt });
+              idbById.set(lc.id, lc);
+              if (!idbIdx.order.includes(lc.id)) idbIdx.order.push(lc.id);
+            }
           }
 
           metaStore.put({ key: "index", order: idbIdx.order, deleted: idbIdx.deleted });
           metaStore.put({ key: "migrated_v2", value: true });
-          setRes({ migrated: true, idbDeleted: idbIdx.deleted, purgedLsIds });
+          setRes({ migrated: true, idbDeleted: idbIdx.deleted, rawSnap, dirtySnap, delTokSnap, legacyRawSnap });
         };
       };
     };
   })).then(res => {
     idbActive = true;
     legacyMigrationBlocked = false;
-    _storeInitPromise = null;
+    let needsAnotherPass = false;
     if (res) {
+      for (const did of Object.keys(res.idbDeleted || {})) _syncedIdbDeletedIds.add(did);
       if (res.idbDeleted) mergeTombstoneMirror(res.idbDeleted);
-      clearFallbackJournal();
-      if (res.migrated) {
-        try {
-          for (const pid of (res.purgedLsIds || [])) localStorage.removeItem(CHAT_PREFIX + pid);
-          for (const did of Object.keys(res.idbDeleted || {})) localStorage.removeItem(CHAT_PREFIX + did);
+      // R6 P1-1: Versioned pruning! ONLY remove localStorage payloads & journal entries matching
+      // the EXACT snapshot committed — preserve concurrent Tab B writes and immediately re-reconcile!
+      const prunedIds = new Set();
+      try {
+        for (const [cid, snapRaw] of (res.rawSnap || new Map()).entries()) {
+          const curRaw = localStorage.getItem(CHAT_PREFIX + cid);
+          if (curRaw === snapRaw || (res.idbDeleted && res.idbDeleted[cid])) {
+            localStorage.removeItem(CHAT_PREFIX + cid);
+            prunedIds.add(cid);
+          } else if (curRaw !== null) {
+            needsAnotherPass = true;
+          }
+        }
+        for (const did of Object.keys(res.idbDeleted || {})) {
+          localStorage.removeItem(CHAT_PREFIX + did);
+          prunedIds.add(did);
+        }
+        const curJ = readFallbackJournal();
+        for (const [cid, tok] of Object.entries(res.dirtySnap || {})) {
+          const curRaw = localStorage.getItem(CHAT_PREFIX + cid);
+          if (curJ.dirty[cid] === tok && curRaw === null) {
+            delete curJ.dirty[cid];
+          } else if (curJ.dirty[cid]) {
+            needsAnotherPass = true;
+          }
+        }
+        for (const [cid, tok] of Object.entries(res.delTokSnap || {})) {
+          if (curJ.deleted[cid] === tok) delete curJ.deleted[cid];
+          else if (curJ.deleted[cid]) needsAnotherPass = true;
+        }
+        if (Object.keys(curJ.dirty).length > 0 || Object.keys(curJ.deleted).length > 0) {
+          localStorage.setItem(FALLBACK_JOURNAL_KEY, JSON.stringify(curJ));
+          needsAnotherPass = true;
+        } else {
+          localStorage.removeItem(FALLBACK_JOURNAL_KEY);
+        }
+        if (res.migrated) {
           const lsIdx = readChatIndex();
-          lsIdx.order = lsIdx.order.filter(id => !(res.purgedLsIds || []).includes(id) && !(res.idbDeleted || {})[id]);
+          lsIdx.order = lsIdx.order.filter(id => !prunedIds.has(id) && !(res.idbDeleted || {})[id]);
           for (const [did, ts] of Object.entries(res.idbDeleted || {})) lsIdx.deleted[did] = ts;
           writeChatIndex(lsIdx);
-          localStorage.setItem(CHAT_MIGRATED_KEY, "1");
-          localStorage.removeItem("axd_chats");
-        } catch {}
-      }
+          if (res.legacyRawSnap !== null && localStorage.getItem("axd_chats") === res.legacyRawSnap) {
+            localStorage.setItem(CHAT_MIGRATED_KEY, "1");
+            localStorage.removeItem("axd_chats");
+          } else if (res.legacyRawSnap === null) {
+            localStorage.setItem(CHAT_MIGRATED_KEY, "1");
+          }
+        }
+      } catch {}
+      if (!needsAnotherPass && hasPendingLocalReconcile()) needsAnotherPass = true;
     }
-  }).catch(err => {
+    if (needsAnotherPass && passNum < 5) {
+      return runPass(passNum + 1);
+    }
+    _storeInitPromise = null;
+  });
+  _storeInitPromise = runPass(0).catch(err => {
     // R5 P1-5 & P1-6: Keep `idbActive = false` and clear `_storeInitPromise` / `_idbPromise` so reads
     // remain on existing v2 localStorage chats AND future syncs/saves automatically retry IDB recovery!
     idbActive = false;
@@ -971,6 +1088,8 @@ function commitMutationSuccess(chat, mut){
   chat.persisted = true;
   for (const tid of mut.effTouched) chat.unsavedMsgIds.delete(tid);
   for (const rid of mut.explicitRemovedIds) chat.unsavedDeletedMsgIds.delete(rid);
+  // P2 polish: Clear any previously-unsaved deleted message IDs that were just committed in `candidateDeletedList`!
+  for (const did of mut.candidateDeletedList) chat.unsavedDeletedMsgIds.delete(did);
   if (!legacyMigrationBlocked && !chats.some(c => hasUnsavedChanges(c))) {
     storageQuotaExceeded = false;
     const b = $("loadBanner");
@@ -1020,8 +1139,9 @@ function saveChat(chat, optsOrMove = false){
     localStorage.setItem(itemKey, JSON.stringify(mut.toStore));
     wroteItemKey = true;
     writeChatIndex(mut.nextIdx);
-    if (IDB_FACTORY && !idbActive) recordFallbackDirty(chat.id);
+    const fbWarn = (IDB_FACTORY && !idbActive && !recordFallbackDirty(chat.id));
     commitMutationSuccess(chat, mut);
+    if (fbWarn) showStorageFullBanner();
     return { ok: true };
   } catch {
     if (wroteItemKey) {
@@ -1082,28 +1202,23 @@ function saveChatLocked(chat, optsOrMove = false){
 function deleteChatFromStorage(chatId){
   _locallyDeletedChatIds.add(chatId);
   const delTs = Date.now();
-  const fallbackDelete = () => {
-    try {
-      localStorage.removeItem(CHAT_PREFIX + chatId);
-      const idx = readChatIndex();
-      for (const lid of _locallyDeletedChatIds) {
-        idx.order = idx.order.filter(x => x !== lid);
-        if (!idx.deleted[lid]) idx.deleted[lid] = delTs;
-      }
-      idx.order = idx.order.filter(x => x !== chatId);
-      idx.deleted[chatId] = delTs;
-      writeChatIndex(idx);
-      if (IDB_FACTORY) recordFallbackDeleted(chatId, delTs);
-      notifyStorageSync(chatId);
-    } catch {
-      if (IDB_FACTORY) recordFallbackDeleted(chatId, delTs);
+  const runFallbackDelete = () => {
+    const durable = persistLocalTombstone(chatId, delTs);
+    if (!durable) {
+      _locallyDeletedChatIds.delete(chatId);
       showStorageFullBanner();
+      return false;
     }
+    if (IDB_FACTORY) {
+      const j = readFallbackJournal();
+      if (!j.deleted[chatId]) showStorageFullBanner();
+    }
+    notifyStorageSync(chatId);
+    return true;
   };
   return ensureStoreReady().then(() => withOriginLock(() => {
     if (!idbActive) {
-      fallbackDelete();
-      return;
+      return runFallbackDelete();
     }
     return runIdbTx("readwrite", (_tx, chatsStore, metaStore) => {
       const idxReq = metaStore.get("index");
@@ -1120,8 +1235,8 @@ function deleteChatFromStorage(chatId){
         chatsStore.delete(chatId);
       };
     }).then(() => {
-      // R5 P1-6: Mirror deletion tombstone & purge any stale localStorage payload so IDB-deleted
-      // chats can NEVER reappear if IDB later fails and falls back to localStorage!
+      _syncedIdbDeletedIds.add(chatId);
+      // Mirror deletion tombstone & purge any stale localStorage payload (no journal dirty entry needed since IDB succeeded!)
       mergeTombstoneMirror({ [chatId]: delTs });
       try {
         localStorage.removeItem(CHAT_PREFIX + chatId);
@@ -1131,17 +1246,48 @@ function deleteChatFromStorage(chatId){
         writeChatIndex(lsIdx);
       } catch {}
       notifyStorageSync(chatId);
+      return true;
     }).catch(err => {
-      if (isQuotaError(err)) {
-        showStorageFullBanner();
-        return;
-      }
+      // R6 P1-6: If IDB delete fails (even on `QuotaExceededError`!), persist a durable fallback
+      // tombstone in localStorage AND schedule IDB reconciliation retry so delayed responses CANNOT resurrect it!
+      // If BOTH IDB and localStorage fail, return `false` so UI restores/keeps the chat!
+      const qErr = isQuotaError(err);
       idbActive = false;
-      _idbPromise = null;
+      if (!qErr) _idbPromise = null;
       _storeInitPromise = null;
-      fallbackDelete();
+      const durable = persistLocalTombstone(chatId, delTs);
+      if (qErr || !durable) showStorageFullBanner();
+      if (!durable) {
+        _locallyDeletedChatIds.delete(chatId);
+        return false;
+      }
+      notifyStorageSync(chatId);
+      return true;
     });
   }));
+}
+async function deleteChat(chatId){
+  const ok = await deleteChatFromStorage(chatId);
+  if (!ok) {
+    renderSidebar();
+    renderChat();
+    return false;
+  }
+  const deletingEdited = editingState && editingState.chatId === chatId;
+  chatDrafts.delete(chatId);
+  chats = chats.filter(x => x.id !== chatId);
+  if (!chats.length) {
+    const fresh = makeEmptyChat();
+    chats.push(fresh);
+  }
+  if (activeChatId === chatId) {
+    activeChatId = chats[0].id;
+    restoreChatDraft(activeChatId);
+  }
+  if (deletingEdited) clearEditMode(true);
+  renderSidebar();
+  renderChat();
+  return true;
 }
 function applyRemoteSnapshotToUi(idx, remoteList){
   const remoteMap = new Map(remoteList.map(c => [c.id, c]));
@@ -1199,14 +1345,21 @@ function applyRemoteSnapshotToUi(idx, remoteList){
       added.add(id);
     }
   }
+  const prevActiveId = activeChatId;
   if (!merged.length) merged.push(makeEmptyChat());
   chats = merged;
+  let activeChanged = false;
   if (!chats.some(c => c.id === activeChatId)) {
     if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
     activeChatId = chats[0].id;
+    activeChanged = (activeChatId !== prevActiveId);
+    restoreChatDraft(activeChatId);
   }
   renderSidebar();
-  if (!abortCtrl && !turnBusy) renderChat();
+  // R6 P1-2: ONLY suppress `renderChat()` when viewing the actively streaming chat!
+  // If viewing another chat (or `activeChatId` switched on remote deletion), render immediately!
+  const viewingStreamingChat = Boolean((abortCtrl || turnBusy) && activeChatId === activeTurnChatId);
+  if (activeChanged || !viewingStreamingChat) renderChat();
 }
 function syncChatsFromStorage(){
   if (!IDB_FACTORY) {
@@ -1265,7 +1418,7 @@ function applyI18n(){
 
 function applyTheme(){
   document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("axd_theme", theme);
+  try { localStorage.setItem("axd_theme", theme); } catch {}
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
 }
 )HTML";
@@ -1379,22 +1532,11 @@ function wireCopyButtons(container, blocks){
     del.innerHTML = "&times;";
     del.onclick = e => {
       e.stopPropagation();
-      const deletingEdited = editingState && editingState.chatId === c.id;
-      deleteChatFromStorage(c.id);
-      chats = chats.filter(x => x.id !== c.id);
-      if (!chats.length) {
-        const fresh = makeEmptyChat();
-        chats.push(fresh);
-      }
-      if (activeChatId === c.id) activeChatId = chats[0].id;
-      if (deletingEdited) clearEditMode(true);
-      renderSidebar(); renderChat();
+      deleteChat(c.id);
     };
     item.onclick = () => {
-      if (activeChatId !== c.id) clearEditMode(true);
-      activeChatId = c.id;
+      switchActiveChat(c.id);
       $("sidebar").classList.remove("open");
-      renderSidebar(); renderChat();
     };
     item.appendChild(title);
     item.appendChild(del);
@@ -1940,31 +2082,28 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
     abortCtrl = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    // R5 P1-3: Distinguish final answer (`text` or `tool_calls`) from reasoning-only output;
-    // NEVER delete good answer `A0` on reasoning-only `finish_reason === "length"` / `"error"` / `"content_filter"`!
+    // R5 P1-3 + R6 P1-4: On Regenerate, unconditionally require a non-empty final answer (`text` or `tool_calls`)
+    // AND forbid `error`/`content_filter`! Reasoning-only `stop`/`length` and filtered partial answers NEVER delete `A0`.
     const hasFinalAnswer = Boolean(
       (aMsg.text && aMsg.text.trim().length > 0) ||
       (aMsg.tool_calls && aMsg.tool_calls.length > 0));
-    const hasReasoningOnly = !hasFinalAnswer && Boolean(aMsg.reasoning && aMsg.reasoning.trim().length > 0);
-    const badReasoningOnlyReason = (finishReason === "length" || finishReason === "error" || finishReason === "content_filter");
     if (replaceAsstMsgId) {
       const canCommitRegen = !turnFailed && !aborted && sawDone && sawFinishReason &&
-          (hasFinalAnswer || (hasReasoningOnly && !badReasoningOnlyReason));
+          finishReason !== "error" && finishReason !== "content_filter" && hasFinalAnswer;
       if (!canCommitRegen) {
         const curIdx = c.messages.findIndex(m => m && m.id === aMsg.id);
         if (curIdx >= 0) {
           if (oldAsstBackup) c.messages.splice(curIdx, 1, oldAsstBackup);
           else c.messages.splice(curIdx, 1);
         }
-        if (hasReasoningOnly && badReasoningOnlyReason) {
-          showTransientNotice("Regenerate stopped (" + finishReason + ") during reasoning; previous answer kept.");
+        if (!aborted) {
+          showTransientNotice("Regenerate incomplete (" + (finishReason || "no answer") + "); previous answer kept.");
         }
         turnBusy = false;
         activeTurnChatId = null;
         renderSidebar();
-        if (activeChatId === c.id) renderChat();
+        if (activeChatId === c.id) { renderChat(); promptEl.focus(); }
         pollStatus();
-        promptEl.focus();
         return;
       }
       // R5 P1-4: Assistant saves NEVER pass `allowCreate: true` — tombstoned chats MUST stay deleted!
@@ -2000,16 +2139,18 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
       }
     }
     pollStatus();
-    promptEl.focus();
+    if (activeChatId === c.id) promptEl.focus();
   }
 }
 )HTML";
 
     static constexpr std::string_view kPart4b = R"HTML(async function createNewChat(){
-  clearEditMode(true);
+  if (activeChatId) saveChatDraft(activeChatId);
+  clearEditMode(false);
   const nc = makeEmptyChat();
   chats.unshift(nc);
   activeChatId = nc.id;
+  restoreChatDraft(nc.id);
   renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
   const p = saveChatLocked(nc, { moveToFront: true, allowCreate: true }).finally(() => {
@@ -2044,7 +2185,8 @@ async function regenerateMessage(chatId, asstMsgId){
 async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   if (turnBusy) return;
-  const text = promptEl.value.trim();
+  const rawPromptText = promptEl.value || "";
+  const text = rawPromptText.trim();
   if (!text && !pendingImages.length) return;
   const c = activeChat();
   if (!c) return;
@@ -2057,9 +2199,16 @@ async function sendOrStop(){
   const prevTitle = c.title;
   const draftImgs = pendingImages.slice();
   const uMsg = { id: newMsgId(), role: "user", text, images: draftImgs };
-  // R4 P1-1: Pin sending state + target chat BEFORE the very first `await`!
+  // R4 P1-1 + R6 P1-3: Pin turn AND take synchronous ownership of Chat A's draft BEFORE the first `await`!
+  // Clearing Chat A's composer now ensures switching to Chat B during lock wait NEVER wipes Chat B's draft/images!
   turnBusy = true;
   activeTurnChatId = targetChatId;
+  chatDrafts.delete(targetChatId);
+  promptEl.value = "";
+  promptEl.style.height = "auto";
+  pendingImages = [];
+  renderImageStrip();
+  if (wasEdit) clearEditMode(false);
   try {
     if (!c.title) c.title = (text || "Image chat").slice(0, 34);
     if (!wasEdit) c.messages.push(uMsg);
@@ -2080,18 +2229,16 @@ async function sendOrStop(){
     if (!saveRes.ok && (saveRes.reason === "deleted" || saveRes.reason === "edit_missing")) {
       if (!wasEdit) c.messages = c.messages.filter(m => m && m.id !== uMsg.id);
       c.title = prevTitle;
-      if (wasEdit) clearEditMode(true);
+      if (saveRes.reason === "edit_missing" && activeChatId === targetChatId && !promptEl.value && !pendingImages.length) {
+        promptEl.value = rawPromptText;
+        pendingImages = draftImgs.slice();
+        renderImageStrip();
+      }
       turnBusy = false;
       activeTurnChatId = null;
       await syncChatsFromStorage();
       return;
     }
-    if (wasEdit) clearEditMode(false);
-    // On both success AND 'quota', preserve the in-memory chat + user message/images and run the API turn!
-    promptEl.value = "";
-    promptEl.style.height = "auto";
-    pendingImages = [];
-    renderImageStrip();
     renderSidebar();
     if (activeChatId === targetChatId) renderChat();
     await runAssistantTurn(targetChatId, uMsg.id);
@@ -2146,7 +2293,7 @@ $("exportJsonBtn").onclick = () => {
   a.download = (c.title || "chat").replace(/[^\w.-]+/g, "_") + ".json";
   a.click();
 };
-$("langBtn").onclick = () => { lang = lang === "ko" ? "en" : "ko"; localStorage.setItem("axd_lang", lang); applyI18n(); renderSidebar(); };
+$("langBtn").onclick = () => { lang = lang === "ko" ? "en" : "ko"; try { localStorage.setItem("axd_lang", lang); } catch {} applyI18n(); renderSidebar(); };
 $("themeBtn").onclick = () => { theme = theme === "dark" ? "light" : "dark"; applyTheme(); };
 $("settingsBtn").onclick = () => $("settingsPane").classList.toggle("open");
 $("closeSettingsBtn").onclick = () => $("settingsPane").classList.remove("open");

@@ -5795,6 +5795,11 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("hasFinalAnswer") != std::string::npos &&
                        html.find("FALLBACK_JOURNAL_KEY") != std::string::npos &&
                        html.find("TOMBSTONE_MIRROR_KEY") != std::string::npos &&
+                       html.find("hasPendingLocalReconcile") != std::string::npos &&
+                       html.find("persistLocalTombstone") != std::string::npos &&
+                       html.find("switchActiveChat") != std::string::npos &&
+                       html.find("chatDrafts") != std::string::npos &&
+                       html.find("viewingStreamingChat") != std::string::npos &&
                        html.find("storageQuotaExceeded") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
