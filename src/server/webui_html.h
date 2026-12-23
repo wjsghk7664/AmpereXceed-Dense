@@ -366,54 +366,56 @@ function recordPendingImgGc(refs){
     if (changed) writePendingImgGcMap(map);
   } catch {}
 }
-function reclaimUnreferencedImageBlobs(protectedKeys, sameChatReclaimPool = null, evictedOut = null, supersededKeySet = null){
+function reclaimUnreferencedImageBlobs(protectedKeys){
   const prot = protectedKeys instanceof Set ? protectedKeys : new Set(Array.isArray(protectedKeys) ? protectedKeys : []);
+  const exclusiveLock = hasExclusiveWebLock();
   let reclaimed = 0;
   try {
-    const liveRefs = collectCommittedLocalImgRefs();
+    // R13 P1-1 + P1-2: Build candidate list FIRST (in lockless mode ONLY keys explicitly registered in
+    // `PENDING_IMG_GC_KEY` plus legacy pre-R9 unscoped global hash keys lacking `__` — NEVER arbitrary
+    // modern chat-scoped `axd_img_<cid>__*` keys another tab may be writing, and NEVER pre-deleting
+    // currently committed same-chat blobs!). Then check `collectCommittedLocalImgRefs()` AFTER candidate
+    // enumeration right before each `removeItem(k)`!
     const pendingMap = readPendingImgGcMap();
     let pendingChanged = false;
-    const sweepOrder = [];
+    const candidates = [];
     const seen = new Set();
     for (const k of Object.keys(pendingMap)) {
-      if (!seen.has(k)) { seen.add(k); sweepOrder.push(k); }
+      if (isImageBlobKey(k) && !seen.has(k)) { seen.add(k); candidates.push(k); }
     }
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && isImageBlobKey(k) && !seen.has(k)) { seen.add(k); sweepOrder.push(k); }
+      if (!k || !isImageBlobKey(k) || seen.has(k)) continue;
+      if (exclusiveLock || k.indexOf("__") === -1) {
+        seen.add(k);
+        candidates.push(k);
+      }
     }
-    for (const k of sweepOrder) {
-      if (prot.has(k) || liveRefs.has(k)) continue;
+    for (const k of candidates) {
+      if (prot.has(k)) continue;
+      const liveNow = collectCommittedLocalImgRefs();
+      if (liveNow.has(k)) {
+        if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
+        continue;
+      }
       if (localStorage.getItem(k) !== null) {
         localStorage.removeItem(k);
         reclaimed++;
+        if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
+        break;
       }
       if (pendingMap[k]) { delete pendingMap[k]; pendingChanged = true; }
     }
     if (pendingChanged) writePendingImgGcMap(pendingMap);
-    if (reclaimed === 0 && Array.isArray(sameChatReclaimPool) && sameChatReclaimPool.length > 0) {
-      const otherLive = collectCommittedLocalImgRefs(supersededKeySet);
-      while (sameChatReclaimPool.length > 0) {
-        const k = sameChatReclaimPool.shift();
-        if (!k || prot.has(k) || otherLive.has(k)) continue;
-        const val = localStorage.getItem(k);
-        if (val !== null) {
-          if (Array.isArray(evictedOut)) evictedOut.push({ key: k, val });
-          localStorage.removeItem(k);
-          reclaimed++;
-          break;
-        }
-      }
-    }
   } catch {}
   return reclaimed;
 }
-function setBlobWithQuotaReclaim(key, val, protectedKeys, sameChatReclaimPool, evictedOut, supersededKeySet = null){
+function setBlobWithQuotaReclaim(key, val, protectedKeys){
   try {
     localStorage.setItem(key, val);
     return;
   } catch (e) {
-    while (reclaimUnreferencedImageBlobs(protectedKeys, sameChatReclaimPool, evictedOut, supersededKeySet) > 0) {
+    while (reclaimUnreferencedImageBlobs(protectedKeys) > 0) {
       try {
         localStorage.setItem(key, val);
         return;
@@ -446,16 +448,16 @@ function findExistingChatImageKey(cid, img, extraCandidateRefs, committedRefs){
 }
 )HTML";
 
-    static constexpr std::string_view kPart2_img_ext = R"HTML(function externalizeChatImages(toStore, newlyWrittenImgKeys, existingChatImgRefs, reclaimCtx = null){
+    static constexpr std::string_view kPart2_img_ext = R"HTML(function externalizeChatImages(toStore, newlyWrittenImgKeys, existingChatImgRefs){
   const tracked = Array.isArray(newlyWrittenImgKeys) ? newlyWrittenImgKeys : [];
   const usedImgMap = new Map();
+  // R13 P1-3: Per-call dedup map so identical multi-MiB attachments within ONE save reuse a single
+  // blob copy without exposing uncommitted blobs to OTHER tabs (preserving R12 P1-5 100%)!
+  const inCallContentToKey = new Map();
   const cid = String(toStore && toStore.id ? toStore.id : "chat");
   const exclusiveLock = hasExclusiveWebLock();
   const committedRefs = collectCommittedLocalImgRefs();
   const protectedKeys = new Set(tracked);
-  const sameChatPool = reclaimCtx && Array.isArray(reclaimCtx.sameChatReclaimPool) ? reclaimCtx.sameChatReclaimPool : null;
-  const evictedOut = reclaimCtx && Array.isArray(reclaimCtx.evictedOut) ? reclaimCtx.evictedOut : null;
-  const supersededKeySet = reclaimCtx && reclaimCtx.supersededKeySet instanceof Set ? reclaimCtx.supersededKeySet : null;
   let changed = false;
   const outMsgs = toStore.messages.map(m => {
     if (!m || typeof m !== "object") return m;
@@ -466,6 +468,13 @@ function findExistingChatImageKey(cid, img, extraCandidateRefs, committedRefs){
     let msgChanged = hasInternalFlags;
     const extHydrated = (hasImgs ? m.images : []).map(img => {
       if (typeof img === "string" && img.length >= 256) {
+        if (inCallContentToKey.has(img)) {
+          const inCallKey = inCallContentToKey.get(img);
+          usedImgMap.set(inCallKey, img);
+          protectedKeys.add(inCallKey);
+          msgChanged = true;
+          return { __imgRef: inCallKey };
+        }
         const chatScopePrefix = FB_IMG_PREFIX + cid + "__";
         const preferredKey = chatScopePrefix + hashString64(img);
         const existingKey = findExistingChatImageKey(cid, img, existingChatImgRefs, committedRefs);
@@ -507,18 +516,19 @@ function findExistingChatImageKey(cid, img, extraCandidateRefs, committedRefs){
               : (preferredKey + "__g" + (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 6));
           const cur = localStorage.getItem(imgKey);
           if (cur === null) {
-            setBlobWithQuotaReclaim(imgKey, img, protectedKeys, sameChatPool, evictedOut, supersededKeySet);
+            setBlobWithQuotaReclaim(imgKey, img, protectedKeys);
             tracked.push(imgKey);
             protectedKeys.add(imgKey);
           } else if (cur === img && committedRefs.has(imgKey)) {
             protectedKeys.add(imgKey);
           } else {
             imgKey = preferredKey + "__g" + (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 6);
-            setBlobWithQuotaReclaim(imgKey, img, protectedKeys, sameChatPool, evictedOut, supersededKeySet);
+            setBlobWithQuotaReclaim(imgKey, img, protectedKeys);
             tracked.push(imgKey);
             protectedKeys.add(imgKey);
           }
         }
+        inCallContentToKey.set(img, imgKey);
         usedImgMap.set(imgKey, img);
         protectedKeys.add(imgKey);
         msgChanged = true;
@@ -807,7 +817,7 @@ function mergeStoredVersions(records, id, baseRecord = null){
       id: acc.id || id,
       title: nxt.title || acc.title || "",
       messages: mergedMsgs,
-      deletedMsgIds: Array.from(delUnion).slice(-512),
+      deletedMsgIds: Array.from(delUnion),
       rev: Math.max(acc.rev || 0, nxt.rev || 0),
       baseRev: Math.max(acc.rev || 0, nxt.rev || 0),
       updatedAt: Math.max(acc.updatedAt || 0, nxt.updatedAt || 0),
@@ -1417,6 +1427,7 @@ function ensureStoreReady(){
 
             const deferredHydrationIds = new Set();
             const committedById = new Map();
+            const committedFullDelById = new Map();
             for (const [cid, recs] of grouped.entries()) {
               // R10 P1-1: Pass existing IDB record `prev` FIRST as base into `mergeStoredVersions()`
               // so incremental delta replies whose parent is already in IDB are NEVER orphaned!
@@ -1436,6 +1447,8 @@ function ensureStoreReady(){
                 rev: prev ? (Math.max(prev.rev || 0, fc.rev || 0) + 1) : fc.rev,
                 updatedAt: prev ? Math.max(prev.updatedAt || 0, fc.updatedAt || 0, Date.now()) : fc.updatedAt
               };
+              // R13 P1-6: Record FULL untruncated deleted set for `allMsgsCommitted()` before compacting!
+              committedFullDelById.set(cid, new Set(fc.deletedMsgIds || []));
               if (fc.deletedMsgIds.length) outRec.deletedMsgIds = fc.deletedMsgIds.slice(-512);
               chatsStore.put(outRec);
               const normOut = normalizeChatObject(outRec, cid);
@@ -1461,7 +1474,7 @@ function ensureStoreReady(){
             metaStore.put({ key: "migrated_v2", value: true });
             setRes({
               migrated: true, idbDeleted: idbIdx.deleted, snap: txSnap,
-              deferredHydrationIds, committedById, parsedByFbKey, parsedByRawCid
+              deferredHydrationIds, committedById, committedFullDelById, parsedByFbKey, parsedByRawCid
             });
           };
         };
@@ -1476,6 +1489,7 @@ function ensureStoreReady(){
       const txSnap = res.snap;
       const deferredHydr = res.deferredHydrationIds || new Set();
       const committedById = res.committedById || new Map();
+      const committedFullDelById = res.committedFullDelById || new Map();
       const parsedByFbKey = res.parsedByFbKey || new Map();
       const parsedByRawCid = res.parsedByRawCid || new Map();
       const allMsgsCommitted = (cid, parsedRec) => {
@@ -1485,7 +1499,7 @@ function ensureStoreReady(){
         const comm = committedById.get(cid);
         if (!comm || comm._hydrationFailed || comm.messages.some(m => msgImagesMissing(m))) return false;
         const commById = new Map(comm.messages.filter(m => m && m.id).map(m => [m.id, m]));
-        const commDel = new Set(comm.deletedMsgIds || []);
+        const commDel = committedFullDelById.get(cid) || new Set(comm.deletedMsgIds || []);
         for (const m of parsedRec.messages) {
           if (!m || !m.id) continue;
           if (commDel.has(m.id)) continue;
@@ -1971,6 +1985,34 @@ function computeChatMutation(existing, idx, chat, opts){
         }
       }
     }
+    const latestTarget = baseMsgs[editIdx];
+    let editedMsg = opts.newUserMsg ? Object.assign({}, opts.newUserMsg) : null;
+    // R13 P1-5: If edit started while target message had missing images and images recovered concurrently:
+    // - text-only edit (`!editUserModifiedImages`) automatically adopts recovered complete images `[X, Y]`
+    //   (or preserves unresolved `_missingImgRefs` if still pending);
+    // - explicit image edit (`editUserModifiedImages`) aborts cleanly preserving draft on conflict!
+    if (editedMsg && opts.editHadMissingImagesAtStart && latestTarget) {
+      const startImgLen = (typeof opts.editStartImageCount === "number")
+          ? opts.editStartImageCount
+          : (Array.isArray(editedMsg.images) ? editedMsg.images.length : 0);
+      const latestImgLen = Array.isArray(latestTarget.images) ? latestTarget.images.length : 0;
+      const latestComplete = !msgImagesMissing(latestTarget);
+      const recoveredSinceStart = (latestImgLen > startImgLen) || (latestComplete && latestImgLen > 0);
+      if (recoveredSinceStart) {
+        if (opts.editUserModifiedImages) {
+          return { abort: "edit_images_recovered_conflict" };
+        }
+        editedMsg.images = latestTarget.images.slice();
+        delete editedMsg._missingImages;
+        delete editedMsg._hydrationFailed;
+        delete editedMsg._missingImgRefs;
+      } else if (!opts.editUserModifiedImages && msgImagesMissing(latestTarget) &&
+                 Array.isArray(latestTarget._missingImgRefs) && latestTarget._missingImgRefs.length) {
+        editedMsg._missingImages = latestTarget._missingImages;
+        editedMsg._hydrationFailed = Boolean(latestTarget._hydrationFailed);
+        editedMsg._missingImgRefs = latestTarget._missingImgRefs.map(x => (x && typeof x === "object") ? Object.assign({}, x) : x);
+      }
+    }
     for (let k = editIdx; k < baseMsgs.length; k++) {
       if (baseMsgs[k] && baseMsgs[k].id) {
         delSet.add(baseMsgs[k].id);
@@ -1978,7 +2020,7 @@ function computeChatMutation(existing, idx, chat, opts){
       }
     }
     candidateMsgs = baseMsgs.slice(0, editIdx);
-    if (opts.newUserMsg) candidateMsgs.push(Object.assign({}, opts.newUserMsg));
+    if (editedMsg) candidateMsgs.push(editedMsg);
   } else if (typeof opts.replaceAsstMsgId === "string" && opts.replaceAsstMsgId) {
     // R4 P1-2 + CX R4 P0-1: Replace ONLY explicit `replaceAsstMsgId`, NEVER bulk-tombstoning concurrent
     // messages from other tabs (`Q1` survives as `[Q0, A0b, Q1]`), and verify BOTH `parentUserMsgId`
@@ -2050,8 +2092,12 @@ function computeChatMutation(existing, idx, chat, opts){
     return { abort: "merge_dropped", missingIds: missingTargetIds };
   }
 
+  const fullDeletedSet = new Set(delSet);
   let candidateDeletedList = Array.from(delSet);
-  if (candidateDeletedList.length > 512) {
+  // R13 P1-6: Keep full untruncated `fullDeletedSet` for superseded local key verification & deferred
+  // IDB reconciliation so 257+/300+ turn edits NEVER resurrect deleted messages; compact stored metadata
+  // to 512 entries when no unmerged base needs older tombstones!
+  if (candidateDeletedList.length > 512 && !opts.preserveFullDeletedIds) {
     candidateDeletedList = candidateDeletedList.slice(candidateDeletedList.length - 512);
   }
   const candidateRev = Math.max(chat.rev || 0, existing ? (existing.rev || 0) : 0) + 1;
@@ -2066,7 +2112,7 @@ function computeChatMutation(existing, idx, chat, opts){
     nextIdx.order.unshift(chat.id);
   }
   return {
-    toStore, nextIdx, candidateMsgs, candidateTitle, candidateDeletedList,
+    toStore, nextIdx, candidateMsgs, candidateTitle, candidateDeletedList, fullDeletedSet,
     candidateRev, candidateUpdatedAt, effTouched, explicitRemovedIds, seenLocalIds
   };
 }
@@ -2140,13 +2186,12 @@ function saveChat(chat, optsOrMove = false){
   let mut = null;
   let supersededKeys = [];
   let newlyWrittenImgKeys = [];
-  let evictedSameChatBlobs = [];
   const idbBase = opts.idbBaseRecord || null;
-  const allLocalMsgsPreserved = (parsedRec, storedRec) => {
+  const allLocalMsgsPreserved = (parsedRec, storedRec, fullDelSet) => {
     if (!parsedRec || !Array.isArray(parsedRec.messages)) return true;
     if (!storedRec || !Array.isArray(storedRec.messages)) return false;
     const byId = new Map(storedRec.messages.filter(m => m && m.id).map(m => [m.id, m]));
-    const delSet = new Set(storedRec.deletedMsgIds || []);
+    const delSet = fullDelSet instanceof Set ? fullDelSet : new Set(storedRec.deletedMsgIds || []);
     for (const m of parsedRec.messages) {
       if (!m || !m.id) continue;
       if (delSet.has(m.id)) continue;
@@ -2165,7 +2210,8 @@ function saveChat(chat, optsOrMove = false){
     const readRes = readChatItemWithKeys(chat.id, idbBase);
     existing = readRes.chat;
     supersededKeys = readRes.keys;
-    mut = computeChatMutation(existing, idx, chat, opts);
+    const mutOpts = idbBase ? Object.assign({}, opts, { preserveFullDeletedIds: true }) : opts;
+    mut = computeChatMutation(existing, idx, chat, mutOpts);
     if (mut.abort) {
       if (mut.abort === "merge_dropped" && Array.isArray(mut.missingIds)) {
         ensureChatTracking(chat);
@@ -2175,40 +2221,17 @@ function saveChat(chat, optsOrMove = false){
       return { ok: false, reason: mut.abort };
     }
     const existingChatImgRefs = new Set();
-    const supersededKeySet = new Set();
-    for (const sk of supersededKeys) {
-      supersededKeySet.add(sk.key);
-      extractImgRefsFromRaw(sk.raw, existingChatImgRefs);
-    }
-    // R12 P1-6: Collect blobs referenced ONLY by superseded records of THIS chat (not by any other chat
-    // and not needed by `mut.toStore`) so 1-step 3 MiB -> 3 MiB edit replacement fits under 5 MiB quota
-    // with atomic restore on failure!
-    const otherChatRefs = collectCommittedLocalImgRefs(supersededKeySet);
-    const neededImgs = new Set();
-    for (const m of (mut.toStore.messages || [])) {
-      if (!m || !Array.isArray(m.images)) continue;
-      for (const u of m.images) if (typeof u === "string" && u.length >= 256) neededImgs.add(u);
-    }
-    const sameChatReclaimPool = [];
-    for (const ref of existingChatImgRefs) {
-      if (otherChatRefs.has(ref)) continue;
-      try {
-        const v = localStorage.getItem(ref);
-        if (v !== null && !neededImgs.has(v)) sameChatReclaimPool.push(ref);
-      } catch {}
-    }
-    const ext = externalizeChatImages(mut.toStore, newlyWrittenImgKeys, existingChatImgRefs, {
-      sameChatReclaimPool,
-      evictedOut: evictedSameChatBlobs,
-      supersededKeySet
-    });
+    for (const sk of supersededKeys) extractImgRefsFromRaw(sk.raw, existingChatImgRefs);
+    // R13 P1-2: Never destructively pre-delete previously committed same-chat blobs before the
+    // replacement commits; reclaim ONLY unreferenced 0-ref candidates via `setBlobWithQuotaReclaim`!
+    const ext = externalizeChatImages(mut.toStore, newlyWrittenImgKeys, existingChatImgRefs);
     itemKey = FB_CHAT_PREFIX + chat.id + "__" + mut.candidateRev + "_" + Date.now() + "_" +
               (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 8);
-    setBlobWithQuotaReclaim(itemKey, JSON.stringify(ext.record), ext.protectedKeys, sameChatReclaimPool, evictedSameChatBlobs, supersededKeySet);
+    setBlobWithQuotaReclaim(itemKey, JSON.stringify(ext.record), ext.protectedKeys);
     wroteItemKey = true;
     for (const [imgKey, imgData] of ext.usedImgMap.entries()) {
       if (localStorage.getItem(imgKey) === null) {
-        setBlobWithQuotaReclaim(imgKey, imgData, ext.protectedKeys, sameChatReclaimPool, evictedSameChatBlobs, supersededKeySet);
+        setBlobWithQuotaReclaim(imgKey, imgData, ext.protectedKeys);
       }
     }
     try {
@@ -2222,7 +2245,8 @@ function saveChat(chat, optsOrMove = false){
     for (const sk of supersededKeys) {
       if (sk.key !== itemKey) {
         try {
-          if (!allLocalMsgsPreserved(sk.parsed, mut.toStore)) continue;
+          // R13 P1-6: Pass untruncated `mut.fullDeletedSet` so superseded 257+/300+ turn keys are cleaned!
+          if (!allLocalMsgsPreserved(sk.parsed, mut.toStore, mut.fullDeletedSet)) continue;
           if (localStorage.getItem(sk.key) === sk.raw) {
             extractImgRefsFromRaw(sk.raw, staleRefs);
             localStorage.removeItem(sk.key);
@@ -2248,11 +2272,6 @@ function saveChat(chat, optsOrMove = false){
       } else {
         recordPendingImgGc(new Set(newlyWrittenImgKeys));
       }
-    }
-    for (const ev of evictedSameChatBlobs) {
-      try {
-        if (localStorage.getItem(ev.key) === null) localStorage.setItem(ev.key, ev.val);
-      } catch {}
     }
     // R9 P1-4: Lightweight immutable delta fallback when an existing localStorage base record already
     // holds older heavy inline-image messages (preserving base untouched while persisting new turns!).
@@ -2291,7 +2310,11 @@ function saveChat(chat, optsOrMove = false){
           updatedAt: mut.toStore.updatedAt,
           _isDelta: true
         };
-        if (mut.toStore.deletedMsgIds) deltaStore.deletedMsgIds = mut.toStore.deletedMsgIds;
+        if (mut.fullDeletedSet && mut.fullDeletedSet.size > 0) {
+          deltaStore.deletedMsgIds = Array.from(mut.fullDeletedSet);
+        } else if (mut.toStore.deletedMsgIds) {
+          deltaStore.deletedMsgIds = mut.toStore.deletedMsgIds;
+        }
         const dExt = externalizeChatImages(deltaStore, deltaImgKeys, existRefs);
         deltaKey = FB_CHAT_PREFIX + chat.id + "__" + mut.candidateRev + "_" + Date.now() + "_" +
                    (++_fbSeq) + "_" + Math.random().toString(36).slice(2, 8);
@@ -2338,18 +2361,27 @@ function saveChat(chat, optsOrMove = false){
       let idbBase = null;
       let idbDeletedMap = null;
       if (idbActive) {
-        try {
-          const ro = await runIdbTx("readonly", (_tx, chatsStore, metaStore, setRes) => {
-            const idxReq = metaStore.get("index");
-            idxReq.onsuccess = () => {
-              const idbIdx = normalizeIndexObject(idxReq.result);
-              if (idbIdx.deleted[chat.id]) { setRes({ idbBase: null, idbDeletedMap: idbIdx.deleted }); return; }
-              const cReq = chatsStore.get(chat.id);
-              cReq.onsuccess = () => setRes({ idbBase: normalizeChatObject(cReq.result, chat.id), idbDeletedMap: idbIdx.deleted });
-            };
-          });
-          if (ro) { idbBase = ro.idbBase; idbDeletedMap = ro.idbDeletedMap; }
-        } catch {}
+        // R13 P1-4: Retry once on transient IDB read failure; if read still fails, ABORT cleanly
+        // (never proceeding with `idbBase = null` which would omit or resurrect IDB-only turns)!
+        let idbReadOk = false;
+        for (let attempt = 0; attempt < 2 && !idbReadOk; attempt++) {
+          try {
+            const ro = await runIdbTx("readonly", (_tx, chatsStore, metaStore, setRes) => {
+              const idxReq = metaStore.get("index");
+              idxReq.onsuccess = () => {
+                const idbIdx = normalizeIndexObject(idxReq.result);
+                if (idbIdx.deleted[chat.id]) { setRes({ idbBase: null, idbDeletedMap: idbIdx.deleted }); return; }
+                const cReq = chatsStore.get(chat.id);
+                cReq.onsuccess = () => setRes({ idbBase: normalizeChatObject(cReq.result, chat.id), idbDeletedMap: idbIdx.deleted });
+              };
+            });
+            if (ro) { idbBase = ro.idbBase; idbDeletedMap = ro.idbDeletedMap; }
+            idbReadOk = true;
+          } catch {}
+        }
+        if (!idbReadOk) {
+          return { ok: false, reason: "idb_read_error" };
+        }
       }
       const fbRes = saveChat(chat, Object.assign({}, opts, { idbBaseRecord: idbBase, idbDeletedMap }));
       if (fbRes && fbRes.ok && idbActive && _deferredHydrationSigByChat.has(chat.id)) {
@@ -2796,8 +2828,16 @@ function showEditMode(chatId, idxOrMsgId, maybeMsgId = null){
       : ((typeof idxOrMsgId === "string" && idxOrMsgId) ? idxOrMsgId : null);
   const c = chats.find(x => x.id === chatId);
   const eIdx = (c && msgId) ? c.messages.findIndex(m => m && m.id === msgId) : -1;
+  const targetMsg = (c && eIdx >= 0) ? c.messages[eIdx] : null;
   const beforeIds = (c && eIdx >= 0) ? c.messages.slice(0, eIdx).map(m => m && m.id).filter(Boolean) : [];
-  editingState = { chatId, msgId, beforeIds };
+  editingState = {
+    chatId,
+    msgId,
+    beforeIds,
+    hadMissingImagesAtStart: Boolean(targetMsg && msgImagesMissing(targetMsg)),
+    startImages: (targetMsg && Array.isArray(targetMsg.images)) ? targetMsg.images.slice() : [],
+    userModifiedImages: false
+  };
   $("editBannerTxt").textContent = t("editingMsg");
   $("cancelEditBtn").textContent = t("cancelEdit");
   $("editBanner").style.display = "flex";
@@ -3072,7 +3112,11 @@ function renderImageStrip(){
     img.src = url;
     const rm = document.createElement("button");
     rm.innerHTML = "&times;";
-    rm.onclick = () => { pendingImages.splice(i, 1); renderImageStrip(); };
+    rm.onclick = () => {
+      pendingImages.splice(i, 1);
+      if (editingState && editingState.chatId === activeChatId) editingState.userModifiedImages = true;
+      renderImageStrip();
+    };
     box.appendChild(img);
     box.appendChild(rm);
     strip.appendChild(box);
@@ -3095,6 +3139,7 @@ function addImageFiles(files){
       if (getChatSubmitEpoch(attachChatId) !== attachEpoch) return;
       if (activeChatId === attachChatId) {
         pendingImages.push(r.result);
+        if (editingState && editingState.chatId === attachChatId) editingState.userModifiedImages = true;
         renderImageStrip();
       } else {
         const prev = chatDrafts.get(attachChatId) || { text: "", images: [] };
@@ -3565,6 +3610,12 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
                           saveRes.reason === "parent_deleted" || saveRes.reason === "regen_conflict")) {
         await syncChatsFromStorage();
       } else {
+        if (!saveRes.ok && saveRes.reason === "idb_read_error") {
+          ensureChatTracking(c);
+          c.unsavedMsgIds.add(aMsg.id);
+          c.unsavedDeletedMsgIds.add(replaceAsstMsgId);
+          showTransientNotice("Could not save reply while browser storage is busy; kept in memory.");
+        }
         renderSidebar();
         if (activeChatId === c.id) renderChat();
       }
@@ -3581,6 +3632,11 @@ async function runAssistantTurn(targetChatId, parentUserMsgId = null, turnOpts =
       if (!saveRes.ok && (saveRes.reason === "deleted" || saveRes.reason === "parent_deleted")) {
         await syncChatsFromStorage();
       } else {
+        if (!saveRes.ok && saveRes.reason === "idb_read_error") {
+          ensureChatTracking(c);
+          c.unsavedMsgIds.add(aMsg.id);
+          showTransientNotice("Could not save reply while browser storage is busy; kept in memory.");
+        }
         renderSidebar();
         if (activeChatId === c.id) renderChat();
       }
@@ -3657,6 +3713,12 @@ async function sendOrStop(){
   }
   const prevTitle = c.title;
   const draftImgs = pendingImages.slice();
+  const editHadMissingAtStart = wasEdit && Boolean(editingState.hadMissingImagesAtStart);
+  const editStartImageCount = (wasEdit && Array.isArray(editingState.startImages)) ? editingState.startImages.length : 0;
+  const editImgsSameAsStart = wasEdit && Array.isArray(editingState.startImages) &&
+      draftImgs.length === editingState.startImages.length &&
+      draftImgs.every((u, i) => u === editingState.startImages[i]);
+  const editUserModifiedImages = wasEdit && (Boolean(editingState.userModifiedImages) || !editImgsSameAsStart);
   const uMsg = { id: newMsgId(), role: "user", text, images: draftImgs };
   // R4 P1-1 + R6 P1-3: Pin turn AND take synchronous ownership of Chat A's draft BEFORE the first `await`!
   // Clearing Chat A's composer now ensures switching to Chat B during lock wait NEVER wipes Chat B's draft/images!
@@ -3685,16 +3747,22 @@ async function sendOrStop(){
     if (wasEdit) {
       saveOpts.editTargetMsgId = editTargetMsgId;
       if (editBeforeIds) saveOpts.editExpectedBeforeIds = editBeforeIds;
+      if (editHadMissingAtStart) {
+        saveOpts.editHadMissingImagesAtStart = true;
+        saveOpts.editStartImageCount = editStartImageCount;
+      }
+      if (editUserModifiedImages) saveOpts.editUserModifiedImages = true;
     }
     const saveRes = await saveChatLocked(c, saveOpts);
     if (!saveRes.ok && (saveRes.reason === "deleted" || saveRes.reason === "edit_missing" ||
-                        saveRes.reason === "edit_order_conflict")) {
+                        saveRes.reason === "edit_order_conflict" || saveRes.reason === "idb_read_error" ||
+                        saveRes.reason === "edit_images_recovered_conflict")) {
       if (!wasEdit) c.messages = c.messages.filter(m => m && m.id !== uMsg.id);
       c.title = prevTitle;
-      if (saveRes.reason === "edit_missing" || saveRes.reason === "edit_order_conflict") {
-        // R10 P1-5 + R11 P1-5: Restore directly only when composer/`chatDrafts[targetChatId]` is empty;
-        // whenever a newer draft already exists, preserve it untouched AND stash the rejected edit+images
-        // into `recoveredDrafts` with the Restore/Discard banner!
+      if (saveRes.reason === "edit_missing" || saveRes.reason === "edit_order_conflict" ||
+          saveRes.reason === "idb_read_error" || saveRes.reason === "edit_images_recovered_conflict") {
+        // R10 P1-5 + R11 P1-5 + R13 P1-4/P1-5: Restore directly only when composer/`chatDrafts[targetChatId]`
+        // is empty; whenever a newer draft already exists, preserve it untouched AND stash into `recoveredDrafts`!
         let restoredDirectly = false;
         if (activeChatId === targetChatId) {
           if (!promptEl.value && !pendingImages.length) {
@@ -3722,10 +3790,19 @@ async function sendOrStop(){
       }
       if (saveRes.reason === "edit_order_conflict") {
         showTransientNotice("Conversation order changed in another tab; view synced before edit.");
+      } else if (saveRes.reason === "idb_read_error") {
+        showTransientNotice("Could not read conversation from browser storage; draft preserved.");
+      } else if (saveRes.reason === "edit_images_recovered_conflict") {
+        showTransientNotice("Missing attachments were recovered while editing; please review your edit.");
       }
       turnBusy = false;
       activeTurnChatId = null;
-      await syncChatsFromStorage();
+      if (saveRes.reason !== "idb_read_error") {
+        await syncChatsFromStorage();
+      } else {
+        renderSidebar();
+        if (activeChatId === targetChatId) renderChat();
+      }
       return;
     }
     renderSidebar();

@@ -5832,6 +5832,10 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("function purgeRecoveredDraftsForChat(") != std::string::npos &&
                        html.find("existingHasBetterImages") != std::string::npos &&
                        html.find("PENDING_IMG_GC_KEY") != std::string::npos &&
+                       html.find("inCallContentToKey") != std::string::npos &&
+                       html.find("idb_read_error") != std::string::npos &&
+                       html.find("hadMissingImagesAtStart") != std::string::npos &&
+                       html.find("fullDeletedSet") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
