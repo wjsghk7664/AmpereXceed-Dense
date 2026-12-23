@@ -1820,7 +1820,8 @@ int cmd_run(int argc, char** argv) {
     avail_vram_for_bundle = 0;
     for (uint64_t v : dev_vram_free) avail_vram_for_bundle += v;
   }
-  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter || (spec_m == 1),
+  const bool disable_drafter = axd::cli::is_drafter_disabled_by_cli(no_drafter, spec_m);
+  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, disable_drafter,
                                 mmproj_path, explicit_mmproj, no_vision, avail_vram_for_bundle);
   std::string gpu_pci_id;
   for (const auto& g : pr.gpus) {
@@ -2991,8 +2992,9 @@ int cmd_serve(int argc, char** argv) {
   const std::string explicit_alias = srv_cfg.model_id;
   axd::cli::DiscoveredBundle primary_bundle;
   bool primary_matched_catalog = false;
+  const bool disable_drafter = axd::cli::is_drafter_disabled_by_cli(no_drafter, lp.spec_m);
   if (!model_path.empty()) {
-    primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter || (lp.spec_m == 1),
+    primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, disable_drafter,
                                              mmproj_path, explicit_mmproj, no_vision, avail_vram_for_bundle);
     primary_bundle.main_path = vx::platform::utf8_path(model_path);
     if (srv_cfg.router_mode) {
@@ -3033,9 +3035,9 @@ int cmd_serve(int argc, char** argv) {
       for (const auto& rb : router_bundles) {
         RouterEntry re;
         re.b = rb;
-        re.drafter_arg = no_drafter ? std::string("none")
-                                    : (rb.drafter_path.empty() ? std::string("suffix")
-                                                               : vx::platform::path_to_utf8(rb.drafter_path));
+        re.drafter_arg = disable_drafter ? std::string("none")
+                                         : (rb.drafter_path.empty() ? std::string("suffix")
+                                                                    : vx::platform::path_to_utf8(rb.drafter_path));
         re.mmproj_path = no_vision ? std::string() : vx::platform::path_to_utf8(rb.mmproj_path);
         bundle_map[rb.id] = re;
         axd::server::ModelCatalogInfo mi;
@@ -3349,7 +3351,8 @@ int cmd_chat(int argc, char** argv) {
     avail_vram_for_bundle = 0;
     for (uint64_t v : dev_vram_free) avail_vram_for_bundle += v;
   }
-  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter || (spec_m == 1),
+  const bool disable_drafter = axd::cli::is_drafter_disabled_by_cli(no_drafter, spec_m);
+  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, disable_drafter,
                                 mmproj_path, explicit_mmproj, no_vision, avail_vram_for_bundle);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
@@ -4224,7 +4227,12 @@ int cmd_bench_serve(int argc, char** argv) {
   std::vector<uint64_t> dev_vram_free;
   for (int d : devices_list) dev_vram_free.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
   std::string dummy_mm;
-  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter || !no_drafter, no_drafter,
+  const bool disable_drafter = axd::cli::is_drafter_disabled_by_cli(no_drafter, spec_m);
+  if (has_companion_drafter_path(drafter_arg) && disable_drafter) {
+    std::printf("[DRAFTER] %s disables speculative decoding; skipping drafter '%s'\n",
+                no_drafter ? "--no-drafter" : "--spec-m 1", drafter_arg.c_str());
+  }
+  (void)resolve_cli_model_input(model_path, drafter_arg, /*explicit_drafter=*/true, disable_drafter,
                                 dummy_mm, /*explicit_mmproj=*/true, /*no_vision=*/true, hw.vram_free_bytes);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);

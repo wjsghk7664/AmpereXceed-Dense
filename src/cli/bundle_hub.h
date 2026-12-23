@@ -193,6 +193,35 @@ DiscoveredBundle discover_and_validate_offline_bundle(const std::filesystem::pat
 void validate_managed_cache_bundle_consistency(const DiscoveredBundle& bundle,
                                                bool require_fitq_tokenizer = true);
 
+// Single source of truth for whether CLI flags disable companion drafter discovery/validation/loading.
+inline bool is_drafter_disabled_by_cli(bool no_drafter, int spec_m) noexcept {
+  return no_drafter || (spec_m == 1);
+}
+
+// Audits local FITQ loader config JSON files (`config.json`, `tokenizer_config.json`, `generation_config.json`)
+// present in `repo_dir` that are absent from `selected_remote_names`:
+// - `managed_stale`: files confirmed via `.axd_rev`/`.vx_rev` sidecar (valid commit SHA + matching size/hash)
+//   to be unmodified artifacts of an earlier pull, safe to remove atomically on revision transition.
+// - `unmanaged_conflicts`: user-authored (no sidecar) or locally modified config JSONs — NEVER auto-deleted!
+struct FitqStaleConfigAudit {
+  std::vector<std::filesystem::path> managed_stale;
+  std::vector<std::filesystem::path> unmanaged_conflicts;
+};
+
+FitqStaleConfigAudit audit_stale_fitq_configs(const std::filesystem::path& repo_dir,
+                                              const std::vector<std::string>& selected_remote_names,
+                                              std::string_view target_commit_sha = "");
+
+// Selects remote GGUF/FITQ filenames for online `pull_hf_model`, honoring `:filter` as well as
+// `auto_drafter` / `auto_vision` so disabled companions (`--no-drafter`, `--spec-m 1`, `--no-vision`)
+// are not pulled unnecessarily.
+std::vector<std::string> select_remote_weight_filenames(const std::vector<std::string>& all_weight_names,
+                                                        std::string_view filter,
+                                                        bool auto_drafter,
+                                                        bool auto_vision,
+                                                        std::string_view repo_id = "",
+                                                        std::vector<std::string>* out_filter_matched = nullptr);
+
 // Resolves the startup default model's catalog ID in Router Mode (`--models-dir`):
 // 1) Matches `primary_bundle.main_path` against `catalog` by OS canonical path FIRST, reusing its
 //    existing catalog ID (unless `explicit_alias` is provided and does not collide with another file).

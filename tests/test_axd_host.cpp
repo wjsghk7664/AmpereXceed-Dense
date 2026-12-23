@@ -6853,10 +6853,240 @@ void test_v080_usability_hub_protocols_and_webui() {
       }
     }
 
+    // 13) Codex Round 19 Regression Suite (P0-1, P1-1, P1-2, P1-3, P2)
+    {
+      auto write_min_fitq_r19 = [](const fs::path& p) {
+        const std::string hdr = R"({"model_type":"llama","hidden_size":4096,"num_hidden_layers":32})";
+        const uint32_t ver = 1;
+        const uint64_t hlen = hdr.size();
+        std::ofstream fo(p, std::ios::binary | std::ios::trunc);
+        fo.write("FITQ", 4);
+        fo.write(reinterpret_cast<const char*>(&ver), 4);
+        fo.write(reinterpret_cast<const char*>(&hlen), 8);
+        fo.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      };
+      const std::string sha_a = "1212121212121212121212121212121212121212";
+      const std::string sha_b = "3434343434343434343434343434343434343434";
+
+      // R19 P0-1: `audit_stale_fitq_configs()` NEVER classifies user-authored (no sidecar) or user-modified
+      // FITQ config JSONs as auto-deletable; ONLY confirmed unmodified pull-managed configs from an earlier
+      // revision go into `managed_stale`!
+      {
+        const fs::path p0_dir = reg_dir / "r19_p0_1_stale_cfg";
+        fs::create_directories(p0_dir, ec);
+        const fs::path gen_p = p0_dir / "generation_config.json";
+        const std::string custom_json = R"({"eos_token_id":[2,777],"temperature":0.6})";
+        {
+          std::ofstream o(gen_p, std::ios::binary | std::ios::trunc);
+          o << custom_json;
+        }
+        // (a) User-authored generation_config.json (NO `.axd_rev` / `.vx_rev` sidecar): MUST be preserved as unmanaged conflict!
+        const auto aud_user = axd::cli::audit_stale_fitq_configs(
+            p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+        AXD_EXPECT(aud_user.managed_stale.empty() && aud_user.unmanaged_conflicts.size() == 1 &&
+                       aud_user.unmanaged_conflicts[0].filename() == "generation_config.json" &&
+                       fs::exists(gen_p, ec),
+                   "R19 P0-1(a): user-authored generation_config.json without sidecar is NEVER marked for deletion");
+
+        // (b) Pull-managed `@v1` generation_config.json (WITH matching `.axd_rev` + exact size/SHA-256):
+        //     safe to remove atomically when remote `@v2` dropped it!
+        const std::string gen_sha256 = axd::cli::sha256_file_hex(gen_p);
+        const uint64_t gsz = fs::file_size(gen_p, ec);
+        {
+          std::ofstream o(p0_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|" << gen_sha256 << "|" << gsz << "|v1\n";
+        }
+        const auto aud_managed = axd::cli::audit_stale_fitq_configs(
+            p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+        AXD_EXPECT(aud_managed.managed_stale.size() == 1 && aud_managed.unmanaged_conflicts.empty() &&
+                       aud_managed.managed_stale[0].filename() == "generation_config.json",
+                   "R19 P0-1(b): verified unmodified pull-managed @v1 generation_config.json is classified as managed_stale");
+
+        // (c) User edits that previously pulled file (even keeping identical byte length -> SHA-256 differs!):
+        //     MUST immediately become unmanaged conflict (NEVER auto-deleted)!
+        {
+          std::string mod_json = custom_json;
+          mod_json[mod_json.find("777")] = '8';  // exact same byte size, modified content!
+          std::ofstream o(gen_p, std::ios::binary | std::ios::trunc);
+          o << mod_json;
+        }
+        const auto aud_mod = axd::cli::audit_stale_fitq_configs(
+            p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+        AXD_EXPECT(aud_mod.managed_stale.empty() && aud_mod.unmanaged_conflicts.size() == 1,
+                   "R19 P0-1(c): user-modified generation_config.json (even same size) is NEVER marked for deletion");
+
+        // (d) Non-LFS HF JSON stored with 40-hex Git blob SHA-1 OID: unmodified `"hello\n"` (known Git blob OID
+        //     ce013625030ba8dba906f756967f9e9ca394464a) IS confirmed pull-managed stale; same-size edit `"hallo\n"`
+        //     or non-hex content_id MUST be preserved as unmanaged conflict!
+        {
+          { std::ofstream o(gen_p, std::ios::binary | std::ios::trunc); o << "hello\n"; }
+          {
+            std::ofstream o(p0_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+            o << sha_a << "|ce013625030ba8dba906f756967f9e9ca394464a|6|v1\n";
+          }
+          const auto aud_git_ok = axd::cli::audit_stale_fitq_configs(
+              p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+          AXD_EXPECT(aud_git_ok.managed_stale.size() == 1 && aud_git_ok.unmanaged_conflicts.empty(),
+                     "R19 P0-1(d): unmodified non-LFS 40-hex Git blob OID config is verified as managed_stale");
+
+          // Same-size 1-byte edit (`hello\n` -> `hallo\n`, still 6 bytes!) -> Git blob SHA-1 mismatch -> preserved!
+          { std::ofstream o(gen_p, std::ios::binary | std::ios::trunc); o << "hallo\n"; }
+          const auto aud_git_mod = axd::cli::audit_stale_fitq_configs(
+              p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+          AXD_EXPECT(aud_git_mod.managed_stale.empty() && aud_git_mod.unmanaged_conflicts.size() == 1,
+                     "R19 P0-1(e): same-byte-length user edit on non-LFS config is caught via Git blob SHA-1 & preserved");
+
+          // Unverifiable non-hex content_id -> never auto-deleted!
+          {
+            std::ofstream o(p0_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+            o << sha_a << "|not_a_valid_digest|6|v1\n";
+          }
+          const auto aud_bad_cid = axd::cli::audit_stale_fitq_configs(
+              p0_dir, {"model.fitq", "tokenizer.json"}, sha_b);
+          AXD_EXPECT(aud_bad_cid.managed_stale.empty() && aud_bad_cid.unmanaged_conflicts.size() == 1,
+                     "R19 P0-1(f): sidecar lacking verifiable 40-hex/64-hex digest is preserved as unmanaged conflict");
+        }
+      }
+
+      // R19 P1-1: Bare relative filename (`model.fitq`, empty `parent_path()`) MUST enforce managed-cache
+      // revision consistency identically to `.\model.fitq`, including bare companion filenames!
+      {
+        const fs::path bare_dir = reg_dir / "r19_p1_1_bare_rel";
+        fs::create_directories(bare_dir, ec);
+        const fs::path fw = bare_dir / "model.fitq";
+        const fs::path ft = bare_dir / "tokenizer.json";
+        const fs::path fg = bare_dir / "generation_config.json";
+        write_min_fitq_r19(fw);
+        { std::ofstream o(ft, std::ios::binary | std::ios::trunc); o << R"({"version":"1.0","model":{"vocab":{"a":0}}})"; }
+        { std::ofstream o(fg, std::ios::binary | std::ios::trunc); o << R"({"eos_token_id":[2]})"; }
+        {
+          std::ofstream o(bare_dir / "model.fitq.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_b << "|oid_w|" << fs::file_size(fw, ec) << "|v2\n";
+        }
+        {
+          std::ofstream o(bare_dir / "tokenizer.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_b << "|oid_t|" << fs::file_size(ft, ec) << "|v2\n";
+        }
+        {
+          std::ofstream o(bare_dir / "generation_config.json.axd_rev", std::ios::binary | std::ios::trunc);
+          o << sha_a << "|oid_g|" << fs::file_size(fg, ec) << "|v1\n";
+        }
+        // Temporarily switch CWD into `bare_dir` with RAII restoration so bare `"model.fitq"` resolves in CWD!
+        struct ScopedCwd {
+          fs::path prev;
+          explicit ScopedCwd(const fs::path& next) : prev(fs::current_path()) { fs::current_path(next); }
+          ~ScopedCwd() { std::error_code cec; fs::current_path(prev, cec); }
+        };
+        bool threw_bare_direct = false, threw_bare_disc = false, threw_bare_comp = false;
+        {
+          ScopedCwd cwd_guard(bare_dir);
+          axd::cli::DiscoveredBundle bare_b;
+          bare_b.main_path = fs::path("model.fitq");
+          AXD_EXPECT(bare_b.main_path.parent_path().empty(), "R19 P1-1: precondition bare filename has empty parent_path");
+          try { axd::cli::validate_managed_cache_bundle_consistency(bare_b, true); }
+          catch (const std::exception&) { threw_bare_direct = true; }
+          const auto disc_bare = axd::cli::discover_model_bundle(fs::path("model.fitq"), 0);
+          try { axd::cli::validate_managed_cache_bundle_consistency(disc_bare, true); }
+          catch (const std::exception&) { threw_bare_disc = true; }
+
+          // Also verify bare explicit companion filename (`dflash.gguf`) in CWD is treated as same-dir & validated!
+          fs::remove(fg, ec);
+          fs::remove(bare_dir / "generation_config.json.axd_rev", ec);
+          const fs::path df = bare_dir / "dflash.gguf";
+          write_meta_gguf(df, "dflash", 5, 4096, false);
+          {
+            std::ofstream o(bare_dir / "dflash.gguf.axd_rev", std::ios::binary | std::ios::trunc);
+            o << sha_a << "|oid_d|" << fs::file_size(df, ec) << "|v1\n";
+          }
+          axd::cli::DiscoveredBundle bare_comp_b;
+          bare_comp_b.main_path = fs::path("model.fitq");
+          bare_comp_b.drafter_path = fs::path("dflash.gguf");
+          try { axd::cli::validate_managed_cache_bundle_consistency(bare_comp_b, true); }
+          catch (const std::exception&) { threw_bare_comp = true; }
+        }
+        AXD_EXPECT(threw_bare_direct && threw_bare_disc && threw_bare_comp,
+                   "R19 P1-1: bare relative 'model.fitq' and bare companion 'dflash.gguf' enforce managed-cache checks");
+      }
+
+      // R19 P1-2: Specifying shard 2+ of a split GGUF (main model OR explicit sharded drafter)
+      // MUST expand & validate the COMPLETE shard group (1..N), detecting commit mismatch on shard 1!
+      {
+        const fs::path sp_dir = reg_dir / "r19_p1_2_split_shard2";
+        fs::create_directories(sp_dir, ec);
+        const fs::path s1 = sp_dir / "model-00001-of-00002.gguf";
+        const fs::path s2 = sp_dir / "model-00002-of-00002.gguf";
+        const fs::path d1 = sp_dir / "dflash-00001-of-00002.gguf";
+        const fs::path d2 = sp_dir / "dflash-00002-of-00002.gguf";
+        write_meta_gguf(s1, "llama", 32, 4096, true);
+        write_meta_gguf(s2, "llama", 32, 4096, true);
+        write_meta_gguf(d1, "dflash", 5, 4096, false);
+        write_meta_gguf(d2, "dflash", 5, 4096, false);
+        { std::ofstream o(sp_dir / "model-00001-of-00002.gguf.axd_rev", std::ios::binary | std::ios::trunc); o << sha_a << "|m1|" << fs::file_size(s1, ec) << "|v1\n"; }
+        { std::ofstream o(sp_dir / "model-00002-of-00002.gguf.axd_rev", std::ios::binary | std::ios::trunc); o << sha_b << "|m2|" << fs::file_size(s2, ec) << "|v2\n"; }
+        { std::ofstream o(sp_dir / "dflash-00001-of-00002.gguf.axd_rev", std::ios::binary | std::ios::trunc); o << sha_a << "|d1|" << fs::file_size(d1, ec) << "|v1\n"; }
+        { std::ofstream o(sp_dir / "dflash-00002-of-00002.gguf.axd_rev", std::ios::binary | std::ios::trunc); o << sha_b << "|d2|" << fs::file_size(d2, ec) << "|v2\n"; }
+
+        // (a) Main model passed via shard 2 (empty shard_paths, like `axd plan .\model-00002-of-00002.gguf`!)
+        axd::cli::DiscoveredBundle b_main_s2;
+        b_main_s2.main_path = s2;
+        bool threw_main_s2 = false;
+        try { axd::cli::validate_managed_cache_bundle_consistency(b_main_s2, false); }
+        catch (const std::exception&) { threw_main_s2 = true; }
+
+        // (b) Align main shards both to `sha_b`, then pass explicit sharded drafter via shard 2 (`d2` is sha_b, `d1` is sha_a!):
+        { std::ofstream o(sp_dir / "model-00001-of-00002.gguf.axd_rev", std::ios::binary | std::ios::trunc); o << sha_b << "|m1|" << fs::file_size(s1, ec) << "|v2\n"; }
+        axd::cli::DiscoveredBundle b_dr_s2;
+        b_dr_s2.main_path = s2;
+        b_dr_s2.drafter_path = d2;  // shard 2 matches main (sha_b), shard 1 is mismatched (sha_a)!
+        bool threw_dr_s2 = false;
+        try { axd::cli::validate_managed_cache_bundle_consistency(b_dr_s2, false); }
+        catch (const std::exception&) { threw_dr_s2 = true; }
+
+        // (c) Align drafter shard 1 to `sha_b` too -> passes cleanly!
+        { std::ofstream o(sp_dir / "dflash-00001-of-00002.gguf.axd_rev", std::ios::binary | std::ios::trunc); o << sha_b << "|d1|" << fs::file_size(d1, ec) << "|v2\n"; }
+        axd::cli::validate_managed_cache_bundle_consistency(b_dr_s2, false);
+        AXD_EXPECT(threw_main_s2 && threw_dr_s2,
+                   "R19 P1-2: passing shard 2+ expands and validates full 1..N split group for both main model and sharded drafter");
+      }
+
+      // R19 P1-3: Shared `is_drafter_disabled_by_cli()` enforces `--no-drafter` and `--spec-m 1` uniformly
+      // across all commands (including `bench-serve --drafter <v1> --spec-m 1`)!
+      {
+        AXD_EXPECT(axd::cli::is_drafter_disabled_by_cli(/*no_drafter=*/true, /*spec_m=*/16) &&
+                       axd::cli::is_drafter_disabled_by_cli(/*no_drafter=*/false, /*spec_m=*/1) &&
+                       !axd::cli::is_drafter_disabled_by_cli(/*no_drafter=*/false, /*spec_m=*/0) &&
+                       !axd::cli::is_drafter_disabled_by_cli(/*no_drafter=*/false, /*spec_m=*/16),
+                   "R19 P1-3: is_drafter_disabled_by_cli disables drafter on --no-drafter or --spec-m 1 only");
+      }
+
+      // R19 P2: Online remote file selection skips disabled companions (`auto_vision=false` / `auto_drafter=false`)
+      // both with empty filter AND when a substring filter matches a companion filename!
+      {
+        const std::vector<std::string> remote = {
+            "gemma4-q4.gguf", "gemma4-mmproj.gguf", "gemma4-dflash.gguf"};
+        const auto sel_all = axd::cli::select_remote_weight_filenames(remote, "", true, true, "org/repo");
+        const auto sel_novis = axd::cli::select_remote_weight_filenames(remote, "", true, false, "org/repo");
+        const auto sel_nodr = axd::cli::select_remote_weight_filenames(remote, "", false, true, "org/repo");
+        std::vector<std::string> fm_novis;
+        const auto sel_filt_novis = axd::cli::select_remote_weight_filenames(remote, "gemma4", true, false, "org/repo", &fm_novis);
+        const auto sel_vlm_main = axd::cli::select_remote_weight_filenames(
+            {"Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf", "mmproj-f16.gguf"}, "", true, false, "org/vlm");
+        auto has = [](const std::vector<std::string>& v, std::string_view s) {
+          return std::find(v.begin(), v.end(), s) != v.end();
+        };
+        AXD_EXPECT(sel_all.size() == 3 &&
+                       sel_novis.size() == 2 && has(sel_novis, "gemma4-q4.gguf") && !has(sel_novis, "gemma4-mmproj.gguf") &&
+                       sel_nodr.size() == 2 && has(sel_nodr, "gemma4-q4.gguf") && !has(sel_nodr, "gemma4-dflash.gguf") &&
+                       !has(sel_filt_novis, "gemma4-mmproj.gguf") && has(sel_filt_novis, "gemma4-q4.gguf") &&
+                       sel_vlm_main.size() == 1 && sel_vlm_main[0] == "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
+                   "R19 P2: select_remote_weight_filenames skips disabled companions while preserving VLM main models");
+      }
+    }
+
     fs::remove_all(reg_dir, ec);
   }
 
-  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R18 Regressions)\n");
+  std::printf(" [PASS] v0.8.1 Usability Suite (Bundle Hub + FITQ/Split GGUF, SHA-256, TOML/JSON Config, Auto-Ctx, Tensor-Split, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, Codex R1-R19 Regressions)\n");
 }
 
 }  // namespace

@@ -1262,10 +1262,12 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     b.num_shards = main_ent->num_shards;
     b.family = main_ent->arch;
     b.quant_hint = main_ent->quant_hint;
-    b.source_dir = vx::platform::path_to_utf8(main_ent->path.parent_path());
+    const fs::path main_parent =
+        (main_ent->path.has_parent_path() && !main_ent->path.parent_path().empty()) ? main_ent->path.parent_path() : fs::path(".");
+    b.source_dir = vx::platform::path_to_utf8(main_parent);
 
     // Search companions within the chosen main model's exact directory so sibling models don't cross-wire!
-    const auto same_dir = scan_model_entries_in_dir(main_ent->path.parent_path());
+    const auto same_dir = scan_model_entries_in_dir(main_parent);
     if (auto_drafter) {
       if (const auto* df = pick_best_drafter(same_dir, *main_ent, avail_vram_bytes)) {
         b.drafter_path = df->path;
@@ -1782,6 +1784,10 @@ bool sidecar_matches_requested_rev(std::string_view sidecar_line,
   return false;
 }
 
+fs::path normalized_parent_dir(const fs::path& p) {
+  return (p.has_parent_path() && !p.parent_path().empty()) ? p.parent_path() : fs::path(".");
+}
+
 bool same_canonical_file_path(const fs::path& a, const fs::path& b) {
   std::error_code ec;
   if (fs::equivalent(a, b, ec) && !ec) return true;
@@ -1790,6 +1796,160 @@ bool same_canonical_file_path(const fs::path& a, const fs::path& b) {
   const fs::path cb = fs::weakly_canonical(b, ec2);
   if (!ec && !ec2) return norm_path_component(ca) == norm_path_component(cb);
   return norm_path_component(a) == norm_path_component(b);
+}
+
+bool is_hex_str_of_len_local(std::string_view s, size_t expected_len) {
+  if (s.size() != expected_len) return false;
+  for (char c : s) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+
+std::string read_rev_sidecar_first_line(const fs::path& fp) {
+  auto read_one = [&](const char* suffix) -> std::string {
+    fs::path mp = fp;
+    mp += suffix;
+    std::error_code rec;
+    if (!fs::is_regular_file(mp, rec)) return {};
+    std::ifstream f(mp);
+    std::string line;
+    std::getline(f, line);
+    return trim_ws(line);
+  };
+  const std::string axd_tok = read_one(".axd_rev");
+  return !axd_tok.empty() ? axd_tok : read_one(".vx_rev");
+}
+
+// Extracts field 1 (`content_id`) from a sidecar token `commit_sha|content_id|size[|tags]`.
+std::string extract_sidecar_content_id(std::string_view sidecar_line) {
+  const std::string s = trim_ws(sidecar_line);
+  const size_t p1 = s.find('|');
+  if (p1 == std::string::npos) return {};
+  const size_t p2 = s.find('|', p1 + 1);
+  if (p2 == std::string::npos) return to_lower_ascii(s.substr(p1 + 1));
+  return to_lower_ascii(s.substr(p1 + 1, p2 - p1 - 1));
+}
+
+// Computes exact Git blob SHA-1 OID (`SHA1("blob <size>\0<file_bytes>")`) in lowercase 40-hex
+// so non-LFS HuggingFace JSON config files stored in Git are cryptographically verified against
+// their `.axd_rev` sidecar `git_oid` even on same-byte-length local user edits!
+std::string git_blob_sha1_file_hex(const fs::path& fp) {
+  std::error_code ec;
+  const uint64_t fsz = fs::file_size(fp, ec);
+  if (ec) vx::fail("git_blob_sha1_file_hex: cannot stat '{}'", vx::platform::path_to_utf8(fp));
+  std::ifstream in(fp, std::ios::binary);
+  if (!in) vx::fail("git_blob_sha1_file_hex: cannot open '{}'", vx::platform::path_to_utf8(fp));
+
+  auto rotl32 = [](uint32_t v, unsigned n) noexcept -> uint32_t { return (v << n) | (v >> (32u - n)); };
+  uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+  uint8_t block[64];
+  size_t blen = 0;
+  uint64_t total_bytes = 0;
+
+  auto compress = [&](const uint8_t* b) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (uint32_t(b[i * 4]) << 24) | (uint32_t(b[i * 4 + 1]) << 16) |
+             (uint32_t(b[i * 4 + 2]) << 8) | uint32_t(b[i * 4 + 3]);
+    }
+    for (int i = 16; i < 80; ++i) {
+      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; ++i) {
+      uint32_t f = 0, k = 0;
+      if (i < 20) {
+        f = (bb & c) | ((~bb) & d);
+        k = 0x5A827999u;
+      } else if (i < 40) {
+        f = bb ^ c ^ d;
+        k = 0x6ED9EBA1u;
+      } else if (i < 60) {
+        f = (bb & c) | (bb & d) | (c & d);
+        k = 0x8F1BBCDCu;
+      } else {
+        f = bb ^ c ^ d;
+        k = 0xCA62C1D6u;
+      }
+      const uint32_t tmp = rotl32(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = rotl32(bb, 30);
+      bb = a;
+      a = tmp;
+    }
+    h[0] += a;
+    h[1] += bb;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+  };
+
+  auto update = [&](const uint8_t* data, size_t n) {
+    total_bytes += n;
+    size_t off = 0;
+    if (blen > 0) {
+      const size_t take = std::min(n, size_t{64} - blen);
+      std::memcpy(block + blen, data, take);
+      blen += take;
+      off += take;
+      if (blen == 64) {
+        compress(block);
+        blen = 0;
+      }
+    }
+    while (off + 64 <= n) {
+      compress(data + off);
+      off += 64;
+    }
+    if (off < n) {
+      blen = n - off;
+      std::memcpy(block, data + off, blen);
+    }
+  };
+
+  const std::string hdr = "blob " + std::to_string(fsz);
+  update(reinterpret_cast<const uint8_t*>(hdr.data()), hdr.size());
+  const uint8_t nul = 0;
+  update(&nul, 1);
+
+  std::vector<uint8_t> buf(65536);
+  uint64_t read_total = 0;
+  while (in) {
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const auto got = static_cast<size_t>(in.gcount());
+    if (got > 0) {
+      update(buf.data(), got);
+      read_total += got;
+    }
+  }
+  if (read_total != fsz) {
+    vx::fail("git_blob_sha1_file_hex: size changed while reading '{}'", vx::platform::path_to_utf8(fp));
+  }
+
+  const uint64_t total_bits = total_bytes * 8ull;
+  const uint8_t pad_one = 0x80u;
+  update(&pad_one, 1);
+  uint8_t zeros[64] = {};
+  if (blen > 56) {
+    update(zeros, size_t{64} - blen);
+  }
+  if (blen < 56) {
+    update(zeros, size_t{56} - blen);
+  }
+  uint8_t len_be[8];
+  for (int i = 0; i < 8; ++i) len_be[i] = static_cast<uint8_t>((total_bits >> (56 - i * 8)) & 0xFFu);
+  update(len_be, 8);
+
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(40, '0');
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 8; ++j) {
+      out[static_cast<size_t>(i * 8 + j)] = kHex[(h[i] >> (28 - j * 4)) & 0xFu];
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -1853,20 +2013,33 @@ void validate_cache_bundle_provenance_impl(const fs::path& repo_dir,
   };
 
   std::vector<fs::path> required_files;
+  auto entry_contains_path = [](const ScannedModelEntry& ent, const fs::path& p) -> bool {
+    if (same_canonical_file_path(ent.path, p)) return true;
+    for (const auto& sp : ent.shard_paths) {
+      if (same_canonical_file_path(sp, p)) return true;
+    }
+    return false;
+  };
   auto append_model_files = [&](const fs::path& primary, const std::vector<fs::path>& shards, bool check_same_dir) {
-    if (!shards.empty()) {
+    // R19 P1-2: Only accept pre-populated `shards` if it already covers the full split group; otherwise
+    // fall through to `dir_entries` matching EVERY path in `ent.shard_paths` so shard 2+ expands to 1..N!
+    const SplitNameInfo psi = primary.empty()
+                                  ? SplitNameInfo{}
+                                  : parse_split_gguf_name(vx::platform::path_to_utf8(primary.filename()));
+    const bool shards_complete = !shards.empty() && (!psi.is_split || static_cast<int>(shards.size()) >= psi.shard_total);
+    if (shards_complete) {
       for (const auto& sp : shards) {
-        if (!check_same_dir || same_canonical_file_path(sp.parent_path(), repo_dir)) {
+        if (!check_same_dir || same_canonical_file_path(normalized_parent_dir(sp), repo_dir)) {
           required_files.push_back(sp);
         }
       }
       return;
     }
     if (primary.empty()) return;
-    if (check_same_dir && !same_canonical_file_path(primary.parent_path(), repo_dir)) return;
+    if (check_same_dir && !same_canonical_file_path(normalized_parent_dir(primary), repo_dir)) return;
     ensure_dir_scanned();
     for (const auto& ent : dir_entries) {
-      if (same_canonical_file_path(ent.path, primary) && !ent.shard_paths.empty()) {
+      if (entry_contains_path(ent, primary) && !ent.shard_paths.empty()) {
         for (const auto& sp : ent.shard_paths) required_files.push_back(sp);
         return;
       }
@@ -1984,11 +2157,136 @@ DiscoveredBundle discover_and_validate_offline_bundle(const std::filesystem::pat
 void validate_managed_cache_bundle_consistency(const DiscoveredBundle& bundle,
                                                bool require_fitq_tokenizer) {
   if (bundle.main_path.empty()) return;
-  const fs::path repo_dir = bundle.main_path.parent_path();
-  if (repo_dir.empty()) return;
+  // R19 P1-1: Normalize bare relative filenames (`model.fitq`) to `.` so `parent_path().empty()` never skips checks!
+  const fs::path repo_dir = normalized_parent_dir(bundle.main_path);
   validate_cache_bundle_provenance_impl(repo_dir, bundle, /*requested_rev=*/"",
                                         require_fitq_tokenizer,
                                         /*only_same_dir_companions=*/true);
+}
+
+FitqStaleConfigAudit audit_stale_fitq_configs(const std::filesystem::path& repo_dir,
+                                              const std::vector<std::string>& selected_remote_names,
+                                              std::string_view target_commit_sha) {
+  FitqStaleConfigAudit out;
+  std::error_code ec;
+  if (repo_dir.empty() || !fs::is_directory(repo_dir, ec)) return out;
+  std::set<std::string> sel_low;
+  for (const auto& fn : selected_remote_names) sel_low.insert(to_lower_ascii(fn));
+  const std::string target_sha_low = to_lower_ascii(target_commit_sha);
+
+  for (const char* cfg_name : {"config.json", "tokenizer_config.json", "generation_config.json"}) {
+    if (sel_low.count(cfg_name) > 0) continue;
+    std::error_code cec;
+    const fs::path cp = repo_dir / cfg_name;
+    if (!fs::is_regular_file(cp, cec)) continue;
+
+    // R19 P0-1: NEVER classify a local FITQ config JSON as auto-deletable unless a `.axd_rev`/`.vx_rev`
+    // sidecar proves it is an unmodified artifact of a previous pull (valid commit SHA + exact byte size
+    // + matching SHA-256 when field 1 is a 64-hex digest). Preserve all user-authored or user-modified configs!
+    const uint64_t fsz = fs::file_size(cp, cec);
+    const std::string tok = read_rev_sidecar_first_line(cp);
+    const std::string f_sha = (!cec && !tok.empty()) ? extract_sidecar_commit_sha(tok, fsz) : std::string();
+    bool confirmed_pull_managed = !f_sha.empty() && is_hex_str_of_len_local(f_sha, 40);
+    if (confirmed_pull_managed && !target_sha_low.empty() && f_sha == target_sha_low) {
+      // Sidecar claims the target revision itself even though remote tree does not contain this file -> do not auto-delete.
+      confirmed_pull_managed = false;
+    }
+    if (confirmed_pull_managed) {
+      const std::string cid = extract_sidecar_content_id(tok);
+      if (is_hex_str_of_len_local(cid, 64)) {
+        try {
+          if (sha256_file_hex(cp) != cid) confirmed_pull_managed = false;
+        } catch (const std::exception&) {
+          confirmed_pull_managed = false;
+        }
+      } else if (is_hex_str_of_len_local(cid, 40)) {
+        try {
+          if (git_blob_sha1_file_hex(cp) != cid) confirmed_pull_managed = false;
+        } catch (const std::exception&) {
+          confirmed_pull_managed = false;
+        }
+      } else {
+        // Sidecar lacks a verifiable 40-hex Git blob OID or 64-hex SHA-256 digest -> NEVER auto-delete!
+        confirmed_pull_managed = false;
+      }
+    }
+    if (confirmed_pull_managed) {
+      out.managed_stale.push_back(cp);
+    } else {
+      out.unmanaged_conflicts.push_back(cp);
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> select_remote_weight_filenames(const std::vector<std::string>& all_weight_names,
+                                                        std::string_view filter,
+                                                        bool auto_drafter,
+                                                        bool auto_vision,
+                                                        std::string_view repo_id,
+                                                        std::vector<std::string>* out_filter_matched) {
+  if (out_filter_matched) out_filter_matched->clear();
+  auto classify_comp_hint = [](std::string_view fname, bool& is_drafter, bool& is_vision) {
+    const std::string low = to_lower_ascii(fname);
+    const bool is_main_preset =
+        (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
+         low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
+    is_drafter = (!is_main_preset && (low.find("dflash") != std::string::npos || low.find("drafter") != std::string::npos));
+    is_vision = (low.find("mmproj") != std::string::npos ||
+                 (low.find("vision") != std::string::npos && low.find("instruct") == std::string::npos &&
+                  low.find("chat") == std::string::npos));
+  };
+
+  std::vector<std::string> initial_sel_names;
+  if (!filter.empty()) {
+    const SplitNameInfo fsi = parse_split_gguf_name(std::string(filter));
+    const std::string fl = to_lower_ascii(filter);
+    const std::string fstem_low = to_lower_ascii(fsi.base_stem);
+    std::string avail_files;
+    std::vector<std::string> matched_enabled;
+    std::vector<std::string> matched_all;
+    std::vector<std::string> auto_comps;
+    for (const auto& fn : all_weight_names) {
+      if (!avail_files.empty()) avail_files += ", ";
+      avail_files += fn;
+      const std::string low = to_lower_ascii(fn);
+      bool matches_filter = false;
+      if (fsi.is_split) {
+        const SplitNameInfo rsi = parse_split_gguf_name(fn);
+        matches_filter = rsi.is_split && to_lower_ascii(rsi.base_stem) == fstem_low &&
+                         rsi.shard_total == fsi.shard_total;
+      } else {
+        matches_filter = (low.find(fl) != std::string::npos);
+      }
+      bool likely_drafter = false, likely_vision = false;
+      classify_comp_hint(fn, likely_drafter, likely_vision);
+      const bool disabled_comp = (!auto_drafter && likely_drafter) || (!auto_vision && likely_vision);
+      const bool enabled_comp = (auto_drafter && likely_drafter) || (auto_vision && likely_vision);
+      if (matches_filter) {
+        matched_all.push_back(fn);
+        if (!disabled_comp) matched_enabled.push_back(fn);
+      } else if (enabled_comp) {
+        auto_comps.push_back(fn);
+      }
+    }
+    const auto& chosen_matches = !matched_enabled.empty() ? matched_enabled : matched_all;
+    if (chosen_matches.empty()) {
+      vx::fail("axd pull: no GGUF / FITQ file matching ':{}' in '{}' (available: {})",
+               filter, repo_id, avail_files.empty() ? "none" : avail_files);
+    }
+    initial_sel_names = chosen_matches;
+    if (out_filter_matched) *out_filter_matched = chosen_matches;
+    for (const auto& c : auto_comps) initial_sel_names.push_back(c);
+  } else {
+    for (const auto& fn : all_weight_names) {
+      bool likely_drafter = false, likely_vision = false;
+      classify_comp_hint(fn, likely_drafter, likely_vision);
+      const bool disabled_comp = (!auto_drafter && likely_drafter) || (!auto_vision && likely_vision);
+      if (!disabled_comp) initial_sel_names.push_back(fn);
+    }
+    if (initial_sel_names.empty()) initial_sel_names = all_weight_names;
+  }
+  return initial_sel_names;
 }
 
 std::string resolve_router_primary_model_id(const std::vector<DiscoveredBundle>& catalog,
@@ -2314,47 +2612,10 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     by_name[rf.local_name] = rf;
   }
 
-  std::vector<std::string> initial_sel_names;
-  std::set<std::string> filter_matched_names;
-  if (!spec.filter.empty()) {
-    const SplitNameInfo fsi = parse_split_gguf_name(spec.filter);
-    const std::string fl = to_lower_ascii(spec.filter);
-    const std::string fstem_low = to_lower_ascii(fsi.base_stem);
-    std::string avail_files;
-    for (const auto& rf : weight_files) {
-      if (!avail_files.empty()) avail_files += ", ";
-      avail_files += rf.local_name;
-      const std::string low = to_lower_ascii(rf.local_name);
-      bool matches_filter = false;
-      if (fsi.is_split) {
-        const SplitNameInfo rsi = parse_split_gguf_name(rf.local_name);
-        matches_filter = rsi.is_split && to_lower_ascii(rsi.base_stem) == fstem_low &&
-                         rsi.shard_total == fsi.shard_total;
-      } else {
-        matches_filter = (low.find(fl) != std::string::npos);
-      }
-      const bool is_main_preset =
-          (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
-           low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
-      const bool likely_drafter =
-          (!is_main_preset && (low.find("dflash") != std::string::npos || low.find("drafter") != std::string::npos));
-      const bool likely_vision =
-          (low.find("mmproj") != std::string::npos || low.find("vision") != std::string::npos);
-      const bool likely_comp = (opts.auto_drafter && likely_drafter) || (opts.auto_vision && likely_vision);
-      if (matches_filter) {
-        initial_sel_names.push_back(rf.local_name);
-        filter_matched_names.insert(rf.local_name);
-      } else if (likely_comp) {
-        initial_sel_names.push_back(rf.local_name);
-      }
-    }
-    if (filter_matched_names.empty()) {
-      vx::fail("axd pull: no GGUF / FITQ file matching ':{}' in '{}' (available: {})",
-               spec.filter, spec.repo_id(), avail_files.empty() ? "none" : avail_files);
-    }
-  } else {
-    initial_sel_names = all_weight_names;
-  }
+  std::vector<std::string> matched_vec;
+  const std::vector<std::string> initial_sel_names = select_remote_weight_filenames(
+      all_weight_names, spec.filter, opts.auto_drafter, opts.auto_vision, spec.repo_id(), &matched_vec);
+  std::set<std::string> filter_matched_names(matched_vec.begin(), matched_vec.end());
 
   const std::vector<std::string> expanded_names = expand_and_validate_split_selection(all_weight_names, initial_sel_names);
   std::vector<RemoteFile> selected;
@@ -2521,30 +2782,33 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   }
 
-  // R18 P1-1: Collect any stale leftover FITQ loader config JSONs (`config.json`, `tokenizer_config.json`,
-  // `generation_config.json`) on disk in `repo_dir` that were removed in the target revision so an older
-  // `@v1` `generation_config.json` never poisons a `@v2` FITQ pull!
-  auto find_stale_fitq_configs = [&]() -> std::vector<fs::path> {
-    std::vector<fs::path> stale;
-    if (!selected_has_fitq || !fs::is_directory(repo_dir, ec)) return stale;
-    std::set<std::string> sel_low;
-    for (const auto& rf : selected) sel_low.insert(to_lower_ascii(rf.local_name));
-    for (const char* cfg_name : {"config.json", "tokenizer_config.json", "generation_config.json"}) {
-      if (sel_low.count(cfg_name) > 0) continue;
-      std::error_code cec;
-      const fs::path cp = repo_dir / cfg_name;
-      if (fs::is_regular_file(cp, cec)) {
-        stale.push_back(cp);
-      }
+  // R19 P0-1: Audit local FITQ config JSONs absent from remote selection:
+  // - `managed_stale` (verified unmodified artifacts of a previous pull via `.axd_rev`/`.vx_rev`) may be removed atomically.
+  // - `unmanaged_conflicts` (user-authored or user-modified files) are NEVER auto-deleted; abort cleanly preserving them!
+  std::vector<std::string> selected_names_for_audit;
+  selected_names_for_audit.reserve(selected.size());
+  for (const auto& rf : selected) selected_names_for_audit.push_back(rf.local_name);
+
+  auto check_fitq_stale_configs = [&]() -> FitqStaleConfigAudit {
+    if (!selected_has_fitq || !fs::is_directory(repo_dir, ec)) return {};
+    const auto aud = audit_stale_fitq_configs(
+        repo_dir, selected_names_for_audit, has_immutable_rev ? std::string_view(pinned_rev) : std::string_view());
+    if (!aud.unmanaged_conflicts.empty()) {
+      vx::fail("axd pull: local FITQ config '{}' in '{}' is not managed by the pulled revision "
+               "(user-authored or locally modified); preserving file untouched instead of deleting it. "
+               "Remove/move it, or copy the bundle into a separate unmanaged local directory to customize config files.",
+               vx::platform::path_to_utf8(aud.unmanaged_conflicts.front().filename()),
+               vx::platform::path_to_utf8(repo_dir));
     }
-    return stale;
+    return aud;
   };
 
   // Read-only fast path: if every selected file is ALREADY cryptographically/provenance-verified on disk,
   // build the bundle directly from `verified_selected_paths` WITHOUT mutating anything unless a sidecar refresh
-  // or stale FITQ config removal is needed (committed atomically under `RepoPullLock`!).
+  // or pull-managed stale FITQ config removal is needed (committed atomically under `RepoPullLock`!).
   if (fs::is_directory(repo_dir, ec)) {
-    bool all_cached = find_stale_fitq_configs().empty();
+    const auto pre_stale_audit = check_fitq_stale_configs();
+    bool all_cached = pre_stale_audit.managed_stale.empty();
     bool any_sidecar_refresh = false;
     std::unordered_map<std::string, fs::path> cached_paths;
     if (all_cached) {
@@ -2584,6 +2848,10 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
                 std::error_code tec;
                 const fs::path tok_p = repo_dir / "tokenizer.json";
                 if (!fs::is_regular_file(tok_p, tec) || fs::file_size(tok_p, tec) == 0) return false;
+                const auto re_aud = audit_stale_fitq_configs(
+                    repo_dir, selected_names_for_audit,
+                    has_immutable_rev ? std::string_view(pinned_rev) : std::string_view());
+                if (!re_aud.unmanaged_conflicts.empty() || !re_aud.managed_stale.empty()) return false;
               }
               return true;
             },
@@ -2815,8 +3083,17 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
              spec.filter, spec.repo_id());
   }
 
-  // Stage removal of any stale FITQ config JSONs (and their sidecars) removed in the target revision:
-  for (const auto& sp : find_stale_fitq_configs()) {
+  // Re-audit under `RepoPullLock` right before commit: fail loudly if any user-authored/modified FITQ config
+  // exists (preserving it untouched!), and stage removal ONLY for confirmed pull-managed stale configs + sidecars!
+  const auto locked_stale_audit = [&]() {
+    try {
+      return check_fitq_stale_configs();
+    } catch (...) {
+      cleanup_staged_on_error();
+      throw;
+    }
+  }();
+  for (const auto& sp : locked_stale_audit.managed_stale) {
     staged_removals.push_back(sp);
     for (const char* sfx : {".axd_rev", ".vx_rev"}) {
       fs::path mp = sp;
