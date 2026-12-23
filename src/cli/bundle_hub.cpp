@@ -231,7 +231,8 @@ SplitNameInfo parse_split_gguf_name(const std::string& filename) {
 int run_curl_process(const std::vector<std::string>& args,
                      std::string_view stdin_config,
                      std::string* stdout_capture,
-                     bool inherit_stderr) {
+                     bool inherit_stderr,
+                     size_t max_capture_bytes = 0) {
 #if defined(_WIN32)
   auto quote_win_arg = [](const std::string& a) -> std::string {
     if (!a.empty() && a.find_first_of(" \t\n\v\"") == std::string::npos) return a;
@@ -321,7 +322,14 @@ int run_curl_process(const std::vector<std::string>& args,
     char buf[8192];
     DWORD nread = 0;
     while (ReadFile(out_rd, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
-      stdout_capture->append(buf, nread);
+      if (max_capture_bytes > 0) {
+        if (stdout_capture->size() >= max_capture_bytes) break;
+        const size_t take = std::min<size_t>(static_cast<size_t>(nread), max_capture_bytes - stdout_capture->size());
+        stdout_capture->append(buf, take);
+        if (stdout_capture->size() >= max_capture_bytes) break;
+      } else {
+        stdout_capture->append(buf, nread);
+      }
     }
     CloseHandle(out_rd);
   }
@@ -389,7 +397,14 @@ int run_curl_process(const std::vector<std::string>& args,
     while (true) {
       const ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
       if (n <= 0) break;
-      stdout_capture->append(buf, static_cast<size_t>(n));
+      if (max_capture_bytes > 0) {
+        if (stdout_capture->size() >= max_capture_bytes) break;
+        const size_t take = std::min<size_t>(static_cast<size_t>(n), max_capture_bytes - stdout_capture->size());
+        stdout_capture->append(buf, take);
+        if (stdout_capture->size() >= max_capture_bytes) break;
+      } else {
+        stdout_capture->append(buf, static_cast<size_t>(n));
+      }
     }
     ::close(out_pipe[0]);
   }
@@ -1076,6 +1091,222 @@ HfRepoSpec parse_hf_spec(std::string_view raw, bool allow_bare) {
   out.revision = revision;
   out.filter = filter;
   return out;
+}
+
+GgufRole classify_gguf_role_from_header_bytes(const uint8_t* data,
+                                              size_t len,
+                                              std::string_view filename,
+                                              std::string* out_arch) {
+  if (!data || len < 24) return GgufRole::Unknown;
+  auto read_u32 = [&](size_t& off, uint32_t& out) -> bool {
+    if (off + 4 > len) return false;
+    std::memcpy(&out, data + off, 4);
+    off += 4;
+    return true;
+  };
+  auto read_u64 = [&](size_t& off, uint64_t& out) -> bool {
+    if (off + 8 > len) return false;
+    std::memcpy(&out, data + off, 8);
+    off += 8;
+    return true;
+  };
+  auto read_str = [&](size_t& off, std::string& out, size_t max_len) -> bool {
+    uint64_t slen = 0;
+    if (!read_u64(off, slen) || slen > max_len || slen > len - off) return false;
+    out.assign(reinterpret_cast<const char*>(data + off), static_cast<size_t>(slen));
+    off += static_cast<size_t>(slen);
+    return true;
+  };
+  auto scalar_width = [](uint32_t t) -> size_t {
+    switch (t) {
+      case 0: case 1: case 7: return 1;        // U8, I8, BOOL
+      case 2: case 3: return 2;                // U16, I16
+      case 4: case 5: case 6: return 4;        // U32, I32, F32
+      case 10: case 11: case 12: return 8;     // U64, I64, F64
+      default: return 0;
+    }
+  };
+  std::function<bool(size_t&, uint32_t, int)> skip_val = [&](size_t& off, uint32_t t, int depth) -> bool {
+    if (depth > 4) return false;
+    const size_t sw = scalar_width(t);
+    if (sw > 0) {
+      if (sw > len - off) return false;
+      off += sw;
+      return true;
+    }
+    if (t == 8) {  // STRING
+      uint64_t slen = 0;
+      if (!read_u64(off, slen) || slen > len - off) return false;
+      off += static_cast<size_t>(slen);
+      return true;
+    }
+    if (t == 9) {  // ARRAY
+      uint32_t elem_t = 0;
+      uint64_t count = 0;
+      if (!read_u32(off, elem_t) || !read_u64(off, count)) return false;
+      const size_t ew = scalar_width(elem_t);
+      if (ew > 0) {
+        if (count > (len - off) / ew) return false;
+        off += static_cast<size_t>(count) * ew;
+        return true;
+      }
+      if (count > (1ull << 24)) return false;
+      for (uint64_t k = 0; k < count; ++k) {
+        if (!skip_val(off, elem_t, depth + 1)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  size_t off = 0;
+  uint32_t magic = 0, version = 0;
+  uint64_t n_tensors = 0, n_kv = 0;
+  if (!read_u32(off, magic) || magic != 0x46554747u) return GgufRole::Unknown;  // "GGUF"
+  if (!read_u32(off, version) || (version != 2u && version != 3u)) return GgufRole::Unknown;
+  if (!read_u64(off, n_tensors) || !read_u64(off, n_kv) || n_kv > (1ull << 20)) return GgufRole::Unknown;
+  (void)n_tensors;
+
+  std::string arch;
+  std::string gen_type;
+  bool is_adapter = false;
+  bool has_vision_marker = false;
+  bool has_dflash_marker = false;
+  bool has_tokenizer_tokens = false;
+  std::set<std::string> block_count_keys;
+  bool truncated = false;
+
+  for (uint64_t i = 0; i < n_kv; ++i) {
+    std::string key;
+    uint32_t vtype = 0;
+    if (!read_str(off, key, 65536) || !read_u32(off, vtype)) {
+      truncated = true;
+      break;
+    }
+    if (key == "adapter.type" || key == "adapter.lora.alpha") {
+      is_adapter = true;
+    } else if (key == "clip.has_vision_encoder" || key == "vision.block_count" ||
+               key == "clip.vision.block_count" || key == "gemma4.vision.block_count" ||
+               key == "muse.vision.block_count") {
+      has_vision_marker = true;
+    } else if (key == "dflash.block_count" || key == "dflash.target_layer_ids" ||
+               key == "dflash.target_layers" || key == "dflash.mask_token_id") {
+      has_dflash_marker = true;
+    } else if (key == "tokenizer.ggml.tokens") {
+      has_tokenizer_tokens = true;
+    } else if (key.ends_with(".block_count")) {
+      block_count_keys.insert(key);
+    }
+
+    if (key == "general.architecture" && vtype == 8u) {
+      if (!read_str(off, arch, 4096)) {
+        truncated = true;
+        break;
+      }
+      continue;
+    }
+    if (key == "general.type" && vtype == 8u) {
+      if (!read_str(off, gen_type, 4096)) {
+        truncated = true;
+        break;
+      }
+      continue;
+    }
+    if (!skip_val(off, vtype, 0)) {
+      truncated = true;
+      break;
+    }
+  }
+
+  if (out_arch && !arch.empty()) *out_arch = arch;
+  const std::string arch_low = to_lower_ascii(arch);
+  std::string fn_low = to_lower_ascii(filename);
+  if (fn_low.ends_with(".axd_dl")) fn_low.resize(fn_low.size() - 7);
+
+  if (is_adapter || to_lower_ascii(gen_type) == "adapter") return GgufRole::LoraAdapter;
+  if (arch_low == "clip" || arch_low.find("vision") != std::string::npos || has_vision_marker) {
+    return GgufRole::VisionMmproj;
+  }
+  if (arch_low.find("dflash") != std::string::npos || has_dflash_marker) {
+    return GgufRole::DFlashDrafter;
+  }
+  if (has_tokenizer_tokens) {
+    return GgufRole::MainModel;
+  }
+  if (!arch.empty() && block_count_keys.count(arch + ".block_count") > 0) {
+    // Only infer VisionMmproj from absence of `tokenizer.ggml.tokens` when we parsed ALL KV keys without truncation!
+    if (!truncated) {
+      if (fn_low.find("mmproj") != std::string::npos || fn_low.find("vision") != std::string::npos) {
+        return GgufRole::VisionMmproj;
+      }
+      return GgufRole::MainModel;
+    }
+  }
+  return GgufRole::Unknown;
+}
+
+GgufRole classify_gguf_role_from_file_header(const std::filesystem::path& path, std::string* out_arch) {
+  std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(path.filename()));
+  if (fn_low.ends_with(".axd_dl")) fn_low.resize(fn_low.size() - 7);
+  if (fn_low.ends_with(".fitq")) {
+    std::string farch;
+    if (peek_fitq_metadata(path, &farch, nullptr, nullptr)) {
+      if (out_arch) *out_arch = farch;
+    }
+    return GgufRole::MainModel;
+  }
+
+  constexpr size_t kPeekBytes = 262144;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return GgufRole::Unknown;
+  std::vector<uint8_t> buf(kPeekBytes);
+  in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  const auto got = static_cast<size_t>(in.gcount());
+  if (got < 24) return GgufRole::Unknown;
+  const GgufRole r = classify_gguf_role_from_header_bytes(buf.data(), got, fn_low, out_arch);
+  if (r != GgufRole::Unknown) return r;
+
+  // If leading 256 KiB truncated before role-defining KV entries on a local file, inspect full GGUF KV table
+  // via read_shard() WITHOUT falling back to filename guessing!
+  try {
+    const auto sh = vx::gguf::read_shard(path, 0);
+    auto find_kv = [&](std::string_view k) -> const vx::gguf::Value* {
+      for (const auto& [kk, vv] : sh.kv) {
+        if (kk == k) return &vv;
+      }
+      return nullptr;
+    };
+    std::string arch;
+    if (const auto* av = find_kv("general.architecture"); av && av->type == vx::gguf::ValueType::STRING) {
+      arch = av->s;
+    }
+    if (out_arch && !arch.empty()) *out_arch = arch;
+    const std::string arch_low = to_lower_ascii(arch);
+    if (const auto* gt = find_kv("general.type"); gt && gt->type == vx::gguf::ValueType::STRING) {
+      if (to_lower_ascii(gt->s) == "adapter") return GgufRole::LoraAdapter;
+    }
+    if (find_kv("adapter.type") != nullptr || find_kv("adapter.lora.alpha") != nullptr) return GgufRole::LoraAdapter;
+    if (arch_low == "clip" || arch_low.find("vision") != std::string::npos ||
+        find_kv("clip.has_vision_encoder") != nullptr || find_kv("vision.block_count") != nullptr ||
+        find_kv("clip.vision.block_count") != nullptr || find_kv("gemma4.vision.block_count") != nullptr ||
+        find_kv("muse.vision.block_count") != nullptr) {
+      return GgufRole::VisionMmproj;
+    }
+    if (arch_low.find("dflash") != std::string::npos || find_kv("dflash.block_count") != nullptr ||
+        find_kv("dflash.target_layer_ids") != nullptr || find_kv("dflash.target_layers") != nullptr ||
+        find_kv("dflash.mask_token_id") != nullptr) {
+      return GgufRole::DFlashDrafter;
+    }
+    if (find_kv("tokenizer.ggml.tokens") != nullptr) return GgufRole::MainModel;
+    if (!arch.empty() && find_kv(arch + ".block_count") != nullptr) {
+      if (fn_low.find("mmproj") != std::string::npos || fn_low.find("vision") != std::string::npos) {
+        return GgufRole::VisionMmproj;
+      }
+      return GgufRole::MainModel;
+    }
+  } catch (const std::exception&) {
+  }
+  return GgufRole::Unknown;
 }
 
 GgufRole classify_gguf_role(const std::filesystem::path& path,
@@ -2243,23 +2474,25 @@ FitqStaleConfigAudit audit_stale_fitq_configs(const std::filesystem::path& repo_
   return out;
 }
 
-std::vector<std::string> select_remote_weight_filenames(const std::vector<std::string>& all_weight_names,
-                                                        std::string_view filter,
-                                                        bool auto_drafter,
-                                                        bool auto_vision,
-                                                        std::string_view repo_id,
-                                                        std::vector<std::string>* out_filter_matched) {
+std::vector<std::string> select_remote_weight_filenames(
+    const std::vector<std::string>& all_weight_names,
+    std::string_view filter,
+    bool auto_drafter,
+    bool auto_vision,
+    std::string_view repo_id,
+    std::vector<std::string>* out_filter_matched,
+    std::vector<std::string>* out_ambiguous_vision_cands) {
   if (out_filter_matched) out_filter_matched->clear();
+  if (out_ambiguous_vision_cands) out_ambiguous_vision_cands->clear();
 
-  // R20 P1-2 & P1-3: Separate three distinct filename policies cleanly:
+  // R20 P1-2 & P1-3 + R21 P1-1: Separate filename policies cleanly:
   // 1. `.fitq` is ALWAYS a MainModel (matches `classify_gguf_role()`) — never classified as a companion.
-  // 2. Active companion auto-inclusion (when `:filter` is used and `auto_vision`/`auto_drafter` is enabled):
-  //    use broad `.gguf` candidate discovery (including e.g. `gemma4-instruct-vision-f16.gguf`) and let
-  //    post-download GGUF header metadata decide exact compatibility.
-  // 3. Disabled companion exclusion (when `--no-vision`/`--no-drafter` is set): ONLY exclude unambiguous
-  //    companion `.gguf` files (`mmproj`, `projector`, `vision_encoder`/`vision-encoder`, `vision_tower`/
-  //    `vision-tower`, `dflash`, `drafter`) so ambiguous VLM main GGUFs (`gemma4-vision-Q4.gguf`,
-  //    `Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf`) are NEVER dropped before header inspection!
+  // 2. Definite companions (`mmproj`, `projector`, `vision_encoder`/`vision-encoder`, `vision_tower`/
+  //    `vision-tower`, `dflash`, `drafter`) are auto-included when enabled and excluded when disabled.
+  // 3. Ambiguous `"vision"` GGUF candidates (neither direct filter matches nor definite vision cues, e.g.,
+  //    both `gemma4-instruct-vision-f16.gguf` and `Llama-3.2-11B-Vision-Instruct-Q8_0.gguf`) are recorded in
+  //    `out_ambiguous_vision_cands` so `filter_ambiguous_vision_candidates()` verifies their GGUF header
+  //    BEFORE downloading or refreshing `.axd_rev`!
   struct RemoteRoleHints {
     bool active_drafter_cand = false;
     bool active_vision_cand = false;
@@ -2299,6 +2532,7 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
     std::vector<std::string> matched_enabled;
     std::vector<std::string> matched_disabled;
     std::vector<std::string> auto_comps;
+    std::vector<std::string> ambig_vis;
     for (const auto& fn : all_weight_names) {
       if (!avail_files.empty()) avail_files += ", ";
       avail_files += fn;
@@ -2320,6 +2554,10 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
         else matched_enabled.push_back(fn);
       } else if (enabled_comp) {
         auto_comps.push_back(fn);
+        if (auto_vision && h.active_vision_cand && !h.definite_vision_comp &&
+            !(auto_drafter && h.definite_drafter_comp)) {
+          ambig_vis.push_back(fn);
+        }
       }
     }
     // R20 P2-2: Never pull definitely-disabled companions back in when filter matched only disabled companions!
@@ -2339,6 +2577,7 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
     }
     initial_sel_names = matched_enabled;
     if (out_filter_matched) *out_filter_matched = matched_enabled;
+    if (out_ambiguous_vision_cands) *out_ambiguous_vision_cands = std::move(ambig_vis);
     for (const auto& c : auto_comps) initial_sel_names.push_back(c);
   } else {
     for (const auto& fn : all_weight_names) {
@@ -2353,6 +2592,197 @@ std::vector<std::string> select_remote_weight_filenames(const std::vector<std::s
     }
   }
   return initial_sel_names;
+}
+
+std::vector<std::string> filter_ambiguous_vision_candidates(
+    const std::vector<std::string>& expanded_names,
+    const std::vector<std::string>& filter_matched_names,
+    const std::vector<std::string>& ambiguous_vision_cands,
+    const std::filesystem::path& repo_dir,
+    const std::function<GgufRole(std::string_view filename)>& remote_role_probe,
+    const std::unordered_map<std::string, uint64_t>* remote_sizes) {
+  if (ambiguous_vision_cands.empty()) return expanded_names;
+
+  std::set<std::string> direct_set(filter_matched_names.begin(), filter_matched_names.end());
+  std::set<std::pair<std::string, int>> direct_split_groups;
+  for (const auto& fn : direct_set) {
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split) direct_split_groups.insert({si.base_stem, si.shard_total});
+  }
+  for (const auto& fn : expanded_names) {
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split && direct_split_groups.count({si.base_stem, si.shard_total}) > 0) {
+      direct_set.insert(fn);
+    }
+  }
+
+  std::set<std::string> ambig_set;
+  std::set<std::pair<std::string, int>> ambig_split_groups;
+  for (const auto& fn : ambiguous_vision_cands) {
+    if (direct_set.count(fn) > 0) continue;
+    ambig_set.insert(fn);
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split) ambig_split_groups.insert({si.base_stem, si.shard_total});
+  }
+  std::map<std::pair<std::string, int>, std::string> split_shard1;
+  for (const auto& fn : expanded_names) {
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (!si.is_split) continue;
+    const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+    if (ambig_split_groups.count(gk) > 0 && direct_set.count(fn) == 0) {
+      ambig_set.insert(fn);
+      if (si.shard_no == 1) split_shard1[gk] = fn;
+    }
+  }
+  if (ambig_set.empty()) return expanded_names;
+
+  std::unordered_map<std::string, GgufRole> probed_role;
+  auto resolve_role = [&](const std::string& probe_fn) -> GgufRole {
+    if (const auto it = probed_role.find(probe_fn); it != probed_role.end()) return it->second;
+    GgufRole local_role = GgufRole::Unknown;
+    uint64_t local_sz = 0;
+    if (!repo_dir.empty()) {
+      std::error_code lec;
+      const fs::path lp = repo_dir / vx::platform::utf8_path(probe_fn);
+      if (fs::is_regular_file(lp, lec) && !lec) {
+        local_sz = fs::file_size(lp, lec);
+        if (!lec && local_sz > 0) {
+          local_role = classify_gguf_role_from_file_header(lp);
+        }
+      }
+    }
+    uint64_t expected_sz = 0;
+    if (remote_sizes) {
+      if (const auto sit = remote_sizes->find(probe_fn); sit != remote_sizes->end()) expected_sz = sit->second;
+    }
+    GgufRole resolved = GgufRole::Unknown;
+    if (local_role != GgufRole::Unknown && (expected_sz == 0 || local_sz == expected_sz)) {
+      resolved = local_role;
+    } else if (remote_role_probe) {
+      resolved = remote_role_probe(probe_fn);
+      if (resolved == GgufRole::Unknown && local_role != GgufRole::Unknown) {
+        resolved = local_role;
+      }
+    } else {
+      resolved = local_role;
+    }
+    probed_role[probe_fn] = resolved;
+    return resolved;
+  };
+
+  std::vector<std::string> out;
+  out.reserve(expanded_names.size());
+  for (const auto& fn : expanded_names) {
+    if (ambig_set.count(fn) == 0 || direct_set.count(fn) > 0) {
+      out.push_back(fn);
+      continue;
+    }
+    std::string probe_fn = fn;
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split) {
+      const auto it = split_shard1.find({si.base_stem, si.shard_total});
+      if (it != split_shard1.end()) probe_fn = it->second;
+    }
+    const GgufRole role = resolve_role(probe_fn);
+    // Drop any ambiguous candidate whose GGUF header confirms it is NOT a VisionMmproj (e.g. another
+    // quantization MainModel like `Llama-3.2-11B-Vision-Instruct-Q8_0.gguf`) so it is NEVER downloaded
+    // and its cached `.axd_rev` is NEVER touched! Keep `VisionMmproj` (and `Unknown` for post-stage check).
+    if (role == GgufRole::VisionMmproj || role == GgufRole::Unknown) {
+      out.push_back(fn);
+    }
+  }
+  return out;
+}
+
+void prune_non_vision_ambiguous_staged(
+    const std::filesystem::path& repo_dir,
+    const std::vector<std::string>& ambiguous_remaining_names,
+    const std::unordered_map<std::string, std::filesystem::path>& staged_or_live_path,
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& staged_swaps,
+    std::vector<std::filesystem::path>& staged_removals,
+    std::vector<std::filesystem::path>& temp_meta_files,
+    std::vector<std::filesystem::path>& verified_selected_paths) {
+  if (ambiguous_remaining_names.empty()) return;
+
+  std::map<std::pair<std::string, int>, std::string> split_shard1;
+  for (const auto& fn : ambiguous_remaining_names) {
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split && si.shard_no == 1) split_shard1[{si.base_stem, si.shard_total}] = fn;
+  }
+
+  std::unordered_map<std::string, GgufRole> checked_role;
+  std::set<std::string> drop_names;
+  for (const auto& fn : ambiguous_remaining_names) {
+    std::string probe_fn = fn;
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split) {
+      if (const auto sit = split_shard1.find({si.base_stem, si.shard_total}); sit != split_shard1.end()) {
+        probe_fn = sit->second;
+      }
+    }
+    GgufRole role = GgufRole::Unknown;
+    if (const auto cit = checked_role.find(probe_fn); cit != checked_role.end()) {
+      role = cit->second;
+    } else {
+      if (const auto pit = staged_or_live_path.find(probe_fn); pit != staged_or_live_path.end()) {
+        role = classify_gguf_role_from_file_header(pit->second);
+      }
+      checked_role[probe_fn] = role;
+    }
+    if (role != GgufRole::VisionMmproj) {
+      drop_names.insert(fn);
+    }
+  }
+  if (drop_names.empty()) return;
+
+  auto matches_any_target = [](const fs::path& p, const std::vector<fs::path>& targets) -> bool {
+    for (const auto& t : targets) {
+      if (same_canonical_file_path(p, t)) return true;
+    }
+    return false;
+  };
+
+  std::vector<fs::path> drop_dsts;
+  std::vector<fs::path> drop_provs;
+  std::vector<fs::path> drop_metas;
+  for (const auto& fn : drop_names) {
+    drop_dsts.push_back(repo_dir / vx::platform::utf8_path(fn));
+    drop_provs.push_back(repo_dir / vx::platform::utf8_path(fn + ".axd_rev"));
+    drop_metas.push_back(repo_dir / vx::platform::utf8_path(fn + ".axd_dl.meta"));
+  }
+
+  std::error_code rec;
+  staged_swaps.erase(
+      std::remove_if(staged_swaps.begin(), staged_swaps.end(),
+                     [&](const std::pair<fs::path, fs::path>& sw) {
+                       if (matches_any_target(sw.second, drop_dsts) ||
+                           matches_any_target(sw.second, drop_provs)) {
+                         fs::remove(sw.first, rec);
+                         return true;
+                       }
+                       return false;
+                     }),
+      staged_swaps.end());
+  staged_removals.erase(
+      std::remove_if(staged_removals.begin(), staged_removals.end(),
+                     [&](const fs::path& p) {
+                       return matches_any_target(p, drop_dsts) || matches_any_target(p, drop_provs);
+                     }),
+      staged_removals.end());
+  temp_meta_files.erase(
+      std::remove_if(temp_meta_files.begin(), temp_meta_files.end(),
+                     [&](const fs::path& p) {
+                       if (matches_any_target(p, drop_metas)) {
+                         fs::remove(p, rec);
+                         return true;
+                       }
+                       return false;
+                     }),
+      temp_meta_files.end());
+  verified_selected_paths.erase(
+      std::remove_if(verified_selected_paths.begin(), verified_selected_paths.end(),
+                     [&](const fs::path& p) { return matches_any_target(p, drop_dsts); }),
+      verified_selected_paths.end());
 }
 
 std::string resolve_router_primary_model_id(const std::vector<DiscoveredBundle>& catalog,
@@ -2544,6 +2974,20 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     return run_curl_process(args, auth_cfg, &out_body, /*inherit_stderr=*/false);
   };
 
+  auto run_hf_range_peek = [&](const std::string& url, size_t max_bytes, std::string& out_body) -> bool {
+    const std::string range_arg = "0-" + std::to_string(max_bytes > 0 ? max_bytes - 1 : 0);
+    std::vector<std::string> args = {"-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "20",
+                                     "-r", range_arg, "-A", "AmpereXceed-Dense/0.8.1"};
+    if (!auth_cfg.empty()) {
+      args.push_back("-K");
+      args.push_back("-");
+    }
+    args.push_back(url);
+    out_body.clear();
+    const int prc = run_curl_process(args, auth_cfg, &out_body, /*inherit_stderr=*/false, max_bytes);
+    return !out_body.empty() && (prc == 0 || out_body.size() >= max_bytes);
+  };
+
   auto try_offline_fallback = [&](std::string_view effective_rev) -> std::pair<bool, DiscoveredBundle> {
     if (!fs::is_directory(repo_dir, ec)) return {false, {}};
     const auto existing = scan_model_entries_in_dir(repo_dir);
@@ -2679,11 +3123,51 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   }
 
   std::vector<std::string> matched_vec;
+  std::vector<std::string> ambig_vision_vec;
   const std::vector<std::string> initial_sel_names = select_remote_weight_filenames(
-      all_weight_names, spec.filter, opts.auto_drafter, opts.auto_vision, spec.repo_id(), &matched_vec);
+      all_weight_names, spec.filter, opts.auto_drafter, opts.auto_vision, spec.repo_id(),
+      &matched_vec, &ambig_vision_vec);
   std::set<std::string> filter_matched_names(matched_vec.begin(), matched_vec.end());
 
-  const std::vector<std::string> expanded_names = expand_and_validate_split_selection(all_weight_names, initial_sel_names);
+  const std::vector<std::string> raw_expanded_names =
+      expand_and_validate_split_selection(all_weight_names, initial_sel_names);
+
+  // R21 P1-1: Header-verify ambiguous heuristic `vision` candidates (cached locally OR via lightweight
+  // HTTP Range header peek) BEFORE building `selected`, so non-filter-matched MainModel quantizations
+  // (e.g. `Llama-3.2-11B-Vision-Instruct-Q8_0.gguf` during `:Q4_K_M`) are NEVER downloaded and NEVER
+  // have their cached `.axd_rev` overwritten!
+  std::unordered_map<std::string, uint64_t> remote_sizes_by_name;
+  remote_sizes_by_name.reserve(weight_files.size());
+  for (const auto& rf : weight_files) remote_sizes_by_name[rf.local_name] = rf.size;
+  auto remote_role_probe = [&](std::string_view fname) -> GgufRole {
+    const auto it = by_name.find(std::string(fname));
+    if (it == by_name.end()) return GgufRole::Unknown;
+    const std::string probe_url =
+        "https://huggingface.co/" + spec.repo_id() + "/resolve/" + pinned_rev + "/" + it->second.rpath;
+    std::string hdr_bytes;
+    constexpr size_t kGgufHeaderPeekBytes = 262144;
+    if (!run_hf_range_peek(probe_url, kGgufHeaderPeekBytes, hdr_bytes)) return GgufRole::Unknown;
+    return classify_gguf_role_from_header_bytes(
+        reinterpret_cast<const uint8_t*>(hdr_bytes.data()), hdr_bytes.size(), fname);
+  };
+  const std::vector<std::string> expanded_names = filter_ambiguous_vision_candidates(
+      raw_expanded_names, matched_vec, ambig_vision_vec, repo_dir, remote_role_probe, &remote_sizes_by_name);
+
+  std::set<std::string> ambig_input_set(ambig_vision_vec.begin(), ambig_vision_vec.end());
+  std::set<std::pair<std::string, int>> ambig_split_groups;
+  for (const auto& fn : ambig_vision_vec) {
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    if (si.is_split) ambig_split_groups.insert({si.base_stem, si.shard_total});
+  }
+  std::vector<std::string> remaining_ambig_names;
+  for (const auto& fn : expanded_names) {
+    if (filter_matched_names.count(fn) > 0) continue;
+    const SplitNameInfo si = parse_split_gguf_name(fn);
+    const bool is_ambig = ambig_input_set.count(fn) > 0 ||
+                          (si.is_split && ambig_split_groups.count({si.base_stem, si.shard_total}) > 0);
+    if (is_ambig) remaining_ambig_names.push_back(fn);
+  }
+
   std::vector<RemoteFile> selected;
   selected.reserve(expanded_names.size() + fitq_meta_files.size());
   bool selected_has_fitq = false;
@@ -3148,6 +3632,12 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     vx::fail("axd pull: files matching ':{}' in '{}' do not include a main GGUF / FITQ model (header check failed)",
              spec.filter, spec.repo_id());
   }
+
+  // R21 P1-1 defense-in-depth: if any non-filter-matched ambiguous `vision` candidate survived probing
+  // (e.g., server lacked HTTP Range) and its staged/live GGUF header is NOT `VisionMmproj`, discard its
+  // staged temp files and never commit or touch its `.axd_rev`!
+  prune_non_vision_ambiguous_staged(repo_dir, remaining_ambig_names, staged_or_live_path,
+                                    staged_swaps, staged_removals, temp_meta_files, verified_selected_paths);
 
   // Re-audit under `RepoPullLock` right before commit: fail loudly if any user-authored/modified FITQ config
   // exists (preserving it untouched!), and stage removal ONLY for confirmed pull-managed stale configs + sidecars!

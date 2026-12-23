@@ -7142,6 +7142,181 @@ void test_v080_usability_hub_protocols_and_webui() {
         AXD_EXPECT(threw_filt_dis && threw_unfilt_dis,
                    "R20 P2-2: selection refuses rather than restoring definitely-disabled companions on fallback");
       }
+
+      // R21 P1-1: `:filter` ambiguous `vision` heuristic MUST verify GGUF headers (both cached locally AND
+      // via remote Range probe, plus defense-in-depth post-stage pruning) so another MainModel quantization
+      // (`Llama-3.2-11B-Vision-Instruct-Q8_0.gguf`) is NEVER downloaded or has its `@v1` `.axd_rev` overwritten
+      // during `hf:org/repo@v2:Q4_K_M`, while true vision projectors (`gemma4-instruct-vision-f16.gguf`) ARE kept!
+      {
+        const fs::path r21_dir = reg_dir / "r21_p1_1_vision_filter";
+        fs::create_directories(r21_dir, ec);
+        auto has = [](const std::vector<std::string>& v, std::string_view s) {
+          return std::find(v.begin(), v.end(), s) != v.end();
+        };
+        auto read_bytes = [](const fs::path& p) -> std::vector<uint8_t> {
+          std::ifstream in(p, std::ios::binary);
+          return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+
+        // (a) Header-prefix parser (`classify_gguf_role_from_header_bytes`) handles complete headers,
+        //     truncated tokenizer arrays (e.g. 256 KiB Range peek of a 12 GB llama GGUF), true vision
+        //     projectors (`gemma4_vision` / `clip`), AND returns `Unknown` (never filename-guessing) on garbage!
+        const fs::path r21_q8_p = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf";
+        const fs::path r21_q4_p = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf";
+        const fs::path g4_vis_p = r21_dir / "gemma4-instruct-vision-f16.gguf";
+        const fs::path clip_vis_p = r21_dir / "gemma4-instruct-vision-clip.gguf";
+        write_meta_gguf(r21_q8_p, "llama", 40, 4096, /*has_tokens=*/true);
+        write_meta_gguf(r21_q4_p, "llama", 40, 4096, /*has_tokens=*/true);
+        write_meta_gguf(g4_vis_p, "gemma4_vision", 27, 1152, /*has_tokens=*/false);
+        write_meta_gguf(clip_vis_p, "clip", 27, 1152, /*has_tokens=*/false);
+
+        const auto q8_bytes = read_bytes(r21_q8_p);
+        const auto g4v_bytes = read_bytes(g4_vis_p);
+        const auto clip_bytes = read_bytes(clip_vis_p);
+        // Truncate right after the `tokenizer.ggml.tokens` key starts (simulating 256 KiB Range cutoff midway through huge vocab array!)
+        const size_t trunc_len = q8_bytes.size() > 8 ? q8_bytes.size() - 6 : q8_bytes.size();
+        const uint8_t bogus[32] = {0x00, 0x01, 0x02, 0x03};
+        AXD_EXPECT(axd::cli::classify_gguf_role_from_header_bytes(q8_bytes.data(), q8_bytes.size(),
+                                                                  "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf") ==
+                           axd::cli::GgufRole::MainModel &&
+                       axd::cli::classify_gguf_role_from_header_bytes(q8_bytes.data(), trunc_len,
+                                                                      "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf") ==
+                           axd::cli::GgufRole::MainModel &&
+                       axd::cli::classify_gguf_role_from_header_bytes(g4v_bytes.data(), g4v_bytes.size(),
+                                                                      "gemma4-instruct-vision-f16.gguf") ==
+                           axd::cli::GgufRole::VisionMmproj &&
+                       axd::cli::classify_gguf_role_from_header_bytes(clip_bytes.data(), clip_bytes.size(),
+                                                                      "gemma4-instruct-vision-clip.gguf") ==
+                           axd::cli::GgufRole::VisionMmproj &&
+                       axd::cli::classify_gguf_role_from_header_bytes(bogus, sizeof(bogus),
+                                                                      "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf") ==
+                           axd::cli::GgufRole::Unknown,
+                   "R21 P1-1(a): header-prefix classifier identifies MainModel (even truncated) vs VisionMmproj without filename guessing");
+
+        // (b) Exact Codex R21 repro: Q8_0 cached at `@v1`, pulling `@v2:Q4_K_M` (`auto_vision=true`):
+        //     `Q8_0` is marked ambiguous, header-checked locally (0 remote probes on cache-hit!), dropped completely,
+        //     leaving ONLY `{Q4_K_M, mmproj-f16.gguf}` so Q8_0's `@v1` `.axd_rev` stays intact for offline `@v1:Q8_0`!
+        const uint64_t q8_sz = fs::file_size(r21_q8_p, ec);
+        const fs::path q8_rev = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf.axd_rev";
+        const std::string q8_rev_v1 = sha_a + "|q8oid|" + std::to_string(q8_sz) + "|v1\n";
+        { std::ofstream o(q8_rev, std::ios::binary | std::ios::trunc); o << q8_rev_v1; }
+
+        const std::vector<std::string> vlm_repo = {
+            "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
+            "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf",
+            "mmproj-f16.gguf"};
+        std::vector<std::string> matched_q4, ambig_q4;
+        const auto init_q4 = axd::cli::select_remote_weight_filenames(
+            vlm_repo, "Q4_K_M", true, true, "org/vlm", &matched_q4, &ambig_q4);
+        int remote_probes_hit = 0;
+        const std::unordered_map<std::string, uint64_t> sizes_hit = {
+            {"Llama-3.2-11B-Vision-Instruct-Q8_0.gguf", q8_sz}};
+        const auto filtered_hit = axd::cli::filter_ambiguous_vision_candidates(
+            init_q4, matched_q4, ambig_q4, r21_dir,
+            [&](std::string_view) { ++remote_probes_hit; return axd::cli::GgufRole::VisionMmproj; },
+            &sizes_hit);
+        // Verify offline `@v1:Q8_0 --no-vision` still succeeds with intact `@v1` sidecar!
+        const auto off_q8 = axd::cli::discover_and_validate_offline_bundle(
+            r21_dir, "Q8_0", "v1", /*auto_drafter=*/false, /*auto_vision=*/false);
+        AXD_EXPECT(matched_q4.size() == 1 && matched_q4[0] == "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf" &&
+                       ambig_q4.size() == 1 && ambig_q4[0] == "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf" &&
+                       remote_probes_hit == 0 && filtered_hit.size() == 2 &&
+                       has(filtered_hit, "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf") &&
+                       has(filtered_hit, "mmproj-f16.gguf") &&
+                       !has(filtered_hit, "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf") &&
+                       off_q8.main_path.filename() == "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf",
+                   "R21 P1-1(b): cached Q8_0 MainModel is dropped locally (0 remote probes) preserving @v1 .axd_rev for offline @v1:Q8_0");
+
+        // (c) Cache-miss remote probe: uncached Q8_0 probed via Range header -> MainModel -> dropped;
+        //     uncached `gemma4-instruct-vision-f16.gguf` probed via Range header -> VisionMmproj -> KEPT!
+        //     Split Q8_0 (`00001-of-00002`, `00002-of-00002`) probes shard 1 ONCE and drops BOTH shards!
+        const fs::path empty_cache = r21_dir / "empty_cache";
+        fs::create_directories(empty_cache, ec);
+        int probes_miss = 0;
+        const auto filtered_miss = axd::cli::filter_ambiguous_vision_candidates(
+            init_q4, matched_q4, ambig_q4, empty_cache,
+            [&](std::string_view fn) {
+              ++probes_miss;
+              if (fn == "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf") {
+                return axd::cli::classify_gguf_role_from_header_bytes(q8_bytes.data(), q8_bytes.size(), fn);
+              }
+              return axd::cli::GgufRole::Unknown;
+            });
+
+        std::vector<std::string> matched_g4, ambig_g4;
+        const auto init_g4 = axd::cli::select_remote_weight_filenames(
+            {"gemma4-instruct-Q4.gguf", "gemma4-instruct-vision-f16.gguf"},
+            "Q4", true, true, "org/g4", &matched_g4, &ambig_g4);
+        const auto filtered_g4 = axd::cli::filter_ambiguous_vision_candidates(
+            init_g4, matched_g4, ambig_g4, empty_cache,
+            [&](std::string_view fn) {
+              if (fn == "gemma4-instruct-vision-f16.gguf") {
+                return axd::cli::classify_gguf_role_from_header_bytes(g4v_bytes.data(), g4v_bytes.size(), fn);
+              }
+              return axd::cli::GgufRole::Unknown;
+            });
+
+        const std::vector<std::string> split_vlm_repo = {
+            "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
+            "Llama-3.2-11B-Vision-Instruct-Q8_0-00001-of-00002.gguf",
+            "Llama-3.2-11B-Vision-Instruct-Q8_0-00002-of-00002.gguf",
+            "mmproj-f16.gguf"};
+        std::vector<std::string> m_sp, a_sp;
+        const auto init_sp = axd::cli::select_remote_weight_filenames(
+            split_vlm_repo, "Q4_K_M", true, true, "org/vlm-split", &m_sp, &a_sp);
+        int split_probes = 0;
+        std::string split_probed_fn;
+        const auto filtered_sp = axd::cli::filter_ambiguous_vision_candidates(
+            init_sp, m_sp, a_sp, empty_cache,
+            [&](std::string_view fn) {
+              ++split_probes;
+              split_probed_fn = std::string(fn);
+              return axd::cli::classify_gguf_role_from_header_bytes(q8_bytes.data(), q8_bytes.size(), fn);
+            });
+        AXD_EXPECT(probes_miss == 1 && filtered_miss.size() == 2 &&
+                       !has(filtered_miss, "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf") &&
+                       filtered_g4.size() == 2 && has(filtered_g4, "gemma4-instruct-Q4.gguf") &&
+                       has(filtered_g4, "gemma4-instruct-vision-f16.gguf") &&
+                       split_probes == 1 && split_probed_fn == "Llama-3.2-11B-Vision-Instruct-Q8_0-00001-of-00002.gguf" &&
+                       filtered_sp.size() == 2 && has(filtered_sp, "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf") &&
+                       has(filtered_sp, "mmproj-f16.gguf"),
+                   "R21 P1-1(c): remote probe drops uncached/split Q8_0 MainModel while keeping gemma4-instruct-vision-f16.gguf");
+
+        // (d) Defense-in-depth post-stage pruning: even if Range probe returned Unknown and Q8_0 got staged,
+        //     `prune_non_vision_ambiguous_staged()` discards Q8_0's staged temp files & sidecar update while
+        //     keeping Q4_K_M + real VisionMmproj (`gemma4-instruct-vision-f16.gguf`) intact!
+        const fs::path q8_dl = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf.axd_dl";
+        const fs::path q8_rev_dl = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf.axd_rev.axd_dl";
+        const fs::path q8_meta = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q8_0.gguf.axd_dl.meta";
+        const fs::path q4_dl = r21_dir / "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf.axd_dl";
+        const fs::path g4v_dl = r21_dir / "gemma4-instruct-vision-f16.gguf.axd_dl";
+        write_meta_gguf(q8_dl, "llama", 40, 4096, true);
+        { std::ofstream o(q8_rev_dl, std::ios::binary | std::ios::trunc); o << sha_b << "|q8oid|123|v2\n"; }
+        { std::ofstream o(q8_meta, std::ios::binary | std::ios::trunc); o << "meta\n"; }
+        write_meta_gguf(q4_dl, "llama", 40, 4096, true);
+        write_meta_gguf(g4v_dl, "gemma4_vision", 27, 1152, false);
+
+        std::unordered_map<std::string, fs::path> staged_map = {
+            {"Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf", q4_dl},
+            {"Llama-3.2-11B-Vision-Instruct-Q8_0.gguf", q8_dl},
+            {"gemma4-instruct-vision-f16.gguf", g4v_dl}};
+        std::vector<std::pair<fs::path, fs::path>> swaps = {
+            {q4_dl, r21_q4_p}, {q8_dl, r21_q8_p}, {q8_rev_dl, q8_rev}, {g4v_dl, g4_vis_p}};
+        std::vector<fs::path> rems = {q8_rev};
+        std::vector<fs::path> metas = {q8_meta};
+        std::vector<fs::path> vpaths = {r21_q4_p, r21_q8_p, g4_vis_p};
+
+        axd::cli::prune_non_vision_ambiguous_staged(
+            r21_dir, {"Llama-3.2-11B-Vision-Instruct-Q8_0.gguf", "gemma4-instruct-vision-f16.gguf"},
+            staged_map, swaps, rems, metas, vpaths);
+        std::string live_q8_rev;
+        { std::ifstream mf(q8_rev); std::getline(mf, live_q8_rev); }
+        AXD_EXPECT(swaps.size() == 2 && rems.empty() && metas.empty() && vpaths.size() == 2 &&
+                       !fs::exists(q8_dl, ec) && !fs::exists(q8_rev_dl, ec) && !fs::exists(q8_meta, ec) &&
+                       fs::exists(q4_dl, ec) && fs::exists(g4v_dl, ec) &&
+                       live_q8_rev == (sha_a + "|q8oid|" + std::to_string(q8_sz) + "|v1"),
+                   "R21 P1-1(d): defense-in-depth post-stage pruning discards MainModel staged files preserving @v1 .axd_rev");
+      }
     }
 
     fs::remove_all(reg_dir, ec);

@@ -73,6 +73,19 @@ GgufRole classify_gguf_role(const std::filesystem::path& path,
                             std::string* out_arch = nullptr,
                             std::string* out_quant_hint = nullptr);
 
+// Pure header-only GGUF role classification from a (possibly truncated, e.g. HTTP Range) header prefix buffer.
+// Never falls back to filename-only guessing; returns `GgufRole::Unknown` if header metadata is absent/truncated
+// before role-determining keys appear.
+GgufRole classify_gguf_role_from_header_bytes(const uint8_t* data,
+                                              size_t len,
+                                              std::string_view filename,
+                                              std::string* out_arch = nullptr);
+
+// Header-only GGUF role classification reading only the leading header bytes of a local file (returns
+// `GgufRole::Unknown` on non-GGUF / unreadable files instead of trusting filename heuristics).
+GgufRole classify_gguf_role_from_file_header(const std::filesystem::path& path,
+                                             std::string* out_arch = nullptr);
+
 // Discovers a runnable model bundle from either:
 //   - a single `.gguf` or `.fitq` file (auto-finding sibling DFlash drafter & Vision mmproj in its folder), OR
 //   - a directory (grouping split GGUFs, recognizing `.fitq` / `model.fitq`, and picking the best-fitting MainModel + DFlash + Vision).
@@ -214,13 +227,40 @@ FitqStaleConfigAudit audit_stale_fitq_configs(const std::filesystem::path& repo_
 
 // Selects remote GGUF/FITQ filenames for online `pull_hf_model`, honoring `:filter` as well as
 // `auto_drafter` / `auto_vision` so disabled companions (`--no-drafter`, `--spec-m 1`, `--no-vision`)
-// are not pulled unnecessarily.
-std::vector<std::string> select_remote_weight_filenames(const std::vector<std::string>& all_weight_names,
-                                                        std::string_view filter,
-                                                        bool auto_drafter,
-                                                        bool auto_vision,
-                                                        std::string_view repo_id = "",
-                                                        std::vector<std::string>* out_filter_matched = nullptr);
+// are not pulled unnecessarily. When `out_ambiguous_vision_cands` is non-null, records any
+// non-filter-matched files included solely via the ambiguous `"vision"` filename heuristic (requiring
+// GGUF header confirmation before downloading or refreshing `.axd_rev`!).
+std::vector<std::string> select_remote_weight_filenames(
+    const std::vector<std::string>& all_weight_names,
+    std::string_view filter,
+    bool auto_drafter,
+    bool auto_vision,
+    std::string_view repo_id = "",
+    std::vector<std::string>* out_filter_matched = nullptr,
+    std::vector<std::string>* out_ambiguous_vision_cands = nullptr);
+
+// Header-verifies ambiguous heuristic `vision` candidates (both cached locally and via optional remote
+// Range header probe) BEFORE downloading or refreshing `.axd_rev`, dropping any non-filter-matched
+// `MainModel` (or non-vision file) — including full split GGUF groups probed via shard 1!
+std::vector<std::string> filter_ambiguous_vision_candidates(
+    const std::vector<std::string>& expanded_names,
+    const std::vector<std::string>& filter_matched_names,
+    const std::vector<std::string>& ambiguous_vision_cands,
+    const std::filesystem::path& repo_dir,
+    const std::function<GgufRole(std::string_view filename)>& remote_role_probe = {},
+    const std::unordered_map<std::string, uint64_t>* remote_sizes = nullptr);
+
+// Defense-in-depth post-stage filter: removes any non-filter-matched ambiguous heuristic `vision`
+// candidate whose staged/live GGUF header does NOT classify as `VisionMmproj`, deleting its staged
+// temp files so a non-selected `MainModel` can NEVER be committed or overwrite its `.axd_rev`.
+void prune_non_vision_ambiguous_staged(
+    const std::filesystem::path& repo_dir,
+    const std::vector<std::string>& ambiguous_remaining_names,
+    const std::unordered_map<std::string, std::filesystem::path>& staged_or_live_path,
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& staged_swaps,
+    std::vector<std::filesystem::path>& staged_removals,
+    std::vector<std::filesystem::path>& temp_meta_files,
+    std::vector<std::filesystem::path>& verified_selected_paths);
 
 // Resolves the startup default model's catalog ID in Router Mode (`--models-dir`):
 // 1) Matches `primary_bundle.main_path` against `catalog` by OS canonical path FIRST, reusing its
