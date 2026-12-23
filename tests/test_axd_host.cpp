@@ -5801,6 +5801,10 @@ void test_v080_usability_hub_protocols_and_webui() {
                        html.find("chatDrafts") != std::string::npos &&
                        html.find("viewingStreamingChat") != std::string::npos &&
                        html.find("storageQuotaExceeded") != std::string::npos &&
+                       html.find("function isChatRecordKey(") != std::string::npos &&
+                       html.find("const FB_CHAT_PREFIX = \"axd_fb_\"") != std::string::npos &&
+                       html.find("function isFallbackChatKey(") != std::string::npos &&
+                       html.find("function getChatSubmitEpoch(") != std::string::npos &&
                        html.find("function buildApiMessagesForTurn(") != std::string::npos &&
                        html.find("abort: \"deleted\"") != std::string::npos &&
                        html.find("saveRes.reason === \"deleted\"") != std::string::npos &&
