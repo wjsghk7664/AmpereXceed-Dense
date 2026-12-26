@@ -1,13 +1,58 @@
-# Auto-generated from CUDAXceed v1.0.0 SSOT via scripts/export_fork.py (amperexceed-dense)
+# Auto-generated from CUDAXceed v1.0.1 SSOT via scripts/export_fork.py (amperexceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(AmpereXceedDense VERSION 1.0.0 LANGUAGES CXX)
+project(AmpereXceedDense VERSION 1.0.1 LANGUAGES CXX)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Resolve real git SHA (overridable via -DVX_GIT_SHA=<sha> for release builds).
+if(EXISTS "${CMAKE_SOURCE_DIR}/.git/HEAD")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/HEAD")
+  file(READ "${CMAKE_SOURCE_DIR}/.git/HEAD" _XCEED_GIT_HEAD_RAW)
+  string(STRIP "${_XCEED_GIT_HEAD_RAW}" _XCEED_GIT_HEAD_STR)
+  if(_XCEED_GIT_HEAD_STR MATCHES "^ref: (.+)$")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.git/packed-refs")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/packed-refs")
+    endif()
+  endif()
+endif()
+if(NOT VX_GIT_SHA OR VX_GIT_SHA STREQUAL "unknown")
+  execute_process(
+    COMMAND git describe --always --dirty --abbrev=12
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE VX_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+endif()
+if(NOT VX_GIT_SHA)
+  set(VX_GIT_SHA "unknown")
+endif()
+
+# Host compiler lower-bound checks (C++20 <format>).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+    message(FATAL_ERROR "AmpereXceed-Dense needs GCC >= 13 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
+  endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+    message(FATAL_ERROR "AmpereXceed-Dense needs Clang >= 17 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
+  endif()
+elseif(MSVC)
+  if(MSVC_VERSION LESS 1930)
+    message(FATAL_ERROR "AmpereXceed-Dense needs MSVC >= 1930 (Visual Studio 2022+) for C++20 <format> (found ${MSVC_VERSION})")
+  endif()
+else()
+  message(FATAL_ERROR "AmpereXceed-Dense supports GCC, Clang and MSVC only (found ${CMAKE_CXX_COMPILER_ID})")
+endif()
+
 # Accept unified VX_* / CX_* aliases as defaults without letting stale cached aliases
-# silently override an explicit -DAXD_CUDA / -DAXD_WERROR / -DAXD_PTXAS_AUDIT.
+# silently override an explicit -DAXD_CUDA / -DAXD_WERROR / -DAXD_PTXAS_AUDIT / -DAXD_NATIVE_ARCH.
 set(_XCEED_DEFAULT_CUDA ON)
 if(DEFINED VX_CUDA)
   set(_XCEED_DEFAULT_CUDA "${VX_CUDA}")
@@ -26,10 +71,27 @@ if(DEFINED VX_PTXAS_AUDIT)
 elseif(DEFINED CX_PTXAS_AUDIT)
   set(_XCEED_DEFAULT_PTXAS_AUDIT "${CX_PTXAS_AUDIT}")
 endif()
+set(_XCEED_DEFAULT_NATIVE_ARCH OFF)
+if(DEFINED VX_NATIVE_ARCH)
+  set(_XCEED_DEFAULT_NATIVE_ARCH "${VX_NATIVE_ARCH}")
+elseif(DEFINED CX_NATIVE_ARCH)
+  set(_XCEED_DEFAULT_NATIVE_ARCH "${CX_NATIVE_ARCH}")
+endif()
+set(_XCEED_DEFAULT_ALLOW_UNSUP OFF)
+if(DEFINED VX_ALLOW_UNSUPPORTED_COMPILER)
+  set(_XCEED_DEFAULT_ALLOW_UNSUP "${VX_ALLOW_UNSUPPORTED_COMPILER}")
+endif()
 
 option(AXD_CUDA "Enable CUDA GPU execution (Ampere sm_86/sm_80 (RTX 30xx / A100) Universal Dense/VLM Engine)" "${_XCEED_DEFAULT_CUDA}")
 option(AXD_WERROR "Treat compiler warnings as errors" "${_XCEED_DEFAULT_WERROR}")
 option(AXD_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" "${_XCEED_DEFAULT_PTXAS_AUDIT}")
+option(AXD_NATIVE_ARCH "Compile CUDA kernels only for the locally detected GPU (fast developer build)" "${_XCEED_DEFAULT_NATIVE_ARCH}")
+option(AXD_ALLOW_UNSUPPORTED_COMPILER "Downgrade CUDA host compiler ceiling checks to warnings" "${_XCEED_DEFAULT_ALLOW_UNSUP}")
+if(AXD_ALLOW_UNSUPPORTED_COMPILER)
+  set(_XCEED_COMP_CHECK_LEVEL WARNING)
+else()
+  set(_XCEED_COMP_CHECK_LEVEL FATAL_ERROR)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -78,9 +140,44 @@ else()
 endif()
 
 if(AXD_CUDA)
+  if(WIN32 AND NOT DEFINED CUDAToolkit_ROOT AND "$ENV{CUDA_PATH}" STREQUAL "")
+    set(_XCEED_WIN_PF "$ENV{ProgramFiles}")
+    if(NOT _XCEED_WIN_PF)
+      set(_XCEED_WIN_PF "C:/Program Files")
+    endif()
+    foreach(_cuda_cand "v12.9" "v12.8")
+      if(EXISTS "${_XCEED_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/${_cuda_cand}/bin/nvcc.exe")
+        set(CUDAToolkit_ROOT "${_XCEED_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/${_cuda_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
   find_package(CUDAToolkit REQUIRED)
+  set(_XCEED_NATIVE_SM "86-real;80-real")
+  if(AXD_NATIVE_ARCH)
+    execute_process(
+      COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+      RESULT_VARIABLE _xceed_nvsmi_rc
+      OUTPUT_VARIABLE _xceed_nvsmi_out
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_xceed_nvsmi_rc EQUAL 0 AND _xceed_nvsmi_out MATCHES "([0-9]+)\.([0-9]+)")
+      set(_xceed_cc "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
+      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
+        set(_XCEED_NATIVE_SM "${_xceed_cc}a-real")
+      else()
+        set(_XCEED_NATIVE_SM "${_xceed_cc}-real")
+      endif()
+      message(STATUS "AmpereXceed-Dense: AXD_NATIVE_ARCH=ON detected local GPU -> ${_XCEED_NATIVE_SM}")
+    else()
+      message(WARNING "AmpereXceed-Dense: AXD_NATIVE_ARCH=ON could not query nvidia-smi; falling back to 86-real;80-real")
+    endif()
+  endif()
   if(NOT DEFINED AXD_CUDA_ARCH)
-    if(DEFINED VX_CUDA_ARCH)
+    if(AXD_NATIVE_ARCH)
+      set(AXD_CUDA_ARCH "${_XCEED_NATIVE_SM}")
+    elseif(DEFINED VX_CUDA_ARCH)
       set(AXD_CUDA_ARCH "${VX_CUDA_ARCH}")
     elseif(DEFINED CX_CUDA_ARCH)
       set(AXD_CUDA_ARCH "${CX_CUDA_ARCH}")
@@ -95,6 +192,9 @@ if(AXD_CUDA)
   endif()
   set(CMAKE_CUDA_ARCHITECTURES "${AXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+  if(UNIX AND NOT CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL "" AND CMAKE_CXX_COMPILER)
+    set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler" FORCE)
+  endif()
   if(MSVC)
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
       set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
@@ -105,11 +205,41 @@ if(AXD_CUDA)
     )
   endif()
   enable_language(CUDA)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
+    message(FATAL_ERROR "AmpereXceed-Dense requires CUDA >= 12.8 (found nvcc ${CMAKE_CUDA_COMPILER_VERSION})")
+  endif()
+  set(_XCEED_CUDA12_HINT "Pass -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 (Linux) or -T v143 (VS 2022)")
+  set(_XCEED_CUDA13_HINT "Pass -DCMAKE_CXX_COMPILER=g++-15 -DCMAKE_CUDA_HOST_COMPILER=g++-15 (Linux) or -T v143 (VS 2022)")
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} needs GCC 13-14 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA12_HINT}, or pass -DAXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} needs Clang 17-19 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA12_HINT}, or pass -DAXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(MSVC AND MSVC_VERSION GREATER 1944)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} needs MSVC of VS 2022 (_MSC_VER 1930-1944, found ${MSVC_VERSION}). ${_XCEED_CUDA12_HINT}, or pass -DAXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    endif()
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.2")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports GCC 13-15 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA13_HINT}, or pass -DAXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports Clang 17-20 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA13_HINT}, or pass -DAXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(MSVC AND MSVC_VERSION GREATER 1944)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports MSVC of VS 2022 (_MSC_VER 1930-1944, found ${MSVC_VERSION}). ${_XCEED_CUDA13_HINT}, or pass -DAXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    endif()
+  endif()
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
     add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--threads=0;--split-compile=8;-Xptxas=--split-compile=8>")
+  endif()
+  option(AXD_CUDA_FATBIN_COMPRESS "Compress embedded CUDA fatbinaries (--compress-mode=size on CUDA 12.9+, -Xfatbin=-compress-all on older)" ON)
+  if(AXD_CUDA_FATBIN_COMPRESS)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+      string(APPEND CMAKE_CUDA_FLAGS " --compress-mode=size")
+    else()
+      string(APPEND CMAKE_CUDA_FLAGS " -Xfatbin=-compress-all")
+    endif()
   endif()
   if(AXD_PTXAS_AUDIT)
     add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>")
@@ -124,16 +254,30 @@ if(AXD_CUDA)
       endif()
     endif()
   endif()
+  if(CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\.([0-9]+)")
+    set(_XCEED_CUDA_MAJ "${CMAKE_MATCH_1}")
+    set(_XCEED_CUDA_MIN "${CMAKE_MATCH_2}")
+  else()
+    set(_XCEED_CUDA_MAJ "${CUDAToolkit_VERSION_MAJOR}")
+    set(_XCEED_CUDA_MIN "${CUDAToolkit_VERSION_MINOR}")
+  endif()
   list(JOIN AXD_CUDA_ARCH "," _XCEED_ARCH_CSV)
+  add_compile_definitions(
+    VX_CUDA_VERSION_MAJOR=${_XCEED_CUDA_MAJ}
+    VX_CUDA_VERSION_MINOR=${_XCEED_CUDA_MIN}
+    VX_COMPILED_CUDA_ARCHS="${_XCEED_ARCH_CSV}"
+  )
   set_source_files_properties(
     src/probe/probe_cuda.cu
     PROPERTIES COMPILE_DEFINITIONS
-      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"AmpereXceed-Dense\";CX_BRAND_SLUG=\"amperexceed-dense\";VX_COMPILED_CUDA_ARCHS=\"${_XCEED_ARCH_CSV}\""
+      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_VERSION_STR=\"${PROJECT_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"AmpereXceed-Dense\";CX_BRAND_SLUG=\"amperexceed-dense\""
   )
   message(STATUS "AmpereXceed-Dense v${PROJECT_VERSION} CUDA ${CUDAToolkit_VERSION} architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+else()
+  add_compile_definitions(VX_COMPILED_CUDA_ARCHS="none")
 endif()
 
-set(_XCEED_BUILD_ID "${PROJECT_VERSION}-amperexceed-dense")
+set(_XCEED_BUILD_ID "${VX_GIT_SHA}-amperexceed-dense")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_XCEED_BUILD_ID}\""
@@ -141,12 +285,13 @@ set_source_files_properties(
 set_source_files_properties(
   src/cli/vx_dense_only_main.cpp
   src/cli/axd_main.cpp
+  src/cli/bundle_hub.cpp
   src/plan/dense_planner.cpp
   src/probe/probe_host.cpp
   src/server/protocol_adapters.cpp
   src/server/openai_server.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"AmpereXceed-Dense\";CX_BRAND_SLUG=\"amperexceed-dense\""
+    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_VERSION_STR=\"${PROJECT_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"AmpereXceed-Dense\";CX_BRAND_SLUG=\"amperexceed-dense\";CX_DENSE_CLI_NAME=\"axd\""
 )
 
 add_library(axdhost STATIC
@@ -238,7 +383,7 @@ add_executable(axd src/cli/vx_dense_only_main.cpp ${_XCEED_WIN_MANIFEST})
 if(AXD_CUDA)
   target_link_libraries(axd PRIVATE axdcuda axdhost axdcuda)
   if(UNIX AND DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
-    set_target_properties(axd PROPERTIES BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+    set_target_properties(axd PROPERTIES BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}" INSTALL_RPATH "${CUDAToolkit_LIBRARY_DIR}")
   endif()
 else()
   target_link_libraries(axd PRIVATE axdhost)
@@ -251,6 +396,21 @@ add_custom_command(TARGET axd POST_BUILD
     "$<TARGET_FILE_DIR:axd>/vx${CMAKE_EXECUTABLE_SUFFIX}"
   COMMENT "Creating unified vx compatibility binary alias"
 )
+
+# Standard install layout (`cmake --install <build> --prefix <prefix>`)
+install(TARGETS axd RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(PROGRAMS "$<TARGET_FILE_DIR:axd>/vx${CMAKE_EXECUTABLE_SUFFIX}"
+  DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
+if(AXD_CUDA)
+  install(TARGETS fitq_encoder vtq_encoder
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
+install(FILES LICENSE THIRD_PARTY_NOTICES.md
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/amperexceed-dense" OPTIONAL)
+install(FILES scripts/install.sh scripts/install.ps1
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/amperexceed-dense/scripts" OPTIONAL)
 
 enable_testing()
 add_executable(axd-host-tests tests/test_axd_host.cpp ${_XCEED_WIN_MANIFEST})
