@@ -17,7 +17,9 @@
 //   62 FITQ_T4   : 128 elems, 66 B (2 B d +  8 u32 Q3 +  8 u32 f=2, 4.125 bpw)
 //   63 FITQ_T5   : 128 elems, 82 B (2 B d +  8 u32 Q3 + 12 u32 f=3, 5.125 bpw)
 //
-// Trellis step decoders conform to FITQ 1.0 (FORMAT.md sections 6.1-6.3, Apache-2.0 reference decoder).
+// Trellis step decoders and codebook multipliers conform to FITQ 1.0 by Morrowmake
+// (https://github.com/Morrowmake/fitq, Copyright 2026 Morrowmake; C reference decoder Apache-2.0,
+// FORMAT.md specification & section 6.8 vectors CC-BY-4.0; see THIRD_PARTY_NOTICES.md).
 #include <cstdint>
 #include <cstring>
 

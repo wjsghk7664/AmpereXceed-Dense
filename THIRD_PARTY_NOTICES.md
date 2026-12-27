@@ -1,6 +1,6 @@
 # Third-party notices
 
-VoltaXceed is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
+AmpereXceed-Dense is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
 
 ## ggml & llama.cpp
 
@@ -258,6 +258,31 @@ The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under 
 - **Upstream**: https://github.com/FlashML-org/FreeToken (`python/freetoken/engine/engine.py`, `_resolve_hybrid_fetch`, commit `32056cf4`).
 - **Copyright**: Copyright 2026 FreeToken Authors, Apache License, Version 2.0.
 
+## FITQ (Morrowmake/fitq)
+
+This repository implements FITQ 1.0 trellis decoding and native `.fitq` container loading based on FITQ by Morrowmake (https://github.com/Morrowmake/fitq):
+
+- **Apache License, Version 2.0 (Code & Reference Decoders)**:
+  - Files: `src/quant/fitq.h` (FITQ 1.0 trellis step decoder formulas and codebook multipliers `k_syav`, `k_fitq0`, `k_fitq1`), `src/fitq/fitq_file.h`, `src/fitq/fitq_file.cpp`, and FITQ CPU/CUDA kernels.
+  - Upstream `NOTICE` (retained per Apache-2.0 Section 4(d); see the full `Apache License, Version 2.0` text below):
+
+```text
+FITQ (Fewest-Instruction Trellis Quantization)
+Copyright 2026 Morrowmake
+
+This product includes or is derived from FITQ trellis codebooks,
+quantization methods, or encoder/decoder software developed by Morrowmake
+(https://github.com/Morrowmake/fitq).
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+The FITQ binary format specification (FORMAT.md) and conformance vectors are
+separately licensed as noted in FORMAT.md and vectors/README.md.
+```
+
+- **Creative Commons Attribution 4.0 International (CC BY 4.0 — Specification)**:
+  - The FITQ 1.0 binary format specification (`FORMAT.md`) is Copyright 2026 Morrowmake, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+  - Changes / additions by this project: internal 128-element GGUF superblock band (`58..63`), balanced 128-bit sign rotation vector, and custom CUDA/AVX2 execution kernels.
+
 ## Apache-2.0 Attributions & Clean-Room Algorithms
 
 - **Hugging Face Transformers** (`src/ref/ref_model.cpp`, `src/gpu/engine.cu`):
@@ -280,8 +305,10 @@ The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under 
 - **Token Recycling** (`src/spec/token_recycling.h`):
   - Clean-room C++20 implementation of adjacency/trigram draft cache techniques.
   - Inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024.
-- **VTQ 1.0 Codec Bridge** (`tools/hy4/convert_hf_hy4_flash_vtq.py`, `tools/ds41/convert_hf_ds41_vtq.py`):
-  - Native CUDAXceed converters emit canonical VTQ 1.0 GGUF v3 weights (`VTQ_T2..VTQ_T5`, type band 64..69) using either the built-in CUDA encoder library (`libvtq_encoder.so` / `vtq_encoder.dll`) or an optional external CPU reference `vtq_codec.py` (Apache License 2.0).
+- **VTQ 1.0 Codec & Kernels** (`src/quant/vtq.h`, `src/quant/vtq_encoder_sm70.cu`, `src/kern/gpu_vtq_sm120.cuh`, `tools/vtq128/*.py`):
+  - Upstream: https://github.com/wjsghk7664/VTQ (`Copyright 2026 VTQ Contributors`, Apache License, Version 2.0, `NOTICE`).
+- **Blackwell `sm_120a` / Converter Apache-2.0 Components** (`src/kern/gpu_vtq_sm120.cuh`, `tools/fitq128/convert_hf_gemma4_mmproj.py`, `tools/blackwell/*.py` where present):
+  - Copyright 2026 BlackwellXceed-Dense Contributors, distributed under the Apache License, Version 2.0 (see full license text below).
 - **Hy4.1-flash & TuringQ (TQ4) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `tools/turing/verify_turingq_imma4.py`):
   - Clean-room C++20/CUDA/Python implementations authored for CUDAXceed under the MIT License (zero third-party copyleft or restricted-license source code).
 
