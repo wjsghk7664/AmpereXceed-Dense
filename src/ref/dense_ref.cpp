@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #include "quant/fitq_encoder_128.h"
 #include "quant/vtq_encoder_sm70.h"
+#include "quant/xq_encoder.h"
 #endif
 
 namespace axd::ref {
@@ -48,6 +49,22 @@ RawTensor bind_raw_tensor(const vx::gguf::ModelFiles& mf, const vx::gguf::Tensor
     if (const auto* isc = mf.tensor(ti->name + ".input_scale")) {
       auto v = read_norm_fp32(mf, isc);
       if (!v.empty()) rt.input_scale = v[0];
+    }
+  } else if (vx::ggml_is_txq(ti->type)) {
+    if (ti->shape.size() != 2 || rt.nrows <= 0 || rt.ncols <= 0 ||
+        (rt.nrows % 16) != 0 || (rt.ncols % 128) != 0) {
+      vx::fail("bind_raw_tensor: TXQ tensor '{}' requires 2D shape [ncols%128==0, nrows%16==0], got dim={} [{} x {}]",
+               ti->name, ti->shape.size(), rt.ncols, rt.nrows);
+    }
+    const auto* rs = mf.tensor(ti->name + ".row_scale");
+    if (!rs) {
+      vx::fail("bind_raw_tensor: TXQ tensor '{}' is missing companion '{}.row_scale' FP32 tensor",
+               ti->name, ti->name);
+    }
+    rt.row_scales = read_norm_fp32(mf, rs);
+    if (static_cast<int>(rt.row_scales.size()) != rt.nrows) {
+      vx::fail("bind_raw_tensor: TXQ tensor '{}' row_scale length {} != nrows {}",
+               ti->name, rt.row_scales.size(), rt.nrows);
     }
   }
   return rt;
@@ -90,6 +107,24 @@ void encode_matrix_fitq(uint32_t fitq_type, const std::vector<float>& f32, int n
     const int64_t n_blocks = (static_cast<int64_t>(nrows) * ncols) / 128;
     double sqnr = 0.0;
     if (vtq128_encode_f32(cur_dev, static_cast<int>(fitq_type), f32.data(), n_blocks, out.owned.data(), &sqnr) == 0) {
+      return;
+    }
+  }
+  if (use_gpu_encoder && (vx::ggml_is_vxq2(fitq_type) || vx::ggml_is_atxq(fitq_type))) {
+    const int64_t n_blocks = (static_cast<int64_t>(nrows) * ncols) / 128;
+    double sqnr = 0.0;
+    if (xq_v22_encode_trellis128_f32(cur_dev, static_cast<int>(fitq_type), f32.data(), n_blocks, out.owned.data(), &sqnr) == 0) {
+      return;
+    }
+  }
+  if (use_gpu_encoder && vx::ggml_is_txq(fitq_type)) {
+    if ((nrows % 16) != 0 || (ncols % 128) != 0) {
+      vx::fail("encode_matrix_fitq: TXQ requires nrows%16==0 and ncols%128==0 (got {}x{})", nrows, ncols);
+    }
+    out.row_scales.assign(static_cast<size_t>(nrows), 1.0f);
+    double sqnr = 0.0;
+    if (xq_v22_encode_txq_f32(cur_dev, static_cast<int>(fitq_type), f32.data(), nrows, ncols,
+                              out.owned.data(), out.row_scales.data(), &sqnr) == 0) {
       return;
     }
   }
@@ -170,12 +205,25 @@ RawTensor slice_raw_rows(const RawTensor& src, int r0, int nrows) {
   dst.scale2 = src.scale2;
   dst.input_scale = src.input_scale;
   dst.data = src.ptr() + static_cast<size_t>(r0) * src.row_bytes();
+  if (!src.row_scales.empty() && r0 >= 0 && r0 + nrows <= static_cast<int>(src.row_scales.size())) {
+    dst.row_scales.assign(src.row_scales.begin() + r0, src.row_scales.begin() + r0 + nrows);
+  }
   return dst;
 }
 
 void ref_matvec(const RawTensor& W, const float* x, float* y) {
   std::vector<float> row(static_cast<size_t>(W.ncols));
   const size_t rb = W.row_bytes();
+  if (vx::ggml_is_txq(W.type)) {
+    for (int r = 0; r < W.nrows; ++r) {
+      const float rsc = (r < static_cast<int>(W.row_scales.size())) ? W.row_scales[static_cast<size_t>(r)] : 1.0f;
+      vx::quant::dequant_txq_row(W.type, W.ptr(), rsc, W.ncols, r, row.data());
+      double s = 0.0;
+      for (int k = 0; k < W.ncols; ++k) s += static_cast<double>(row[k]) * x[k];
+      y[r] = static_cast<float>(s);
+    }
+    return;
+  }
   for (int r = 0; r < W.nrows; ++r) {
     vx::quant::dequant_row_scaled(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, W.scale2, row.data());
     double s = 0.0;

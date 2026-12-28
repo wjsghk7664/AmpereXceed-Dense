@@ -9,6 +9,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "fitq/fitq_file.h"
+#include "fitq/fitq2_file.h"
 
 #include <nlohmann/json.hpp>
 
@@ -279,6 +280,116 @@ Shard read_shard(const fs::path& p, int shard_index) {
 
 ModelFiles ModelFiles::open(const fs::path& path) {
   ModelFiles mf;
+  if (fitq2::Fitq2Model::is_fitq2_dir(path)) {
+    auto f2 = std::make_shared<fitq2::Fitq2Model>(fitq2::Fitq2Model::open(path));
+    Shard sh;
+    sh.path = f2->manifest_path();
+    uint64_t total_sz = f2->manifest_bytes();
+    for (const auto& sd : f2->shards()) total_sz += sd.bytes;
+    sh.file_size = total_sz;
+    sh.version = 2;
+    sh.alignment = static_cast<uint64_t>(fitq2::kFitq2AlignBytes);
+    sh.data_start = 0;
+
+    auto put_str = [&](const char* k, std::string val) {
+      Value v;
+      v.type = ValueType::STRING;
+      v.s = std::move(val);
+      sh.kv.emplace_back(k, std::move(v));
+    };
+    auto put_int = [&](const char* k, int64_t val) {
+      Value v;
+      v.type = ValueType::I64;
+      v.i = val;
+      sh.kv.emplace_back(k, std::move(v));
+    };
+
+    std::string model_type = f2->model_type();
+    if (model_type.empty()) {
+      const fs::path cfg_p = f2->folder() / "config.json";
+      std::error_code ec;
+      if (fs::is_regular_file(cfg_p, ec)) {
+        std::ifstream cf(cfg_p, std::ios::binary);
+        if (cf) {
+          try {
+            const auto j = nlohmann::json::parse(cf);
+            if (j.is_object()) {
+              if (j.contains("model_type") && j["model_type"].is_string()) {
+                model_type = j["model_type"].get<std::string>();
+              } else if (j.contains("text_config") && j["text_config"].is_object() &&
+                         j["text_config"].contains("model_type") && j["text_config"]["model_type"].is_string()) {
+                model_type = j["text_config"]["model_type"].get<std::string>();
+              }
+            }
+          } catch (...) {}
+        }
+      }
+    }
+    if (model_type == "qwen4_exp" || model_type == "qwen4_moe" ||
+        model_type == "qwen4_exp_text" || model_type == "qwen4_moe_text") {
+      put_str("general.architecture", "qwen4exp");
+    } else if (model_type == "deepseek_v41" || model_type == "deepseek_v41_text") {
+      put_str("general.architecture", "deepseek_v41");
+    } else if (model_type == "nemochonk" || model_type == "nemochonk_text") {
+      put_str("general.architecture", "mistral5");
+    } else if (model_type == "gemma4" || model_type == "gemma4_text") {
+      put_str("general.architecture", "gemma4");
+    } else if (model_type == "hy_v4_flash" || model_type == "hy_v4_next") {
+      put_str("general.architecture", "hy_v4_flash");
+    } else if (!model_type.empty()) {
+      put_str("general.architecture", model_type);
+    }
+    put_int("fitq.format_version", 2);
+    put_str("fitq.model_type", model_type);
+    put_str("fitq.signature", f2->signature());
+    put_str("fitq.weights_sha256", f2->weights_sha256());
+    put_str("fitq.snapshot", f2->snapshot());
+    put_int("fitq.a8_block_size", f2->a8_block_size().value_or(0));
+
+    sh.tensors.reserve(f2->records().size());
+    for (const auto& rec : f2->records()) {
+      TensorInfo ti;
+      ti.name = rec.name;
+      ti.shard = 0;
+      uint64_t nb = 0;
+      for (const auto& [_, pl] : rec.parts) nb += pl.nbytes;
+      ti.nbytes = nb;
+      ti.n_elems = 1;
+      for (auto it = rec.shape.rbegin(); it != rec.shape.rend(); ++it) {
+        ti.shape.push_back(static_cast<uint64_t>(*it));
+        ti.n_elems *= static_cast<uint64_t>(*it);
+      }
+      if (!rec.parts.empty()) {
+        ti.offset = rec.parts.begin()->second.file_offset;
+        ti.abs_offset = ti.offset;
+      }
+      if (rec.kind == fitq2::StorageKind::Exact) {
+        switch (rec.dtype) {
+          case fitq2::ExactDtype::F32: ti.type = static_cast<uint32_t>(GgmlType::F32); break;
+          case fitq2::ExactDtype::F16: ti.type = static_cast<uint32_t>(GgmlType::F16); break;
+          case fitq2::ExactDtype::BF16: ti.type = static_cast<uint32_t>(GgmlType::BF16); break;
+          default: ti.type = static_cast<uint32_t>(GgmlType::F32); break;
+        }
+      } else if (rec.kind == fitq2::StorageKind::Packed || rec.kind == fitq2::StorageKind::PackedRow) {
+        const float bpw = fitq2::fitq2_code_spec_value(rec.code).bits_per_weight;
+        if (bpw <= 2.25f) ti.type = static_cast<uint32_t>(GgmlType::FITQ_T2);
+        else if (bpw <= 2.75f) ti.type = static_cast<uint32_t>(GgmlType::FITQ_T2P5);
+        else if (bpw <= 3.25f) ti.type = static_cast<uint32_t>(GgmlType::FITQ_T3);
+        else if (bpw <= 3.75f) ti.type = static_cast<uint32_t>(GgmlType::FITQ_T3P5);
+        else if (bpw <= 4.5f) ti.type = static_cast<uint32_t>(GgmlType::FITQ_T4);
+        else ti.type = static_cast<uint32_t>(GgmlType::FITQ_T5);
+      } else {
+        ti.type = static_cast<uint32_t>(GgmlType::Q8_0);
+      }
+      sh.tensors.push_back(std::move(ti));
+    }
+    mf.fitq2_ = std::move(f2);
+    mf.shards_.push_back(std::move(sh));
+    for (size_t k = 0; k < mf.shards_[0].tensors.size(); ++k) {
+      mf.by_name_.emplace(mf.shards_[0].tensors[k].name, std::make_pair(0, k));
+    }
+    return mf;
+  }
   if (fitq::FitqFile::is_fitq_path(path)) {
     auto ff = std::make_shared<fitq::FitqFile>(fitq::FitqFile::open(path));
     Shard sh;
@@ -428,6 +539,9 @@ std::vector<const TensorInfo*> ModelFiles::tensors() const {
 }
 
 const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const {
+  if (fitq2_) {
+    fail("tensor_data: FITQ 2.0 tensor '{}' uses multi-part sharded storage and cannot be read as a flat GGUF blob", t.name);
+  }
   if (fitq_) {
     fail("tensor_data: FITQ 1.0 tensor '{}' uses multi-part storage and cannot be read as a flat GGUF blob", t.name);
   }
@@ -438,6 +552,9 @@ const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const {
 }
 
 std::vector<std::string> ModelFiles::validate() const {
+  if (fitq2_) {
+    return {};
+  }
   if (fitq_) {
     return fitq_->validate_all(false);
   }

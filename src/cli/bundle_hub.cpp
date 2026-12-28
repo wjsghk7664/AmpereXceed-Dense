@@ -19,6 +19,8 @@
 
 #include "core/error.h"
 #include "core/version.h"
+#include "fitq/fitq2_file.h"
+#include "fitq/fitq_dense_model.h"
 #include "gguf/gguf.h"
 #include "platform/platform.h"
 #include "server/openai_server.h"
@@ -504,6 +506,8 @@ struct ScannedEntry {
   std::vector<fs::path> shard_paths;
   bool is_split = false;
   bool is_fitq = false;
+  bool is_fitq2 = false;
+  bool has_embedded_vision = false;
 };
 
 std::string normalize_family_token(std::string_view arch, std::string_view name_or_stem) {
@@ -689,10 +693,143 @@ std::vector<ScannedEntry> scan_entries_from_paths(const std::vector<fs::path>& p
   return out;
 }
 
+bool json_extract_int_simple(const std::string& json, const char* key, int& out_val) {
+  const std::string pat = std::string("\"") + key + "\"";
+  const size_t kp = json.find(pat);
+  if (kp == std::string::npos) return false;
+  size_t p = json.find(':', kp + pat.size());
+  if (p == std::string::npos) return false;
+  ++p;
+  while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+  if (p >= json.size() || (!std::isdigit(static_cast<unsigned char>(json[p])) && json[p] != '-')) return false;
+  char* end = nullptr;
+  const long v = std::strtol(json.c_str() + p, &end, 10);
+  if (end == json.c_str() + p) return false;
+  out_val = static_cast<int>(v);
+  return true;
+}
+
+bool json_extract_int_array_simple(const std::string& json, const char* key, std::vector<int64_t>& out_vals) {
+  out_vals.clear();
+  const std::string pat = std::string("\"") + key + "\"";
+  const size_t kp = json.find(pat);
+  if (kp == std::string::npos) return false;
+  size_t lb = json.find('[', kp + pat.size());
+  if (lb == std::string::npos) return false;
+  size_t rb = json.find(']', lb + 1);
+  if (rb == std::string::npos) return false;
+  size_t p = lb + 1;
+  while (p < rb) {
+    while (p < rb && !std::isdigit(static_cast<unsigned char>(json[p])) && json[p] != '-') ++p;
+    if (p >= rb) break;
+    char* end = nullptr;
+    const long long v = std::strtoll(json.c_str() + p, &end, 10);
+    if (end == json.c_str() + p) break;
+    out_vals.push_back(static_cast<int64_t>(v));
+    p = static_cast<size_t>(end - json.c_str());
+  }
+  return !out_vals.empty();
+}
+
+ScannedEntry make_fitq2_scanned_entry(const fs::path& dir) {
+  ScannedEntry e{};
+  std::error_code ec;
+  const fs::path clean = dir.has_filename() ? dir : dir.parent_path();
+  e.path = clean;
+  e.base_name = vx::platform::path_to_utf8(clean.filename());
+  if (e.base_name.empty() || e.base_name == "." || e.base_name == "..") e.base_name = "fitq2_model";
+  e.is_fitq = true;
+  e.is_fitq2 = true;
+  e.quant_hint = "FITQ-2.0";
+  e.role = GgufRole::Unknown;
+
+  // Sum safetensors shard sizes inside the FITQ 2.0 directory.
+  int n_shards = 0;
+  uint64_t tot = 0;
+  for (const auto& ent : fs::directory_iterator(dir, ec)) {
+    std::error_code iec;
+    if (!ent.is_regular_file(iec)) continue;
+    const std::string low = to_lower_ascii(vx::platform::path_to_utf8(ent.path().filename()));
+    if (low.ends_with(".safetensors")) {
+      const uint64_t fsz = fs::file_size(ent.path(), iec);
+      if (!iec) tot += fsz;
+      e.shard_paths.push_back(ent.path());
+      ++n_shards;
+    }
+  }
+  std::sort(e.shard_paths.begin(), e.shard_paths.end());
+  e.total_bytes = tot;
+  e.num_shards = std::max(1, n_shards);
+
+  try {
+    const auto fm = vx::fitq2::Fitq2Model::open(dir);
+    e.arch = fm.model_type();
+    const std::string& mjson = fm.meta_model_json();
+    const std::string& djson = fm.meta_drafter_json();
+    std::string cfg_json;
+    {
+      const fs::path cfg_p = dir / "config.json";
+      std::ifstream fin(cfg_p, std::ios::binary);
+      if (fin) {
+        std::ostringstream ss;
+        ss << fin.rdbuf();
+        cfg_json = ss.str();
+      }
+    }
+    const std::string& meta_src = !cfg_json.empty() ? cfg_json : mjson;
+
+    if (axd::fitq::is_fitq2_drafter_path(dir)) {
+      e.role = GgufRole::DFlashDrafter;
+      int hs = 0;
+      if (json_extract_int_simple(djson, "hidden_size", hs) || json_extract_int_simple(meta_src, "hidden_size", hs)) {
+        e.n_embd = hs;
+      }
+      std::vector<int64_t> tids;
+      if (json_extract_int_array_simple(djson, "target_layer_ids", tids) ||
+          json_extract_int_array_simple(meta_src, "target_layer_ids", tids)) {
+        e.has_canonical_target_layers = true;
+        const auto bounds = std::minmax_element(tids.begin(), tids.end());
+        e.min_target_layer = *bounds.first;
+        e.max_target_layer = *bounds.second;
+      }
+      e.norm_family = normalize_family_token(e.arch, e.base_name);
+      return e;
+    }
+
+    // Reject MoE FITQ 2.0 checkpoints from Dense discovery.
+    int n_exp = 0;
+    if ((json_extract_int_simple(meta_src, "num_local_experts", n_exp) && n_exp > 1) ||
+        (json_extract_int_simple(meta_src, "num_experts", n_exp) && n_exp > 1) ||
+        (json_extract_int_simple(meta_src, "n_routed_experts", n_exp) && n_exp > 1)) {
+      return e;
+    }
+    for (const auto& t : fm.records()) {
+      if (t.name.find(".experts.") != std::string::npos ||
+          t.name.find("block_sparse_moe") != std::string::npos ||
+          t.name.find(".moe.") != std::string::npos) {
+        return e;
+      }
+    }
+
+    e.role = GgufRole::MainModel;
+    (void)json_extract_int_simple(meta_src, "hidden_size", e.n_embd);
+    (void)json_extract_int_simple(meta_src, "num_hidden_layers", e.n_layer);
+    e.has_embedded_vision = axd::fitq::is_fitq2_vision_path(dir);
+    e.norm_family = normalize_family_token(e.arch, e.base_name);
+  } catch (const std::exception&) {
+    e.role = GgufRole::Unknown;
+  }
+  return e;
+}
+
 std::vector<ScannedEntry> scan_entries_in_dir(const fs::path& dir, bool include_subdirs = false) {
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) return {};
   std::vector<fs::path> paths;
+  std::vector<fs::path> fitq2_dirs;
+  if (vx::fitq2::is_fitq2_dir(dir)) {
+    fitq2_dirs.push_back(dir);
+  }
   std::vector<std::pair<fs::path, int>> stack;
   stack.emplace_back(dir, 0);
   while (!stack.empty()) {
@@ -703,14 +840,24 @@ std::vector<ScannedEntry> scan_entries_in_dir(const fs::path& dir, bool include_
       std::error_code iec;
       if (ent.is_regular_file(iec)) {
         paths.push_back(ent.path());
-      } else if (include_subdirs && depth < 8 && ent.is_directory(iec) && !ent.is_symlink(iec)) {
+      } else if (ent.is_directory(iec) && !ent.is_symlink(iec)) {
         const std::string dname = vx::platform::path_to_utf8(ent.path().filename());
         if (dname.empty() || dname.front() == '.') continue;
-        stack.emplace_back(ent.path(), depth + 1);
+        if (vx::fitq2::is_fitq2_dir(ent.path())) {
+          if (include_subdirs || depth == 0) fitq2_dirs.push_back(ent.path());
+        } else if (include_subdirs && depth < 8) {
+          stack.emplace_back(ent.path(), depth + 1);
+        }
       }
     }
   }
-  return scan_entries_from_paths(paths);
+  auto out = scan_entries_from_paths(paths);
+  std::sort(fitq2_dirs.begin(), fitq2_dirs.end());
+  for (const auto& fdir : fitq2_dirs) {
+    ScannedEntry fe = make_fitq2_scanned_entry(fdir);
+    if (fe.role != GgufRole::Unknown) out.push_back(std::move(fe));
+  }
+  return out;
 }
 
 bool dir_has_mixed_main_models(const std::vector<ScannedEntry>& entries) {
@@ -1335,7 +1482,8 @@ HfSpec parse_hf_spec(std::string_view raw) {
     // Reject drive letters (`C:/...`), backslashes, leading dot/slash, model file extensions, or existing local paths.
     if (s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':') return out;
     if (s.find('\\') != std::string::npos || s.starts_with(".") || s.starts_with("/") ||
-        ends_with_ci(s, ".gguf") || ends_with_ci(s, ".fitq")) {
+        ends_with_ci(s, ".gguf") || ends_with_ci(s, ".fitq") ||
+        ends_with_ci(s, ".json") || ends_with_ci(s, ".safetensors")) {
       return out;
     }
     std::error_code ec;
@@ -1494,6 +1642,10 @@ DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
   }
 
   if (fs::is_regular_file(input_path, ec)) {
+    if (axd::fitq::is_fitq2_path(input_path)) {
+      const fs::path parent = input_path.has_parent_path() ? input_path.parent_path() : fs::path(".");
+      return discover_local_bundle(parent, disable_drafter, disable_vision, cache_dir, preferred_filter);
+    }
     const std::string fn = vx::platform::path_to_utf8(input_path.filename());
     if (!ends_with_ci(fn, ".gguf") && !ends_with_ci(fn, ".fitq")) return b;
     const fs::path parent = input_path.has_parent_path() ? input_path.parent_path() : fs::path(".");
@@ -1570,11 +1722,20 @@ DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
     b.architecture = main_ent->arch;
     b.quant_tag = main_ent->quant_hint;
     b.is_fitq = main_ent->is_fitq;
-    b.source_dir = vx::platform::path_to_utf8(strip_trailing_separators(main_ent->path.parent_path()));
+    b.is_fitq2 = main_ent->is_fitq2;
+    b.source_dir = vx::platform::path_to_utf8(
+        strip_trailing_separators(main_ent->is_fitq2 ? main_ent->path : main_ent->path.parent_path()));
 
-    // Search companions in the chosen main model's own directory first (plus top-level root if model lives in a quant subdir).
-    auto comp_entries = scan_entries_in_dir(main_ent->path.parent_path(), /*include_subdirs=*/false);
-    if (strip_trailing_separators(main_ent->path.parent_path()) != strip_trailing_separators(input_path)) {
+    // Search companions in the chosen main model's own directory first (plus parent/top-level root).
+    const fs::path comp_dir = main_ent->is_fitq2 ? main_ent->path : main_ent->path.parent_path();
+    auto comp_entries = scan_entries_in_dir(comp_dir, /*include_subdirs=*/false);
+    if (main_ent->is_fitq2 && main_ent->path.has_parent_path()) {
+      const auto parent_entries = scan_entries_in_dir(main_ent->path.parent_path(), /*include_subdirs=*/false);
+      for (const auto& pe : parent_entries) {
+        if (pe.role != GgufRole::MainModel) comp_entries.push_back(pe);
+      }
+    }
+    if (strip_trailing_separators(comp_dir) != strip_trailing_separators(input_path)) {
       const auto root_entries = scan_entries_in_dir(input_path, /*include_subdirs=*/false);
       for (const auto& re : root_entries) {
         if (re.role != GgufRole::MainModel) comp_entries.push_back(re);
@@ -1584,7 +1745,11 @@ DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
       if (const auto* df = pick_best_drafter(comp_entries, *main_ent)) b.drafter_path = df->path;
     }
     if (!disable_vision) {
-      if (const auto* vi = pick_best_vision(comp_entries, *main_ent)) b.vision_path = vi->path;
+      if (main_ent->is_fitq2 && main_ent->has_embedded_vision) {
+        b.vision_path = main_ent->path;
+      } else if (const auto* vi = pick_best_vision(comp_entries, *main_ent)) {
+        b.vision_path = vi->path;
+      }
     }
     return b;
   }
@@ -1632,7 +1797,8 @@ std::vector<DiscoveredBundle> scan_models_dir(const std::filesystem::path& dir,
       b.architecture = e.arch;
       b.quant_tag = e.quant_hint;
       b.is_fitq = e.is_fitq;
-      b.source_dir = vx::platform::path_to_utf8(model_dir);
+      b.is_fitq2 = e.is_fitq2;
+      b.source_dir = vx::platform::path_to_utf8(e.is_fitq2 ? e.path : model_dir);
       b.display_name = e.base_name;
 
       // Immutable relative-path canonical IDs (P0-1 / AXD P0-2):
@@ -1640,9 +1806,9 @@ std::vector<DiscoveredBundle> scan_models_dir(const std::filesystem::path& dir,
       // - Subdirectory models ALWAYS derive their canonical ID from the full normalized relative parent
       //   path under `cache_dir` + stem (`org__repo/m` or `org__repo/Q8_0/M-00001-of-00002`), so adding
       //   another repo or quant subfolder (`Q4_K_M/`) NEVER shifts any existing cached bundle's ID!
-      const std::string raw_stem = vx::platform::path_to_utf8(e.path.stem());
       const std::string raw_filename = vx::platform::path_to_utf8(e.path.filename());
-      const bool dup_ext_single = (!e.is_split && single_stem_counts[{rel_dir, raw_stem}] > 1);
+      const std::string raw_stem = e.is_fitq2 ? raw_filename : vx::platform::path_to_utf8(e.path.stem());
+      const bool dup_ext_single = (!e.is_split && !e.is_fitq2 && single_stem_counts[{rel_dir, raw_stem}] > 1);
       std::string intrinsic_name = dup_ext_single ? raw_filename : raw_stem;
       if (!rel_dir.empty()) {
         intrinsic_name = rel_dir + "/" + intrinsic_name;
@@ -1676,7 +1842,11 @@ std::vector<DiscoveredBundle> scan_models_dir(const std::filesystem::path& dir,
         if (const auto* df = pick_best_drafter(comp_pool, e)) b.drafter_path = df->path;
       }
       if (!disable_vision) {
-        if (const auto* vi = pick_best_vision(comp_pool, e)) b.vision_path = vi->path;
+        if (e.is_fitq2 && e.has_embedded_vision) {
+          b.vision_path = e.path;
+        } else if (const auto* vi = pick_best_vision(comp_pool, e)) {
+          b.vision_path = vi->path;
+        }
       }
       result.push_back(std::move(b));
     }

@@ -19,6 +19,10 @@ namespace vx::fitq {
 class FitqFile;
 }
 
+namespace vx::fitq2 {
+class Fitq2Model;
+}
+
 namespace vx::gguf {
 
 enum class ValueType : uint32_t {
@@ -68,11 +72,14 @@ struct Shard {
 class ModelFiles {
  public:
   // `path` is any shard of a split GGUF model ("…-00001-of-00003.gguf"), a single-file GGUF,
-  // a FITQ 1.0 container (".fitq"), or a model folder holding a single ".fitq" file.
+  // a FITQ 2.0 model directory ("fitq_manifest.json"), a FITQ 1.0 container (".fitq"),
+  // or a model folder holding a single ".fitq" file.
   static ModelFiles open(const std::filesystem::path& path);
 
   bool is_fitq() const { return fitq_ != nullptr; }
   const fitq::FitqFile* fitq() const { return fitq_.get(); }
+  bool is_fitq2() const { return fitq2_ != nullptr; }
+  const fitq2::Fitq2Model* fitq2() const { return fitq2_.get(); }
 
   const std::vector<Shard>& shards() const { return shards_; }
   const Value* kv(std::string_view key) const;      // first shard that has it
@@ -86,6 +93,7 @@ class ModelFiles {
 
  private:
   std::shared_ptr<fitq::FitqFile> fitq_;
+  std::shared_ptr<fitq2::Fitq2Model> fitq2_;
   std::vector<Shard> shards_;
   std::unordered_map<std::string, std::pair<int, size_t>> by_name_;  // name -> (shard, index)
 };
@@ -103,10 +111,12 @@ inline uint64_t hash_model_files_content(const ModelFiles& mf) {
     x ^= x >> 31;
     return x;
   };
-  if (mf.is_fitq()) {
-    if (const auto* sig = mf.kv("fitq.signature")) {
+  if (mf.is_fitq() || mf.is_fitq2()) {
+    const auto* sig = mf.kv("fitq.weights_sha256");
+    if (!sig) sig = mf.kv("fitq.signature");
+    if (sig) {
       const std::string& s = sig->as_string();
-      uint64_t h0 = 0x5658464954513130ULL;
+      uint64_t h0 = mf.is_fitq2() ? 0x5658464954513230ULL : 0x5658464954513130ULL;
       for (unsigned char c : s) h0 = av64(h0 ^ static_cast<uint64_t>(c));
       return h0 ? h0 : 1ULL;
     }

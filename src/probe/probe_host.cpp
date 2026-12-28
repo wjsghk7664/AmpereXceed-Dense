@@ -27,6 +27,7 @@
 #include <unistd.h>
 #endif
 
+#include "arch/blackwell/bw_datacenter_policy.h"
 #include "core/json.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
@@ -662,9 +663,17 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
     g.cc_major = attr(75);
     g.cc_minor = attr(76);
     g.sm_count = attr(16);
+    const int mclk_khz = attr(36);
+    const int bus_bits = attr(37);
+    const int l2_b = attr(38);
+    const int optin_b = attr(97);
+    g.mem_clock_khz = mclk_khz > 0 ? mclk_khz : 0;
+    g.mem_bus_width_bits = bus_bits > 0 ? bus_bits : 0;
+    g.l2_bytes = l2_b > 0 ? static_cast<size_t>(l2_b) : 0;
+    g.optin_smem_bytes = optin_b > 0 ? optin_b : 0;
     g.sm_clock_max_mhz = attr(13) / 1000;
     g.sm_clock_cur_mhz = g.sm_clock_max_mhz;
-    g.mem_clock_max_mhz = attr(36) / 1000;
+    g.mem_clock_max_mhz = mclk_khz / 1000;
     g.integrated = (attr(18) != 0);
 
     bool have_nvml_mem = false;
@@ -706,6 +715,20 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
       g.driver_model = attr(35) ? "TCC" : "WDDM";
     }
 #endif
+    {
+      const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+          g.cc_major, g.cc_minor, g.acc_f32_halved, g.optin_smem_bytes);
+      g.silicon_sub_arch = vx::arch::blackwell::blackwell_sub_arch_slug(caps.sub_arch);
+      g.smem_optin_cap_kib = caps.smem_optin_cap_kib;
+      g.has_tcgen05 = caps.has_tcgen05;
+      g.has_tma_reduce_add = caps.has_tma_reduce_add;
+      g.mxfp8_2x_required = caps.mxfp8_2x_required;
+      g.fp6_f32_full_rate = caps.fp6_f32_full_rate;
+      g.has_ultra_k96_fp4 = caps.has_ultra_k96_fp4;
+      g.prefer_mxfp4_over_nvfp4 = caps.prefer_mxfp4_over_nvfp4;
+      g.prefer_clc_scheduling = caps.prefer_clc_scheduling;
+      g.mufu_ex2_ops_per_cyc = caps.mufu_ex2_ops_per_cyc;
+    }
 
     const bool dev_selected =
         o.devices.empty() || std::find(o.devices.begin(), o.devices.end(), i) != o.devices.end();
@@ -971,13 +994,29 @@ std::string to_json(const Result& r) {
     j.begin_object().key("index").value(g.index).key("name").value(g.name).key("uuid").value(g.uuid);
     j.key("pci").value(g.pci_bus_id).key("cc").value(std::to_string(g.cc_major) + "." + std::to_string(g.cc_minor));
     j.key("sm").value(g.sm_count).key("vram_total").value(g.vram_total).key("vram_free").value(g.vram_free);
+    j.key("l2_bytes").value(static_cast<uint64_t>(g.l2_bytes))
+        .key("optin_smem_bytes").value(g.optin_smem_bytes)
+        .key("mem_bus_width_bits").value(g.mem_bus_width_bits)
+        .key("mem_clock_khz").value(g.mem_clock_khz)
+        .key("acc_f32_halved").value(g.acc_f32_halved);
     j.key("sm_clock_max_mhz").value(g.sm_clock_max_mhz).key("sm_clock_cur_mhz").value(g.sm_clock_cur_mhz)
         .key("mem_clock_max_mhz").value(g.mem_clock_max_mhz);
     j.key("pcie_gen").value(g.pcie_gen).key("pcie_width").value(g.pcie_width);
     j.key("pcie_gen_max").value(g.pcie_gen_max).key("pcie_width_max").value(g.pcie_width_max);
     j.key("numa_node").value(g.numa_node).key("power_limit_w").value(g.power_limit_w);
     j.key("driver_version").value(g.driver_version).key("integrated").value(g.integrated);
-    j.key("driver_model").value(g.driver_model).key("error").value(g.error).end_object();
+    j.key("driver_model").value(g.driver_model);
+    j.key("silicon_sub_arch").value(g.silicon_sub_arch)
+        .key("smem_optin_cap_kib").value(g.smem_optin_cap_kib)
+        .key("has_tcgen05").value(g.has_tcgen05)
+        .key("has_tma_reduce_add").value(g.has_tma_reduce_add)
+        .key("mxfp8_2x_required").value(g.mxfp8_2x_required)
+        .key("fp6_f32_full_rate").value(g.fp6_f32_full_rate)
+        .key("has_ultra_k96_fp4").value(g.has_ultra_k96_fp4)
+        .key("prefer_mxfp4_over_nvfp4").value(g.prefer_mxfp4_over_nvfp4)
+        .key("prefer_clc_scheduling").value(g.prefer_clc_scheduling)
+        .key("mufu_ex2_ops_per_cyc").value(g.mufu_ex2_ops_per_cyc);
+    j.key("error").value(g.error).end_object();
   }
   j.end_array();
   j.key("links").begin_array();
@@ -1439,6 +1478,11 @@ bool from_json(std::string_view json, Result& out) {
       g.sm_count = gv.get_int("sm", 0);
       g.vram_total = gv.get_u64("vram_total", 0);
       g.vram_free = gv.get_u64("vram_free", 0);
+      g.l2_bytes = static_cast<size_t>(gv.get_u64("l2_bytes", 0));
+      g.optin_smem_bytes = gv.get_int("optin_smem_bytes", 0);
+      g.mem_bus_width_bits = gv.get_int("mem_bus_width_bits", 0);
+      g.mem_clock_khz = gv.get_int("mem_clock_khz", 0);
+      g.acc_f32_halved = gv.get_bool("acc_f32_halved", false);
       g.sm_clock_max_mhz = gv.get_int("sm_clock_max_mhz", 0);
       g.sm_clock_cur_mhz = gv.get_int("sm_clock_cur_mhz", g.sm_clock_max_mhz);
       g.mem_clock_max_mhz = gv.get_int("mem_clock_max_mhz", 0);
@@ -1451,6 +1495,19 @@ bool from_json(std::string_view json, Result& out) {
       g.driver_version = gv.get_int("driver_version", 0);
       g.integrated = gv.get_bool("integrated", false);
       g.driver_model = gv.get_str("driver_model");
+      const auto def_caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+          g.cc_major, g.cc_minor, g.acc_f32_halved, g.optin_smem_bytes);
+      g.silicon_sub_arch = gv.get_str("silicon_sub_arch",
+                                      vx::arch::blackwell::blackwell_sub_arch_slug(def_caps.sub_arch));
+      g.smem_optin_cap_kib = gv.get_int("smem_optin_cap_kib", def_caps.smem_optin_cap_kib);
+      g.has_tcgen05 = gv.get_bool("has_tcgen05", def_caps.has_tcgen05);
+      g.has_tma_reduce_add = gv.get_bool("has_tma_reduce_add", def_caps.has_tma_reduce_add);
+      g.mxfp8_2x_required = gv.get_bool("mxfp8_2x_required", def_caps.mxfp8_2x_required);
+      g.fp6_f32_full_rate = gv.get_bool("fp6_f32_full_rate", def_caps.fp6_f32_full_rate);
+      g.has_ultra_k96_fp4 = gv.get_bool("has_ultra_k96_fp4", def_caps.has_ultra_k96_fp4);
+      g.prefer_mxfp4_over_nvfp4 = gv.get_bool("prefer_mxfp4_over_nvfp4", def_caps.prefer_mxfp4_over_nvfp4);
+      g.prefer_clc_scheduling = gv.get_bool("prefer_clc_scheduling", def_caps.prefer_clc_scheduling);
+      g.mufu_ex2_ops_per_cyc = gv.get_int("mufu_ex2_ops_per_cyc", def_caps.mufu_ex2_ops_per_cyc);
       g.error = gv.get_str("error");
       r.gpus.push_back(std::move(g));
     }

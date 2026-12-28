@@ -15,6 +15,7 @@ struct RawTensor {
   int ncols = 0;
   float scale2 = 1.0f;       // ModelOpt NVFP4 per-tensor global scale (`<name>.scale2`)
   float input_scale = 0.0f;  // Optional QAT activation scale (`<name>.input_scale`)
+  std::vector<float> row_scales;  // TXQ v1 per-row FP32 scales (`<name>.row_scale`, length `nrows`)
   const uint8_t* data = nullptr;
   std::vector<uint8_t> owned;
 

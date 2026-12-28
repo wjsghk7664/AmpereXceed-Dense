@@ -142,19 +142,23 @@ struct SharedHeadView {
   bool fitq_sp = false;
   bool adapair_s8 = false;
   float scale2 = 1.0f;
+  const float* d_row_scales = nullptr;  // Optional per-row FP32 scales for TXQ v1 shared LM head
 
-  // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
+  // Native FITQ 1.0 (`.fitq`) & FITQ 2.0 (Container v2) LM head view:
   bool is_fitq1 = false;
+  bool is_fitq2 = false;
   bool fitq1_is_plain8 = false;
   bool fitq1_force_a16 = false;
   uint8_t fitq1_code = 0;
   const uint16_t* d_fitq1_s_row = nullptr;
+  const float* d_fitq2_s_row = nullptr;
   const uint32_t* d_fitq1_sign_in = nullptr;
   const uint32_t* d_fitq1_out_signs = nullptr;
   float fitq1_unit = 0.0f;
   int32_t fitq1_c256 = 0;
   int fitq1_rot_in = 1;
   int fitq1_rot_out = 1;
+  int fitq2_a8_block_size = 128;
 };
 
 struct MultimodalEmbedSpan {

@@ -25,6 +25,7 @@ void register_volta_pack_entries(vx::kern::Registry& reg);
 void register_turing_pack_entries(vx::kern::Registry& reg);
 void register_ampere_pack_entries(vx::kern::Registry& reg);
 void register_ada_pack_entries(vx::kern::Registry& reg);
+void register_hopper_pack_entries(vx::kern::Registry& reg);
 void register_blackwell_pack_entries(vx::kern::Registry& reg);
 
 // Master entrypoint called during Registry construction.

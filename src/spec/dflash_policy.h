@@ -39,6 +39,60 @@ inline int kv_max_proposal_margin(int block_size,
   return std::max(1, req);
 }
 
+// Draft depths that a DDTree round computes, for propose_block(max_draft_out); 0 = all block_size - 1 depths.
+// A tree of at most `window` nodes, root included, has no node deeper than window - 1.
+// `window` is the fixed window of the request, not the tokens left: every new value captures another CUDA graph.
+inline int ddtree_draft_depths(int block_size, int window) noexcept {
+  const int usable = std::max(1, window - 1);
+  return usable < block_size - 1 ? usable : 0;
+}
+
+// Verification rows per decoding step for an automatic --spec-m on Volta with Q4_K weights: the tensor core kernel
+// computes rows in groups of 8, so the 9th row costs as much as eight more.
+inline constexpr int kVoltaQ4kAutoRows = 8;
+
+// INT8 KV can amplify differences from the FP16 activation conversion.
+// Resolve once per process so graph capture and replay always use the same policy.
+inline bool volta_q4k_tc(bool int8_kv) noexcept {
+  static const bool opt_in = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_TC_INT8");
+    return value && std::string_view(value) == "1";
+  }();
+  return !int8_kv || opt_in;
+}
+
+// Keep the prompt reduction order unchanged for INT8 unless explicitly requested.
+inline bool volta_q4k_mmq(bool int8_kv) noexcept {
+  static const bool opt_in = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_MMQ_INT8");
+    return value && std::string_view(value) == "1";
+  }();
+  return !int8_kv || opt_in;
+}
+
+// AXD_VOLTA_Q4K_DRAFT_TC=0 keeps the FP32 drafter path.
+inline bool volta_q4k_draft_tc() noexcept {
+  static const bool off = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_DRAFT_TC");
+    return value && std::string_view(value) == "0";
+  }();
+  return !off;
+}
+
+// The tensor core path computes prompt rows in groups of 16, so its time
+// grows with the prompt length. Above this many rows, unpacking the weights
+// once for a single large product is faster.
+inline constexpr int kVoltaQ4kPromptRows = 128;
+
+inline bool volta_q4k_prompt_tc(int rows) noexcept {
+  return rows >= 1 && rows <= kVoltaQ4kPromptRows;
+}
+
+// A single row selects target-only decode when a root + draft no longer fits.
+inline int auto_slot_window(int rows, int active) noexcept {
+  return std::max(1, rows / std::max(1, active));
+}
+
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -213,6 +267,9 @@ inline uint64_t kv_bytes_per_slot(int layers,
 }
 
 // Auto-off gate for AdaptiveDraftKController under explicit --draft / exact / reproducible / verify.
+// On Dense models, target weight transfer (VRAM / PCIe DMA / CPU FFN) is B-invariant for B <= 16,
+// so shrinking B below 16 cuts acceptance length without saving target verify bandwidth.
+// Dense therefore defaults to OFF (full B=16); opt-in explicitly via AXD_ADAPTIVE_DRAFT_K=1.
 inline bool resolve_adaptive_draft_k_enabled(bool preset_default_or_lossless,
                                              bool require_batch_invariance,
                                              bool verify_mode,
@@ -232,13 +289,14 @@ inline bool resolve_adaptive_draft_k_enabled(bool preset_default_or_lossless,
     }
     return std::atoi(env_val) != 0;
   }
-  if (!preset_default_or_lossless) return false;
-  if (draft_explicitly_pinned || block_env_explicit) return false;
-  return true;
+  (void)preset_default_or_lossless;
+  (void)draft_explicitly_pinned;
+  (void)block_env_explicit;
+  return false;
 }
 
 struct AdaptiveDraftKConfig {
-  bool enabled = true;
+  bool enabled = false;                // Default OFF on Dense (opt-in via AXD_ADAPTIVE_DRAFT_K=1)
   bool allow_b5 = false;               // optional K=4 / B=5 (exact R=5 graph bucket)
   int max_block_size = 16;             // session upper bound (typically 16)
   int min_block_size = 4;              // lower bound (B=4 -> K=3 -> R=4)
@@ -293,13 +351,9 @@ struct AdaptiveDraftKController {
   }
 
   double offload_reject_penalty() const noexcept {
-    const double res = std::isfinite(cfg.weight_vram_residency)
-                           ? std::clamp(cfg.weight_vram_residency, 0.0, 1.0)
-                           : 1.0;
-    if (res >= 0.99) return 0.0;
-    const double bw = (std::isfinite(cfg.h2d_gbs) && cfg.h2d_gbs > 1.0) ? cfg.h2d_gbs : 1.0;
-    const double cost = (std::isfinite(cfg.miss_cost_ms) && cfg.miss_cost_ms > 0.0) ? cfg.miss_cost_ms : 8.0;
-    return (1.0 - res) * cost / bw;
+    // Neutralized on Dense models: Dense target weight transfer (VRAM / PCIe DMA / CPU FFN) is
+    // B-invariant for B <= 16, so rejected draft tokens incur zero additional weight-transfer cost.
+    return 0.0;
   }
 
   void effective_thresholds(bool prose_now, bool has_grammar,

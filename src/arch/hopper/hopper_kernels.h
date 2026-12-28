@@ -1,0 +1,272 @@
+#pragma once
+// SPDX-License-Identifier: MIT
+// src/arch/hopper/hopper_kernels.h
+// Host-callable dispatch declarations for the Hopper (sm_90a) architecture optimization pack.
+// All heavy __global__ template instantiations live in `hopper_kernels.cu` (compiled ONLY for
+// `CX_HOPPER_CUDA_ARCHS` = `90a-real` so non-Hopper builds pay zero compile cost).
+
+#include <cstddef>
+#include <cstdint>
+
+#include "arch/hopper/hopper_policy.h"
+
+#if defined(__CUDACC__) || defined(VX_HAVE_CUDA) || defined(AXD_HAVE_CUDA)
+#include <cuda_runtime.h>
+
+namespace vx::arch::hopper {
+
+struct HopperMoeGroupTileDesc {
+  int32_t expert_id;
+  int32_t tok_start;
+  int32_t tok_count;
+  int32_t n_tile_off;
+};
+
+// Hopper sm_90a FITQ 2.0 Prefill WGMMA INT8 (`m64n64k32.s32.s8.s8` + TMA 2D + PDL).
+// Returns true if dispatched on sm_90a, false if shape/device should use generic fallback.
+bool hopper_launch_fitq2_prefill_wgmma(
+    uint8_t code_v2,
+    const uint32_t* streams,
+    const float* s_row,
+    float unit,
+    const int8_t* x_i8,
+    const float* x_scale,
+    const int32_t* x_sum,
+    const float* x_wsum,
+    float* y_out,
+    int R,
+    int N,
+    int K,
+    int ld_y,
+    bool add_to_y,
+    cudaStream_t stream);
+
+// Hopper sm_90a FITQ 2.0 High-Throughput Strip-Unpack + 3-WG 128x128 INT8 WGMMA (`1,979 TOPS`),
+// supporting multi-segment outputs (`HopperOutSeg4`) and fused `inv_rot128` + `out_signs`.
+bool hopper_launch_fitq2_prefill_wgmma_ex(
+    uint8_t code_v2,
+    const uint32_t* streams,
+    const float* s_row,
+    const uint32_t* out_signs,
+    float unit,
+    bool fuse_rot128,
+    const int8_t* x_i8,
+    const float* x_scale,
+    const int32_t* x_sum,
+    const float* x_wsum,
+    const HopperOutSeg4& out_segs,
+    int R,
+    int N,
+    int K,
+    bool add_to_y,
+    cudaStream_t stream);
+
+// Hopper sm_90a FITQ 2.0 Decode HBM3 (3.35 TB/s) + PDL GEMV (`M = 1..16`).
+bool hopper_launch_fitq2_decode_hbm3(
+    uint8_t code_v2,
+    const uint32_t* streams,
+    const float* s_row,
+    float unit,
+    const int8_t* x_i8,
+    const float* x_scale,
+    const int32_t* x_sum,
+    const float* x_wsum,
+    float* y_out,
+    int R,
+    int N,
+    int K,
+    int ld_y,
+    bool add_to_y,
+    cudaStream_t stream);
+
+// Hopper sm_90a Warp-Specialized FP8 E4M3 WGMMA GEMM (`A[M, K] * B[N, K]^T`) + TMA 2D + L2 Persist + PDL.
+bool hopper_launch_fp8_wgmma_gemm(
+    const uint8_t* a_e4m3,
+    const uint8_t* b_e4m3,
+    const float* sfa_blk128,
+    const float* sfb_blk128,
+    float scale_ab,
+    float* c_out,
+    int M,
+    int N,
+    int K,
+    int ldc,
+    bool use_block_scale_128,
+    cudaStream_t stream);
+
+// Hopper sm_90a Warp-Specialized FlashAttention-3 (`D_qk=128, D_v=128`) & MLA (`D_qk=192, D_v=128`)
+// leveraging 228 KiB SMEM + 3-stage TMA 2D + WGMMA FP16 SS/RS + PDL.
+bool hopper_launch_fa3_mla_wgmma(
+    const void* q_f16,
+    const void* k_f16,
+    const void* v_f16,
+    float* o_out_f32,
+    int seq_q,
+    int seq_kv,
+    int n_heads_q,
+    int n_heads_kv,
+    int d_qk,
+    int d_v,
+    int q_pos_offset,
+    float softmax_scale,
+    bool causal,
+    cudaStream_t stream);
+
+// Hopper sm_90a MoE Grouped FP8 E4M3 WGMMA (+ fused SwiGLU option) + TMA Expert Slabs + 50 MiB L2 + PDL.
+bool hopper_launch_moe_grouped_fp8(
+    const uint8_t* x_e4m3,
+    int total_tokens,
+    const uint8_t* w_gate_slab_e4m3,
+    const uint8_t* w_up_slab_e4m3,
+    int n_experts,
+    const HopperMoeGroupTileDesc* d_tiles,
+    int n_tiles,
+    const float* expert_scale_gate,
+    const float* expert_scale_up,
+    float* y_out,
+    int N,
+    int K,
+    int ldy,
+    bool fuse_swiglu,
+    cudaStream_t stream);
+
+// Hopper sm_90a Warp-Specialized FP8 E4M3 KV FlashAttention-3 (`D_qk=128, D_v=128`) &
+// MLA (`D_qk=192, D_v=128`) supporting contiguous OR paged KV (`page_table != nullptr`) +
+// per-head / per-block K/V scales + 228 KiB SMEM + TMA 2D + `QGMMA.64x64x32.E4M3` + PDL.
+bool hopper_launch_fa3_mla_fp8kv_wgmma(
+    const uint8_t* q_e4m3,
+    const uint8_t* k_e4m3,
+    const uint8_t* v_e4m3,
+    const int32_t* page_table,
+    int page_size,
+    int total_kv_rows,
+    const float* q_scales,
+    const float* k_scales,
+    const float* v_scales,
+    int kv_scale_stride,
+    int scale_block_tokens,
+    float* o_out_f32,
+    int seq_q,
+    int seq_kv,
+    int n_heads_q,
+    int n_heads_kv,
+    int d_qk,
+    int d_v,
+    int q_pos_offset,
+    float softmax_scale,
+    bool causal,
+    cudaStream_t stream);
+
+// Hopper sm_90a Native W4A8-FP8 Linear for existing NVFP4 (`GGML_NVFP4` canonical 36 B or `NVFP4-SP` 288 B):
+//   - Prefill / Batched (`M >= 16`): TMA 2D + register E2M1->E4M3 unpack + `QGMMA.64x64x32.E4M3` + PDL
+//   - Decode (`M = 1..8`): HBM3 (3.35 TB/s) coalesced 4-bit GEMV + block-16 UE4M3 scale + PDL
+bool hopper_launch_nvfp4_w4a8_linear(
+    const uint8_t* d_w,
+    size_t row_stride_bytes,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    const void* d_x_f16,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    bool is_sp,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream);
+
+// Hopper sm_90a Native W4A8-FP8 Linear for existing MXFP4 (17 B: 1 B UE8M0 + 16 B split-half E2M1):
+//   - Prefill / Batched (`M >= 16`): TMA 2D + exact 2-op integer-shift E2M1->E4M3 + `QGMMA.64x64x32.E4M3` + PDL
+//   - Decode (`M = 1..8`): HBM3 (3.35 TB/s) coalesced 4-bit GEMV + block-32 UE8M0 scale + PDL
+bool hopper_launch_mxfp4_w4a8_linear(
+    const uint8_t* d_w,
+    size_t row_stride_bytes,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    const void* d_x_f16,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream);
+
+// Hopper sm_90a MoE Grouped W4A8-FP8 (`NVFP4` or `MXFP4`) WGMMA (+ fused SwiGLU option) + TMA + 50 MiB L2 + PDL.
+bool hopper_launch_moe_grouped_w4a8(
+    bool is_mxfp4,
+    const uint8_t* x_e4m3,
+    const float* sfa_blk128,
+    int total_tokens,
+    const uint8_t* w_gate_slab,
+    const uint8_t* w_up_slab,
+    size_t row_stride_bytes,
+    int n_experts,
+    const HopperMoeGroupTileDesc* d_tiles,
+    int n_tiles,
+    const float* expert_scale_gate,
+    const float* expert_scale_up,
+    float* y_out,
+    int N,
+    int K,
+    int ldy,
+    bool fuse_swiglu,
+    cudaStream_t stream);
+
+// Hopper sm_90a MoE Routed Decode (`M = 1..8`, `top_k`) W4A8 HBM3 + PDL for NVFP4 & MXFP4.
+bool hopper_launch_moe_decode_w4a8(
+    bool is_mxfp4,
+    const uint8_t* w_slab,
+    size_t row_stride_bytes,
+    const float* x_f32,
+    int ldx,
+    const int32_t* expert_ids,
+    const float* expert_scales,
+    int n_routed_pairs,
+    int top_k,
+    int n_experts,
+    int N,
+    int K,
+    float* y_out,
+    int ldy,
+    cudaStream_t stream);
+
+// Hopper sm_90a Dense Prefill FlashAttention-3 (`D = 128`, 3-WG `wgmma.m64n64k16.rs`, KV_INT8 & KV_F16, SWA, softcap, paged).
+bool hopper_launch_fa3_d128_prefill(
+    bool kv_int8,
+    const float* d_q,
+    const void* d_k_cache,
+    const void* d_v_cache,
+    int M, int prefix_len,
+    int n_head, int n_head_kv,
+    float attn_scale, float softcap,
+    bool is_sliding, int sliding_window, int kv_ring_cap,
+    float* d_attn_out,
+    const void* d_k_scale,
+    const void* d_v_scale,
+    const int32_t* d_block_table,
+    cudaStream_t stream);
+
+// Hopper sm_90a Mistral-5 / NemoChonk-95B Grouped MXFP4 MoE Up & Down (`QGMMA.e4m3` kBN=128, pre-quantized E4M3 + fused ReLU^2).
+bool hopper_launch_m5_moe_mxfp4_up(
+    int ng_max, int K, int M,
+    const uint64_t* ptr_up, const int* starts, const int* cell_row,
+    const int* exp_ff_opt, const float* x_f32, void* act_q_scratch, float* h_out, int h_stride,
+    cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint);
+
+bool hopper_launch_m5_moe_mxfp4_down(
+    int ng_max, int K, int M, bool atomic_out,
+    const uint64_t* ptr_down, const int* starts, const int* cell_row, const float* cell_w,
+    const int* exp_ff_opt, const float* h_f32, void* act_q_scratch, int h_stride, float* z_out,
+    cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint,
+    bool fuse_relu2, float clamp_c);
+
+// Comprehensive synthetic parity verification suite for Hopper sm_90a (`vx dense kcheck` &
+// `vx gpu-kcheck --synthetic`). Guarded to execute on `cc == 90`; safely skips on non-Hopper GPUs.
+int run_hopper_sm90_kcheck(int device);
+
+}  // namespace vx::arch::hopper
+
+#endif

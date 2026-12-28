@@ -156,6 +156,7 @@ struct PlanOptions {
   uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
   uint64_t mmproj_vram_bytes = 0;                      // Alias for VisionEncoder VRAM reserve
   uint64_t wddm_margin_bytes = 640ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
+  bool vram_margin_explicit = false;                   // True when user explicitly passed --vram-margin-mb / --wddm-margin-mib
   bool enable_pcie_dma_overlap = true;
   bool enable_cpu_avx2_overlap = true;
   bool enforce_host_ram_preflight = false;  // When true, throw actionable error if host offload exceeds hw.host_ram_avail_bytes

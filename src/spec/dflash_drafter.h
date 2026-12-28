@@ -148,9 +148,12 @@ struct BatchDraftResult {
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
 bool is_dflash_safetensors_dir(const std::filesystem::path& path);
+bool is_dflash_fitq2_dir(const std::filesystem::path& path);
 DFlashSpec parse_dflash_safetensors_spec(const std::filesystem::path& path);
+DFlashSpec parse_dflash_fitq2_spec(const std::filesystem::path& path);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int max_slots = 1);
 uint64_t estimate_dflash_safetensors_vram_bytes(const std::filesystem::path& path, int max_context, int max_slots = 1);
+uint64_t estimate_dflash_fitq2_vram_bytes(const std::filesystem::path& path, int max_context, int max_slots = 1);
 int run_dflash_svd_and_ddtree_kcheck(int device);
 
 class DFlashDrafter {

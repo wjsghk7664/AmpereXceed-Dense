@@ -420,7 +420,10 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   }
   const bool is_non_neox_arch = (s.family == Family::Llama || s.family == Family::Mistral ||
                                  s.arch_str == "falcon" || s.arch_str == "internlm2");
-  s.rope_neox = !is_non_neox_arch;
+  // Community muse-glimmer stores adjacent Q/K pairs. Native muse_glimmer
+  // exports keep the HF split-half layout and per-layer frequency array.
+  const bool community_muse = s.arch_str == "muse-glimmer";
+  s.rope_neox = !is_non_neox_arch && !community_muse;
   if (const auto* rn = find_arch_kv(mf, s.arch_str, "rope.is_neox")) {
     s.rope_neox = (rn->as_int() != 0);
   }
@@ -751,7 +754,10 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     ls.sliding_window = std::max(0, swa);
     if (!ls.is_sliding) s.global_ffn_type = ls.layer_ffn_type;
 
-    if (ls.is_sliding && (s.family == Family::Gemma4 || s.family == Family::Gemma3)) {
+    if (community_muse) {
+      // The scalar frequency applies only to sliding layers. Global layers use NoPE.
+      ls.rope_base = ls.is_sliding ? static_cast<float>(local_rope_base) : 0.0f;
+    } else if (ls.is_sliding && (s.family == Family::Gemma4 || s.family == Family::Gemma3)) {
       ls.rope_base = static_cast<float>(local_rope_base);
     } else {
       const double def_rb = (is_muse && !ls.is_sliding) ? 0.0 : default_rope_base;

@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/AmpereXceed-Dense/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/AmpereXceed-Dense/main/scripts/install.sh | sh -s -- --host
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/AmpereXceed-Dense/main/scripts/install.sh | sh -s -- --arch sm80-sm86
-#   VX_VERSION=v1.0.1 VX_INSTALL_DIR=$HOME/.local/bin sh install.sh
+#   VX_VERSION=v1.1.0 VX_INSTALL_DIR=$HOME/.local/bin sh install.sh
 set -eu
 
 REPO="${VX_REPO:-wjsghk7664/AmpereXceed-Dense}"
@@ -246,7 +246,7 @@ else
 fi
 
 INSTALLED=0
-for bin_name in vx vx-serve vx-spec vx-tier vx-prefill vxd txd axd adx bxd; do
+for bin_name in vx vx-serve vx-spec vx-tier vx-prefill vxd txd axd adx hxd bxd; do
   if [ -L "$BIN_SRC_DIR/$bin_name" ]; then
     LINK_TARGET="$(readlink "$BIN_SRC_DIR/$bin_name")"
     ln -snf "$LINK_TARGET" "$INSTALL_DIR/$bin_name"

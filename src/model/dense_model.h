@@ -214,9 +214,13 @@ struct DenseModelSpec {
   bool tied_lm_head = false;
   bool has_rope_freqs = false;     // True when standard GGUF supplies `rope_freqs.weight` frequency divisors
   bool is_fitq1_container = false; // true when loaded from a Morrowmake FITQ 1.0 (`.fitq`) container
+  bool is_fitq2_container = false; // true when loaded from a FITQ 2.0 (Container v2 safetensors + fitq_manifest.json) folder
+  int fitq2_a8_block_size = 128;   // meta.a8_block_size (0 = whole-token A8, default 128)
   bool fitq1_force_a16 = false;    // true when `meta.activation_route == "a16"` (FORMAT.md §9.2)
   std::string fitq1_recipe_summary; // e.g. "Attn=t3p5/t4/t5 | FFN=t2p5/t3/t3p5 | Head=plain8"
   int ple_dim = 0;
+
+  bool is_fitq_container() const noexcept { return is_fitq1_container || is_fitq2_container; }
 
   uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);

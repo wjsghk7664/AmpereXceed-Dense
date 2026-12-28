@@ -33,7 +33,8 @@ struct DiscoveredBundle {
   uint64_t total_bytes = 0;            // Combined size across shards / primary model file
   int shard_count = 1;                 // >1 for split GGUF bundles
   std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths when shard_count > 1
-  bool is_fitq = false;                // True when model_path is a FITQ 1.0 container
+  bool is_fitq = false;                // True when model_path is a FITQ 1.0 or FITQ 2.0 container
+  bool is_fitq2 = false;               // True when model_path is a FITQ 2.0 Container v2 folder/manifest
 };
 
 struct CachedBundleInfo {

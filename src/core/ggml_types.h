@@ -29,7 +29,37 @@ enum class GgmlType : uint32_t {
   VTQ_T2 = 64, VTQ_T2P5 = 65, VTQ_T3 = 66, VTQ_T3P5 = 67, VTQ_T4 = 68, VTQ_T5 = 69,
   // 70 = MXFP8 (Blackwell sm_120 native E4M3FN + per-32 UE8M0 scale: 33 B / 32 elems = 8.25 bpw)
   MXFP8 = 70,
+  // 80-92 = VXQ v2.1 (Volta sm_70 0-rotr Q2/Q4 128-elem R_128 Blk128F16 blocks, quant/xq/vxq.h):
+  VXQ_T0P5 = 80, VXQ_T1 = 81, VXQ_T1P5 = 82, VXQ_T2 = 83, VXQ_T2P5 = 84, VXQ_T3 = 85, VXQ_T3P5 = 86,
+  VXQ_T4 = 87, VXQ_T4P5 = 88, VXQ_T5 = 89, VXQ_T5P5 = 90, VXQ_T6 = 91, VXQ_T4F = 92,
+  // 96-108 = ATXQ v2 (AdaPair-S8 0-rotr Q2/Q4 128-elem R_128 Blk128F16 blocks, quant/xq/atxq.h):
+  ATXQ_T0P5 = 96, ATXQ_T1 = 97, ATXQ_T1P5 = 98, ATXQ_T2 = 99, ATXQ_T2P5 = 100, ATXQ_T3 = 101, ATXQ_T3P5 = 102,
+  ATXQ_T4 = 103, ATXQ_T4P5 = 104, ATXQ_T5 = 105, ATXQ_T5P5 = 106, ATXQ_T6 = 107, ATXQ_T4F = 108,
+  // 112-117 = TXQ v1 (Ultra-low-bit W=16 pure-INT8 IH4 [16x16] 1D R_128 tiles + <name>.row_scale, quant/xq/txq.h):
+  TXQ_T1P5 = 112, TXQ_T2 = 113, TXQ_T2P5 = 114, TXQ_T3 = 115, TXQ_T3P5 = 116, TXQ_T4 = 117,
 };
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_is_vxq2(uint32_t id) noexcept { return id >= 80u && id <= 92u; }
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_is_atxq(uint32_t id) noexcept { return id >= 96u && id <= 108u; }
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_is_txq(uint32_t id) noexcept { return id >= 112u && id <= 117u; }
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_is_xq_v22(uint32_t id) noexcept {
+  return ggml_is_vxq2(id) || ggml_is_atxq(id) || ggml_is_txq(id);
+}
 
 struct GgmlTypeInfo {
   GgmlType type;
@@ -95,6 +125,7 @@ inline constexpr uint32_t kAllFormats[44] = {
 __host__ __device__
 #endif
 inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
+  if (ggml_is_vxq2(id) || ggml_is_atxq(id)) return true;
   switch (id) {
 #define VX_DEQ32_SUP_CASE(ID) case ID:
     VX_ALL_FORMAT_IDS(VX_DEQ32_SUP_CASE)
@@ -111,6 +142,7 @@ inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
 __host__ __device__
 #endif
 inline constexpr bool ggml_routed_gate_up_supported(uint32_t id, uint64_t cols, uint64_t rows) noexcept {
+  if (ggml_is_vxq2(id) || ggml_is_atxq(id)) return (cols > 0) && ((cols % 128) == 0);
   if (ggml_deq32_supported(id)) return (cols > 0) && ((cols % 32) == 0);
   switch (id) {
     case static_cast<uint32_t>(GgmlType::IQ3_XXS_L4):

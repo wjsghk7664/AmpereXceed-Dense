@@ -15,7 +15,10 @@
 #include <string>
 #include <thread>
 
+#include "arch/blackwell/bw_datacenter_policy.h"
 #include "core/cuda_arch_compat.h"
+#include "gpu/arch_policy.cuh"
+#include "gpu/device_ctx.cuh"
 #include "probe/probe.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -569,6 +572,9 @@ void probe_gpus(Result& r, const Options& o) {
     g.cc_minor = p.minor;
     g.sm_count = p.multiProcessorCount;
     g.vram_total = p.totalGlobalMem;
+    g.l2_bytes = p.l2CacheSize > 0 ? static_cast<size_t>(p.l2CacheSize) : 0;
+    g.optin_smem_bytes = static_cast<int>(p.sharedMemPerBlockOptin);
+    g.mem_bus_width_bits = p.memoryBusWidth > 0 ? p.memoryBusWidth : 0;
     g.integrated = (p.integrated != 0);
     int attr_clk_khz = 0;
     if (cudaDeviceGetAttribute(&attr_clk_khz, cudaDevAttrClockRate, d) == cudaSuccess && attr_clk_khz > 0) {
@@ -577,7 +583,14 @@ void probe_gpus(Result& r, const Options& o) {
     }
     int attr_mclk_khz = 0;
     if (cudaDeviceGetAttribute(&attr_mclk_khz, cudaDevAttrMemoryClockRate, d) == cudaSuccess && attr_mclk_khz > 0) {
+      g.mem_clock_khz = attr_mclk_khz;
       g.mem_clock_max_mhz = attr_mclk_khz / 1000;
+    }
+    if (g.optin_smem_bytes <= 0) {
+      int attr_optin = 0;
+      if (cudaDeviceGetAttribute(&attr_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, d) == cudaSuccess && attr_optin > 0) {
+        g.optin_smem_bytes = attr_optin;
+      }
     }
     char bus[32] = {};
     cudaDeviceGetPCIBusId(bus, sizeof bus, d);
@@ -644,6 +657,8 @@ void probe_gpus(Result& r, const Options& o) {
         (void)cudaGetLastError();
         g.error += (g.error.empty() ? "" : "; ") +
                    arch_mismatch_message(g.cc_major, g.cc_minor);
+      } else {
+        g.acc_f32_halved = vx::gpu::query_device_exec_info(d).acc_f32_halved;
       }
     }
     bool nvml_mem_failed = false;
@@ -746,6 +761,20 @@ void probe_gpus(Result& r, const Options& o) {
         (void)cudaGetLastError();
         g.error += (g.error.empty() ? "" : "; ") + std::string("cannot create a context: ") + cudaGetErrorString(se);
       }
+    }
+    {
+      const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+          g.cc_major, g.cc_minor, g.acc_f32_halved, g.optin_smem_bytes);
+      g.silicon_sub_arch = vx::arch::blackwell::blackwell_sub_arch_slug(caps.sub_arch);
+      g.smem_optin_cap_kib = caps.smem_optin_cap_kib;
+      g.has_tcgen05 = caps.has_tcgen05;
+      g.has_tma_reduce_add = caps.has_tma_reduce_add;
+      g.mxfp8_2x_required = caps.mxfp8_2x_required;
+      g.fp6_f32_full_rate = caps.fp6_f32_full_rate;
+      g.has_ultra_k96_fp4 = caps.has_ultra_k96_fp4;
+      g.prefer_mxfp4_over_nvfp4 = caps.prefer_mxfp4_over_nvfp4;
+      g.prefer_clc_scheduling = caps.prefer_clc_scheduling;
+      g.mufu_ex2_ops_per_cyc = caps.mufu_ex2_ops_per_cyc;
     }
     r.gpus.push_back(g);
   }
@@ -1411,3 +1440,148 @@ bool all_pairs_nvlink(const std::vector<int>& devs) {
 }
 
 }  // namespace vx::probe
+
+namespace vx::gpu {
+namespace {
+
+// 4-warp (128-thread, all 4 SM sub-partitions) <30 us clock64() micro-probe distinguishing consumer GeForce
+// GPUs with 0.50x FP16->FP32 accumulation fuse (ratio ~1.8-2.0 > 1.45) from workstation/datacenter SKUs
+// with full-rate FP16->FP32 accumulation (ratio ~1.0). Safe no-op stub on sm_61/sm_70.
+__global__ void __launch_bounds__(128, 1) k_probe_fp16_acc_f32_ratio(
+    uint64_t* __restrict__ out_cycles, int* __restrict__ out_ok) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  const int tid = static_cast<int>(threadIdx.x);
+  // 0x3400 = +0.25f in IEEE FP16 -> 64 * 16 * 0.25 * 0.25 = 64.0 (never overflows FP16).
+  const uint32_t a0 = 0x34003400u, a1 = 0x34003400u, a2 = 0x34003400u, a3 = 0x34003400u;
+  const uint32_t b0 = 0x34003400u, b1 = 0x34003400u;
+
+  uint32_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+  uint32_t h4 = 0u, h5 = 0u, h6 = 0u, h7 = 0u;
+  vx::gpu::mma_m16n8k16_f16_f16(h0, h1, a0, a1, a2, a3, b0, b1);
+  vx::gpu::mma_m16n8k16_f16_f16(h2, h3, a0, a1, a2, a3, b0, b1);
+  __syncthreads();
+  const uint64_t t0 = clock64();
+#pragma unroll 1
+  for (int i = 0; i < 64; ++i) {
+    vx::gpu::mma_m16n8k16_f16_f16(h0, h1, a0, a1, a2, a3, b0, b1);
+    vx::gpu::mma_m16n8k16_f16_f16(h2, h3, a0, a1, a2, a3, b0, b1);
+    vx::gpu::mma_m16n8k16_f16_f16(h4, h5, a0, a1, a2, a3, b0, b1);
+    vx::gpu::mma_m16n8k16_f16_f16(h6, h7, a0, a1, a2, a3, b0, b1);
+  }
+  __syncthreads();
+  const uint64_t t1 = clock64();
+
+  float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+  float f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f;
+  float f8 = 0.0f, f9 = 0.0f, f10 = 0.0f, f11 = 0.0f;
+  float f12 = 0.0f, f13 = 0.0f, f14 = 0.0f, f15 = 0.0f;
+  vx::gpu::mma_m16n8k16_f32_f16(f0, f1, f2, f3, a0, a1, a2, a3, b0, b1);
+  vx::gpu::mma_m16n8k16_f32_f16(f4, f5, f6, f7, a0, a1, a2, a3, b0, b1);
+  __syncthreads();
+  const uint64_t t2 = clock64();
+#pragma unroll 1
+  for (int i = 0; i < 64; ++i) {
+    vx::gpu::mma_m16n8k16_f32_f16(f0, f1, f2, f3, a0, a1, a2, a3, b0, b1);
+    vx::gpu::mma_m16n8k16_f32_f16(f4, f5, f6, f7, a0, a1, a2, a3, b0, b1);
+    vx::gpu::mma_m16n8k16_f32_f16(f8, f9, f10, f11, a0, a1, a2, a3, b0, b1);
+    vx::gpu::mma_m16n8k16_f32_f16(f12, f13, f14, f15, a0, a1, a2, a3, b0, b1);
+  }
+  __syncthreads();
+  const uint64_t t3 = clock64();
+
+  if (tid == 0) {
+    const uint64_t sink =
+        static_cast<uint64_t>((h0 ^ h1 ^ h2 ^ h3 ^ h4 ^ h5 ^ h6 ^ h7) == 0xFFFFFFFFu) +
+        static_cast<uint64_t>((f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 +
+                               f8 + f9 + f10 + f11 + f12 + f13 + f14 + f15) < -1e30f);
+    out_cycles[0] = (t1 - t0) + sink;
+    out_cycles[1] = (t3 - t2) + sink;
+    *out_ok = 1;
+  }
+#else
+  if (threadIdx.x == 0) {
+    out_cycles[0] = 0;
+    out_cycles[1] = 0;
+    *out_ok = 0;
+  }
+#endif
+}
+
+}  // namespace
+
+int probe_device_acc_f32_halved_status(int dev, cudaStream_t stream) {
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  const int cc = maj * 10 + minr;
+  if (!cc_needs_acc_f32_probe(cc)) return 0;
+
+  if (stream != nullptr) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+      return -1;
+    }
+    (void)cudaGetLastError();
+  }
+
+  int saved_dev = -1;
+  const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+  if (!have_saved) (void)cudaGetLastError();
+  if (!have_saved || saved_dev != dev) {
+    if (cudaSetDevice(dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return -1;
+    }
+  }
+  struct RestoreDev {
+    int saved;
+    bool restore;
+    ~RestoreDev() {
+      if (restore) {
+        if (cudaSetDevice(saved) != cudaSuccess) (void)cudaGetLastError();
+      }
+    }
+  } guard{saved_dev, have_saved && saved_dev != dev};
+
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, k_probe_fp16_acc_f32_ratio) != cudaSuccess || fa.binaryVersion < 75) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+
+  uint64_t* d_cyc = nullptr;
+  int* d_ok = nullptr;
+  cudaStream_t probe_st = nullptr;
+  int result = -1;
+  if (cudaStreamCreateWithFlags(&probe_st, cudaStreamNonBlocking) == cudaSuccess &&
+      cudaMalloc(&d_cyc, 2 * sizeof(uint64_t)) == cudaSuccess &&
+      cudaMalloc(&d_ok, sizeof(int)) == cudaSuccess) {
+    k_probe_fp16_acc_f32_ratio<<<1, 128, 0, probe_st>>>(d_cyc, d_ok);
+    uint64_t h_cyc[2] = {0, 0};
+    int h_ok = 0;
+    if (cudaMemcpyAsync(h_cyc, d_cyc, sizeof(h_cyc), cudaMemcpyDeviceToHost, probe_st) == cudaSuccess &&
+        cudaMemcpyAsync(&h_ok, d_ok, sizeof(h_ok), cudaMemcpyDeviceToHost, probe_st) == cudaSuccess &&
+        cudaStreamSynchronize(probe_st) == cudaSuccess) {
+      if (h_ok == 1 && h_cyc[0] > 0 && h_cyc[1] > 0) {
+        const double ratio = static_cast<double>(h_cyc[1]) / static_cast<double>(h_cyc[0]);
+        result = classify_acc_f32_halved(cc, ratio) ? 1 : 0;
+      } else {
+        result = 0;
+      }
+    } else {
+      (void)cudaGetLastError();
+    }
+  } else {
+    (void)cudaGetLastError();
+  }
+  if (d_ok) (void)cudaFree(d_ok);
+  if (d_cyc) (void)cudaFree(d_cyc);
+  if (probe_st) (void)cudaStreamDestroy(probe_st);
+  (void)cudaGetLastError();
+  return result;
+}
+
+}  // namespace vx::gpu

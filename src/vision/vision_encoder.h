@@ -9,6 +9,7 @@
 //
 // Zero eviction of the 30B Text Model, 32K KV cache, or DFlash-2 drafter.
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -71,6 +72,7 @@ struct VisionSpec {
   int32_t image_end_token_id = 200081;
   int max_image_tokens = 4096;          // Muse max_image_tokens or Gemma 4 max_soft_tokens (70/140/280/560/1120)
   uint32_t layer_weight_type = 0;
+  std::string layer_weight_label;      // Optional override label (e.g. "FITQ2-fq6", "FITQ2-plain8")
   std::vector<uint8_t> layer_is_full;  // [n_layer], 1 = full_attention, 0 = window_attention
 };
 
@@ -115,6 +117,7 @@ bool is_vision_mmproj_gguf(const vx::gguf::ModelFiles& mf);
 class VisionEncoder {
  public:
   VisionEncoder(const vx::gguf::ModelFiles& mf, const VisionEncoderConfig& cfg = {});
+  VisionEncoder(const std::filesystem::path& fitq2_path, const VisionEncoderConfig& cfg = {});
   ~VisionEncoder();
   VisionEncoder(const VisionEncoder&) = delete;
   VisionEncoder& operator=(const VisionEncoder&) = delete;

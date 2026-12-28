@@ -355,11 +355,12 @@ inline AdaFp8TilePlan plan_ada_fp8_tile(int M, int N, int K,
   //   - Large prefill (`M >= 384`, datacenter f32-acc):  `128x64` (36 KiB SMEM, 124 regs, 0 spills)
   //   - Batched spec verify (`M < 384`):                 `64x64`  (24 KiB SMEM,  72 regs, 0 spills -> 3+ CTAs/SM, +31% on Down!)
   const size_t smem_64x128_3s = 3ull * (64ull * 64ull + 128ull * 64ull);  // 36,864 B
+  const size_t smem_128x128_3s = 3ull * (128ull * 64ull + 128ull * 64ull); // 49,152 B
   const int ctas_128x128 = ((M + 127) / 128) * ((N + 127) / 128);
   const bool want_128x128 =
       (env.enable_fp8_128x128 == AdaTriState::On && M >= 384) ||
       (env.enable_fp8_128x128 == AdaTriState::Auto && M >= 1024 && ctas_128x128 >= std::max(1, t.sm_count * 2));
-  if (want_128x128 && p.use_f16_acc && N >= 128) {
+  if (want_128x128 && N >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= smem_128x128_3s) {
     p.bm = 128;
     p.bn = 128;
   } else if (p.use_f16_acc && M >= 384 && N >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= smem_64x128_3s * 2ull) {

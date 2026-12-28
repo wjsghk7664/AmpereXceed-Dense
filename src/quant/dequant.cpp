@@ -36,6 +36,9 @@
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
+#include "quant/xq/atxq.h"
+#include "quant/xq/txq.h"
+#include "quant/xq/vxq.h"
 
 namespace vx::quant {
 namespace {
@@ -481,6 +484,16 @@ bool dequant_supported(uint32_t t) {
     case GgmlType::VTQ_T2: case GgmlType::VTQ_T2P5: case GgmlType::VTQ_T3:
     case GgmlType::VTQ_T3P5: case GgmlType::VTQ_T4: case GgmlType::VTQ_T5:
     case GgmlType::MXFP8:
+    case GgmlType::VXQ_T0P5: case GgmlType::VXQ_T1: case GgmlType::VXQ_T1P5: case GgmlType::VXQ_T2:
+    case GgmlType::VXQ_T2P5: case GgmlType::VXQ_T3: case GgmlType::VXQ_T3P5: case GgmlType::VXQ_T4:
+    case GgmlType::VXQ_T4P5: case GgmlType::VXQ_T5: case GgmlType::VXQ_T5P5: case GgmlType::VXQ_T6:
+    case GgmlType::VXQ_T4F:
+    case GgmlType::ATXQ_T0P5: case GgmlType::ATXQ_T1: case GgmlType::ATXQ_T1P5: case GgmlType::ATXQ_T2:
+    case GgmlType::ATXQ_T2P5: case GgmlType::ATXQ_T3: case GgmlType::ATXQ_T3P5: case GgmlType::ATXQ_T4:
+    case GgmlType::ATXQ_T4P5: case GgmlType::ATXQ_T5: case GgmlType::ATXQ_T5P5: case GgmlType::ATXQ_T6:
+    case GgmlType::ATXQ_T4F:
+    case GgmlType::TXQ_T1P5: case GgmlType::TXQ_T2: case GgmlType::TXQ_T2P5:
+    case GgmlType::TXQ_T3: case GgmlType::TXQ_T3P5: case GgmlType::TXQ_T4:
       return true;
     default:
       return false;
@@ -507,6 +520,23 @@ void dequant_row(uint32_t t, const uint8_t* src, float* dst, int64_t n) {
       return;
     default:
       break;
+  }
+  if (ggml_is_vxq2(t)) {
+    const int tier_idx = static_cast<int>(t) - 80;
+    for (int64_t i = 0; i < nb; ++i) {
+      xq::vxq::dequant_block128(tier_idx, src + i * bb, xq::ScaleMode::Blk128F16, 1.0f, 128, dst + i * 128);
+    }
+    return;
+  }
+  if (ggml_is_atxq(t)) {
+    const int tier_idx = static_cast<int>(t) - 96;
+    for (int64_t i = 0; i < nb; ++i) {
+      xq::atxq::dequant_block128(tier_idx, src + i * bb, xq::ScaleMode::Blk128F16, 1.0f, 128, dst + i * 128);
+    }
+    return;
+  }
+  if (ggml_is_txq(t)) {
+    fail("dequant_row: TXQ type {} is [16x16] tiled; use dequant_txq_row()", info->name);
   }
   void (*fn)(const uint8_t*, float*) = nullptr;
   switch (static_cast<GgmlType>(t)) {
@@ -555,6 +585,31 @@ void dequant_row(uint32_t t, const uint8_t* src, float* dst, int64_t n) {
     default: fail("dequant: type {} not supported", ggml_type_name(t));
   }
   for (int64_t i = 0; i < nb; ++i) fn(src + i * bb, dst + i * be);
+}
+
+void dequant_txq_row(uint32_t type, const uint8_t* mat_tiles, float row_scale, int ncols, int row_idx, float* dst) {
+  if (!ggml_is_txq(type)) fail("dequant_txq_row: type {} is not TXQ", ggml_type_name(type));
+  if (ncols <= 0 || (ncols % 128) != 0) fail("dequant_txq_row: ncols={} must be positive multiple of 128", ncols);
+  if (row_idx < 0) fail("dequant_txq_row: negative row_idx={}", row_idx);
+  const int ks = xq::txq::txq_ks_from_id(static_cast<int>(type));
+  const int n_words = 4 * ks;
+  const int strip = row_idx >> 4;
+  const int r_in = row_idx & 15;
+  const int n_kt = ncols >> 4;
+  const uint32_t* tiles_u32 = reinterpret_cast<const uint32_t*>(mat_tiles);
+  const uint32_t* strip_ptr = tiles_u32 + static_cast<size_t>(strip) * static_cast<size_t>(n_kt) * n_words;
+
+  int8_t tile_s8[256];
+  for (int kt = 0; kt < n_kt; ++kt) {
+    xq::txq::decode_txq_tile_s8(strip_ptr + static_cast<size_t>(kt) * n_words, ks, tile_s8);
+    for (int c = 0; c < 16; ++c) {
+      dst[kt * 16 + c] = static_cast<float>(tile_s8[r_in * 16 + c]) * row_scale;
+    }
+  }
+  const int nb128 = ncols >> 7;
+  for (int b = 0; b < nb128; ++b) {
+    xq::rot128_inv(dst + b * 128);
+  }
 }
 
 bool dequant_l4_supported(uint32_t t) {

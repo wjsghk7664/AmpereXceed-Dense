@@ -30,6 +30,7 @@
 #include <mutex>
 #include <type_traits>
 
+#include "arch/blackwell/bw_tma_reduce.cuh"
 #include "kern/arch_policy.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 
@@ -962,7 +963,7 @@ __device__ __forceinline__ void store_w4a4_epilogue(
 // When `SPLIT_K == true`, splits `K` across `gridDim.y` CTAs and deterministically reduces in L2-resident
 // coalesced `[tile, split, reg, tid]` scratch (`0` extra SMEM, `0` per-call memset, CUDA-Graph safe!).
 // Preconditions: `is_sp == true`, `(K & 127) == 0`, `(N & 7) == 0`, `M >= 1`.
-template <typename OutSegT, bool TWO_TERM, bool SPLIT_K = false>
+template <typename OutSegT, bool TWO_TERM, bool SPLIT_K = false, bool USE_TMA_REDUCE = false>
 __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
     const uint8_t* __restrict__ weight_sp, int N, int K,
     const uint8_t* __restrict__ a1_codes, const uint32_t* __restrict__ a1_scales,
@@ -1196,6 +1197,52 @@ __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
     __syncthreads();
   }
   vx::gpu::cp_async_wait<0>();
+
+  if constexpr (SPLIT_K && USE_TMA_REDUCE && !std::is_same_v<OutSegT, OutSeg2F16>) {
+    // Hardware TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk...add.f32`, 96-98% TMA Store BW):
+    // Reuses the 36 KiB SMEM tile in 64-row (`32 KiB`) chunks -> ZERO extra SMEM, ZERO partial workspace, ZERO combine!
+    __syncthreads();
+    float* sm_ep = reinterpret_cast<float*>(&sm);
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const float seg_sc0 = out_segs.scale[0];
+    const int n_valid_n = min(kBN, N - row_begin);
+    for (int r_chunk = 0; r_chunk < kBM; r_chunk += 64) {
+      const int chunk_m = min(64, max(0, M - (token_begin + r_chunk)));
+      if (chunk_m <= 0 || n_valid_n <= 0) break;
+      const int w_m0 = warp_m * kWM;
+      if (w_m0 >= r_chunk && w_m0 < r_chunk + 64) {
+#pragma unroll
+        for (int mm = 0; mm < kMmaM; ++mm) {
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int local_m = (w_m0 - r_chunk) + mm * 16 + g + h * 8;
+            if (local_m >= chunk_m) continue;
+            const int gt = token_begin + r_chunk + local_m;
+            const float row_sc = a_scale2[gt] * seg_sc0;
+#pragma unroll
+            for (int mn = 0; mn < kMmaN; ++mn) {
+              const int local_c = warp_n * kWN + mn * 8 + 2 * t4;
+              if (local_c + 1 < n_valid_n) {
+                sm_ep[local_m * kBN + local_c + 0] = acc[mm][mn][2 * h + 0] * row_sc;
+                sm_ep[local_m * kBN + local_c + 1] = acc[mm][mn][2 * h + 1] * row_sc;
+              } else if (local_c < n_valid_n) {
+                sm_ep[local_m * kBN + local_c + 0] = acc[mm][mn][2 * h + 0] * row_sc;
+              }
+            }
+          }
+        }
+      }
+      vx::arch::blackwell::bw_tma_reduce_add_rows_f32(
+          out_segs.y[0] + static_cast<int64_t>(token_begin + r_chunk) * out_segs.ldy[0] + row_begin,
+          out_segs.ldy[0],
+          sm_ep,
+          kBN,
+          chunk_m,
+          n_valid_n);
+    }
+    return;
+  }
 
   if constexpr (SPLIT_K) {
     constexpr int kRegsPerThread = kMmaM * kMmaN * 4;
@@ -1998,7 +2045,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
     const __half* d_x_f16, const float* d_x_f32, int ldx_f32, int M,
     const OutSegT& out_segs, bool accumulate,
     void* d_scratch, size_t scratch_bytes,
-    bool two_term, bool pre_quantized = false) {
+    bool two_term, bool pre_quantized = false, bool det_mode = false) {
   if (!vx::gpu::compiled_binary_has_sm120a_fp4(stream)) return false;
   if (!d_weight_sp || !d_scratch || N <= 0 || K <= 0 || M <= 0) return false;
   if ((K & 127) != 0 || (N & 7) != 0) return false;
@@ -2073,6 +2120,28 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
       const HwAdaptiveW4A4Caps hw = query_hw_adaptive_w4a4_caps();
       const int target_ctas = std::max(1, hw.sms * 2);
       if (bxd_w4a4_splitk_enabled() && base_ctas > 0 && base_ctas < target_ctas && nkt >= 4) {
+        if constexpr (!std::is_same_v<OutSegT, OutSeg2F16>) {
+          const int S_tma = select_wave_exact_splitk(base_ctas, target_ctas, 8, nkt, true);
+          const int dev_cc = vx::gpu::query_device_exec_info(cur_dev).cc;
+          const auto tma_plan = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+              dev_cc, vx::arch::blackwell::compiled_binary_has_tma_reduce_add(), det_mode, S_tma,
+              out_segs.nseg, 4, reinterpret_cast<uintptr_t>(out_segs.y[0]), M, N, out_segs.ldy[0],
+              accumulate, /*linear_epilogue=*/true, vx::arch::blackwell::bw_tma_reduce_env_enabled());
+          if (tma_plan.use_tma_reduce) {
+            if (!tma_plan.need_zero_dst ||
+                cudaMemsetAsync(out_segs.y[0], 0,
+                                static_cast<size_t>(M) * static_cast<size_t>(out_segs.ldy[0]) * sizeof(float),
+                                stream) == cudaSuccess) {
+              const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S_tma));
+              k_nvfp4_w4a4_gemm_sm120<OutSegT, true, true, true><<<grid, 256, 0, stream>>>(
+                  d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
+                  bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate,
+                  S_tma, nullptr, nullptr);
+              return;
+            }
+            (void)cudaGetLastError();
+          }
+        }
         const W4A4SplitKScratch sc = get_w4a4_splitk_scratch(cur_dev, stream);
         // 2-Term tiles are 64x128 = half the floats of 128x128, so scratch holds `sc.max_tile_splits * 2` tiles!
         const int max_sk_slots = sc.max_tile_splits * 2;
@@ -2080,7 +2149,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           const int S = select_wave_exact_splitk(base_ctas, target_ctas, max_sk_slots / base_ctas, nkt, true);
           if (S >= 2) {
             const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S));
-            k_nvfp4_w4a4_gemm_sm120<OutSegT, true, true><<<grid, 256, 0, stream>>>(
+            k_nvfp4_w4a4_gemm_sm120<OutSegT, true, true, false><<<grid, 256, 0, stream>>>(
                 d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
                 bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate,
                 S, sc.d_partial, sc.d_cnt);
@@ -2178,12 +2247,34 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
       const HwAdaptiveW4A4Caps hw = query_hw_adaptive_w4a4_caps();
       const int target_ctas = std::max(1, hw.sms * 2);
       if (bxd_w4a4_splitk_enabled() && base_ctas > 0 && base_ctas < target_ctas && nkt >= 4) {
+        if constexpr (!std::is_same_v<OutSegT, OutSeg2F16>) {
+          const int S_tma = select_wave_exact_splitk(base_ctas, target_ctas, 8, nkt, false);
+          const int dev_cc = vx::gpu::query_device_exec_info(cur_dev).cc;
+          const auto tma_plan = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+              dev_cc, vx::arch::blackwell::compiled_binary_has_tma_reduce_add(), det_mode, S_tma,
+              out_segs.nseg, 4, reinterpret_cast<uintptr_t>(out_segs.y[0]), M, N, out_segs.ldy[0],
+              accumulate, /*linear_epilogue=*/true, vx::arch::blackwell::bw_tma_reduce_env_enabled());
+          if (tma_plan.use_tma_reduce) {
+            if (!tma_plan.need_zero_dst ||
+                cudaMemsetAsync(out_segs.y[0], 0,
+                                static_cast<size_t>(M) * static_cast<size_t>(out_segs.ldy[0]) * sizeof(float),
+                                stream) == cudaSuccess) {
+              const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S_tma));
+              k_nvfp4_w4a4_gemm_sm120<OutSegT, false, true, true><<<grid, 256, 0, stream>>>(
+                  d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
+                  bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate,
+                  S_tma, nullptr, nullptr);
+              return;
+            }
+            (void)cudaGetLastError();
+          }
+        }
         const W4A4SplitKScratch sc = get_w4a4_splitk_scratch(cur_dev, stream);
         if (sc.d_partial && sc.d_cnt && base_ctas <= sc.max_tiles && sc.max_tile_splits >= base_ctas * 2) {
           const int S = select_wave_exact_splitk(base_ctas, target_ctas, sc.max_tile_splits / base_ctas, nkt, false);
           if (S >= 2) {
             const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S));
-            k_nvfp4_w4a4_gemm_sm120<OutSegT, false, true><<<grid, 256, 0, stream>>>(
+            k_nvfp4_w4a4_gemm_sm120<OutSegT, false, true, false><<<grid, 256, 0, stream>>>(
                 d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
                 bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate,
                 S, sc.d_partial, sc.d_cnt);

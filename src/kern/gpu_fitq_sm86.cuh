@@ -37,13 +37,23 @@
 #if defined(CX_ARCH_PACK_TURING)
 #include "arch/turing/turingq_imma4_sm75.cuh"
 #endif
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 #include "kern/gpu_ggml_dequant_sm86.cuh"
+#include "kern/gpu_ggml_q4k_mmq_sm70.cuh"
+#include "kern/gpu_ggml_q4k_tc_sm70.cuh"
 #include "kern/gpu_mxfp8_gemm_sm120.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_nvfp4_w4a4_sm120.cuh"
 #include "kern/gpu_vtq_sm120.cuh"
 #include "kern/vtq_splitk_policy.h"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "kern/gpu_xq_v22.cuh"
+#include "arch/ada/ada_xq_fp8_sm89.cuh"
+#include "arch/blackwell/bxq_xq_mxfp8_sm120.cuh"
+#include "arch/hopper/hxq_wgmma_sm90.cuh"
+#include "arch/blackwell/bxq_tcgen05_sm100.cuh"
 #include "quant/fitq.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
@@ -57,14 +67,16 @@ struct OutSeg4 {
   int end_row[4] = {0, 0, 0, 0};
   int ldy[4] = {0, 0, 0, 0};
   float scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  const float* row_scales = nullptr;  // Optional per-row FP32 scales (TXQ v1 RowF32)
   int nseg = 1;
 
-  static OutSeg4 single(float* d_y, int N, int ldy_val, float s_val = 1.0f) {
+  static OutSeg4 single(float* d_y, int N, int ldy_val, float s_val = 1.0f, const float* rs = nullptr) {
     OutSeg4 s;
     s.y[0] = d_y;
     s.end_row[0] = N;
     s.ldy[0] = ldy_val;
     s.scale[0] = s_val;
+    s.row_scales = rs;
     s.nseg = 1;
     return s;
   }
@@ -8385,10 +8397,30 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
     if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
             stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
-            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4)) {
+            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4, exact_fp32)) {
       return;
     }
   }
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!force_wmma_fp16 && current_device_cc() == 90 && (!is_sp || M >= 65)) {
+    vx::arch::hopper::HopperOutSeg4 hseg{};
+    hseg.nseg = out_segs.nseg;
+    for (int s = 0; s < 4; ++s) {
+      hseg.y[s] = out_segs.y[s];
+      hseg.end_row[s] = out_segs.end_row[s];
+      hseg.ldy[s] = out_segs.ldy[s];
+      hseg.scale[s] = out_segs.scale[s];
+    }
+    if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (vx::arch::hopper::hopper_launch_nvfp4_w4a8_linear(
+            d_w, static_cast<size_t>(K >> 6) * 36u, N, K, d_x, ldx, d_x_f16, M,
+            hseg, accumulate, is_sp, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+      return;
+    }
+  }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
   if (!force_wmma_fp16 && !device_supports_sm120a_fp4(stream) && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
     const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
@@ -8462,10 +8494,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
     const int target_ctas_tc = (cc_maj >= 8)
-                                   ? ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
-                                                   : ((K >= 16384) ? (8 * sms) : (6 * sms)))
+                                   ? ((current_device_cc() == 90)
+                                          ? ((K >= 16384) ? (6 * sms) : (5 * sms))
+                                          : ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
+                                                          : ((K >= 16384) ? (8 * sms) : (6 * sms))))
                                    : (2 * sms);
-    const int max_s_tc = (sms >= 100) ? 8 : 16;
+    const int max_s_tc = (current_device_cc() == 90) ? 16 : ((sms >= 100) ? 8 : 16);
     if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch(stream);
       if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_64 <= sc.max_tiles) {
@@ -8527,10 +8561,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         }
 #endif
         int S1 = 1;
-        const int target_ctas_m1 = (sms >= 100)
-                                       ? ((K >= 16384) ? (4 * sms) : (3 * sms))
-                                       : ((K >= 16384) ? (6 * sms) : (4 * sms));
-        const int max_s_m1 = (sms >= 100) ? 8 : 8;
+        const int target_ctas_m1 = (current_device_cc() == 90)
+                                       ? ((K >= 16384) ? (6 * sms) : (5 * sms))
+                                       : ((sms >= 100)
+                                              ? ((K >= 16384) ? (4 * sms) : (3 * sms))
+                                              : ((K >= 16384) ? (6 * sms) : (4 * sms)));
+        const int max_s_m1 = (current_device_cc() == 90) ? 12 : 8;
         if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
           const auto sc = get_volta_splitk_scratch(stream);
           if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_32 <= sc.max_tiles) {
@@ -8661,6 +8697,26 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
       return;
     }
   }
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && current_device_cc() == 90) {
+    vx::arch::hopper::HopperOutSeg4 hseg{};
+    hseg.nseg = out_segs.nseg;
+    for (int s = 0; s < 4; ++s) {
+      hseg.y[s] = out_segs.y[s];
+      hseg.end_row[s] = out_segs.end_row[s];
+      hseg.ldy[s] = out_segs.ldy[s];
+      hseg.scale[s] = out_segs.scale[s];
+    }
+    if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (vx::arch::hopper::hopper_launch_mxfp4_w4a8_linear(
+            d_w, rb, N, K, d_x, ldx, d_x_f16, M,
+            hseg, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+      return;
+    }
+  }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
   if (is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && M >= 16 && (K & 127) == 0 &&
       !device_supports_sm120a_fp4(stream) && d_w_unpack_scratch != nullptr) {
@@ -8729,6 +8785,507 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
   }
 }
 
+static_assert(ggml_gpu::q4k_tc::kMaxTiles <= VoltaSplitKScratch::kMaxTiles);
+
+// Q4_K on Volta tensor cores: the time hardly grows with M, unlike the FP32 kernels. The rows of x are rounded to
+// scaled fp16. Returns false if the product must be computed another way. 1 and 2 rows are faster in FP32.
+inline constexpr int kQ4kTcMinRows = 3;
+inline constexpr int kQ4kTcMaxRows = 32;
+inline bool try_launch_q4k_tc_sm70(cudaStream_t stream, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
+                                   const float* d_x, int ldx, int M, const OutSeg4& out_segs, bool accumulate) {
+  if (type != static_cast<uint32_t>(vx::GgmlType::Q4_K) || M < kQ4kTcMinRows || M > kQ4kTcMaxRows ||
+      current_device_cc() != 70 ||
+      !ggml_gpu::q4k_tc::supported(d_w, rb, N, K, d_x, ldx, M)) {
+    return false;
+  }
+  const auto sc = get_volta_splitk_scratch(stream);
+  if (sc.d_ws == nullptr || sc.d_cnt == nullptr || sc.ws_elems < ggml_gpu::q4k_tc::ws_floats(K)) return false;
+  return ggml_gpu::q4k_tc::launch(stream, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate, sc.d_ws, sc.d_cnt);
+}
+
+// Q4_K on Volta for short prompts: unpacking the whole matrix for one cuBLAS product costs the same for any M, so this
+// kernel unpacks it in registers instead, once per 64 rows. Weights and rows of x are rounded to fp16 as in the cuBLAS
+// path. Returns false if the product must be computed another way. The cuBLAS path is faster above the maximum.
+inline constexpr int kQ4kMmqMinRows = kQ4kTcMaxRows + 1;
+inline constexpr int kQ4kMmqMaxRows = 192;
+inline bool try_launch_q4k_mmq_sm70(cudaStream_t stream, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
+                                    const float* d_x, int ldx, int M, const OutSeg4& out_segs, bool accumulate,
+                                    void* d_scratch, size_t scratch_bytes) {
+  if (type != static_cast<uint32_t>(vx::GgmlType::Q4_K) || M < kQ4kMmqMinRows || M > kQ4kMmqMaxRows ||
+      current_device_cc() != 70) {
+    return false;
+  }
+  return ggml_gpu::q4k_mmq::launch(stream, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate, d_scratch, scratch_bytes);
+}
+
+inline OutSeg4 offset_out_segs_rows(const OutSeg4& s, int m0) {
+  OutSeg4 r = s;
+  if (m0 > 0) {
+    for (int i = 0; i < r.nseg; ++i) {
+      if (r.y[i]) r.y[i] += static_cast<size_t>(m0) * static_cast<size_t>(r.ldy[i]);
+    }
+  }
+  return r;
+}
+
+// Shared 2-stream double-buffered strip-unpack + cuBLAS FP16 prefill runner (hides 100% of unpack behind Tensor Core GEMM!)
+template <typename UnpackFn>
+inline bool run_xq_strip_cublas_prefill(
+    cudaStream_t stream, int K, const __half* d_x_rot_f16, int M,
+    const OutSeg4& out_segs, bool accumulate, void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
+    int row_align, UnpackFn&& launch_unpack) {
+  if (!d_x_rot_f16 || !d_w_unpack_scratch ||
+      unpack_scratch_bytes < static_cast<size_t>(K) * sizeof(__half) * 128 ||
+      !dynamic_cublas().available()) {
+    return false;
+  }
+  const int align_mask = row_align - 1;
+  for (int s = 0; s < out_segs.nseg; ++s) {
+    const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+    const int seg_rows = out_segs.end_row[s] - seg_start;
+    if (out_segs.y[s] && seg_rows > 0 &&
+        ((seg_start & align_mask) != 0 || (seg_rows & align_mask) != 0 || (out_segs.ldy[s] & 7) != 0)) {
+      return false;
+    }
+  }
+  const int max_rows = static_cast<int>(unpack_scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  const int half_rows = static_cast<int>((unpack_scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  if (max_rows < 128) return false;
+  __half* d_w_f16 = static_cast<__half*>(d_w_unpack_scratch);
+  const float beta = accumulate ? 1.0f : 0.0f;
+
+  struct StripJob { int seg_start; int r0; int n_strip; float* seg_y; int seg_ldy; float alpha; };
+  StripJob jobs[64];
+  int n_jobs = 0;
+  bool can_overlap = (half_rows >= 1024);
+  if (can_overlap) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+      can_overlap = false;
+    }
+  }
+  if (can_overlap) {
+    for (int s = 0; s < out_segs.nseg && n_jobs < 64; ++s) {
+      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+      const int seg_rows = out_segs.end_row[s] - seg_start;
+      if (!out_segs.y[s] || seg_rows <= 0) continue;
+      for (int r0 = 0; r0 < seg_rows && n_jobs < 64; r0 += half_rows) {
+        jobs[n_jobs++] = StripJob{seg_start, r0, std::min(half_rows, seg_rows - r0),
+                                  out_segs.y[s], out_segs.ldy[s], out_segs.scale[s]};
+      }
+    }
+  }
+  VoltaPrefillOverlapPool* ov = (can_overlap && n_jobs >= 2 && n_jobs < 64) ? get_volta_prefill_overlap() : nullptr;
+  drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+
+  if (ov) {
+    __half* buf[2] = {d_w_f16, d_w_f16 + static_cast<size_t>(half_rows) * K};
+    (void)cudaEventRecord(ov->ev_start, stream);
+    (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_start, 0);
+    for (int i = 0; i < n_jobs; ++i) {
+      const auto& jb = jobs[i];
+      const int pp = i & 1;
+      if (i >= 2) (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_gm[pp], 0);
+      launch_unpack(ov->unpack_stream, jb.seg_start + jb.r0, jb.n_strip, buf[pp]);
+      (void)cudaEventRecord(ov->ev_up[pp], ov->unpack_stream);
+      (void)cudaStreamWaitEvent(stream, ov->ev_up[pp], 0);
+      if (!dynamic_cublas().gemm_f16_tn_f32(stream, jb.n_strip, M, K, jb.alpha,
+                                            buf[pp], K, d_x_rot_f16, K, beta, jb.seg_y + jb.r0, jb.seg_ldy)) {
+        return false;
+      }
+      (void)cudaEventRecord(ov->ev_gm[pp], stream);
+    }
+    return true;
+  }
+
+  for (int s = 0; s < out_segs.nseg; ++s) {
+    const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+    const int seg_rows = out_segs.end_row[s] - seg_start;
+    if (!out_segs.y[s] || seg_rows <= 0) continue;
+    for (int r0 = 0; r0 < seg_rows; r0 += max_rows) {
+      const int n_strip = std::min(max_rows, seg_rows - r0);
+      launch_unpack(stream, seg_start + r0, n_strip, d_w_f16);
+      if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s],
+                                            d_w_f16, K, d_x_rot_f16, K, beta, out_segs.y[s] + r0, out_segs.ldy[s])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+template <int TIER_IDX>
+inline void dispatch_vxq2_linear_typed(
+    cudaStream_t stream, const uint8_t* d_w, int N, int K,
+    const FitqAct128* d_xq, const float* d_x_rot, const __half* d_x_rot_f16, int M,
+    const OutSeg4& out_segs, bool accumulate, bool exact_fp32, bool allow_tc,
+    bool force_wmma_fp16, void* d_w_unpack_scratch, size_t unpack_scratch_bytes, bool is_qp) {
+  const int nb = K >> 7;
+  if (exact_fp32 || !is_qp) {
+    const int n_jobs = is_qp ? ((N >> 3) + (N & 7)) : N;
+    const int grid = (n_jobs + 3) / 4;
+    xq_gpu::k_vxq2_exact_fp32_gemv<TIER_IDX, OutSeg4><<<grid, 128, 0, stream>>>(
+        d_w, N, K, d_x_rot, M, out_segs, accumulate, is_qp);
+    return;
+  }
+  const int cc = current_device_cc();
+  const int cc_maj = cc / 10;
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a tcgen05 prefill is disabled pending B200/B300 TMEM epilogue verification
+  //     (routes through the verified IMMA/cuBLAS fallback below).
+  // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill (822-1,060 TFLOPS FP32-accum; bypasses GeForce 0.50x plain-FP8 fuse!)
+  if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            bxq_sm120::k_unpack_vxq2_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 2) Hopper sm_90a WGMMA FP8 Prefill (1,548-1,844 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_vxq2_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 3) Ada sm_89 Adaptive Full-Rate Block-128 FP8 Prefill (649 TFLOPS GeForce f16-acc / 733 TFLOPS L40S f32-acc)
+  if (allow_tc && !force_wmma_fp16 && cc == 89 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::ada::launch_xq_ada_fp8_prefill_sm89<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_vxq2_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // Volta sm_70 / FP16 Prefill: 2-stream overlapped uint4 strip-unpack + cuBLAS gemm_f16_tn_f32!
+  if (allow_tc && M >= 32 && (N & 7) == 0 &&
+      run_xq_strip_cublas_prefill(
+          stream, K, d_x_rot_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, 8,
+          [&](cudaStream_t st, int r_start, int n_strip, __half* dst_f16) {
+            const int up_grid = std::min(320, ((n_strip >> 3) * nb + 7) / 8);
+            xq_gpu::k_unpack_vxq2_strip_f16<TIER_IDX><<<up_grid, 256, 0, st>>>(d_w, N, r_start, n_strip, K, dst_f16);
+          })) {
+    return;
+  }
+  // Volta sm_70 M=1 Native 0x6000 HFMA2 + 128B-Aligned Separate-Scale Cooperative Split-K
+  if (allow_tc && (force_wmma_fp16 || cc_maj == 7) && d_x_rot_f16 != nullptr && M == 1 && (N & 7) == 0) {
+    const int grid = N >> 3;
+    if (N <= 8192 && nb >= 8) {
+      xq_gpu::k_vxq2_f16dot_m1_sm70<TIER_IDX, 4, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, d_x_rot_f16, out_segs, accumulate);
+    } else if (nb >= 4) {
+      xq_gpu::k_vxq2_f16dot_m1_sm70<TIER_IDX, 2, OutSeg4><<<grid, 64, 0, stream>>>(d_w, N, nb, d_x_rot_f16, out_segs, accumulate);
+    } else {
+      xq_gpu::k_vxq2_f16dot_m1_sm70<TIER_IDX, 1, OutSeg4><<<grid, 32, 0, stream>>>(d_w, N, nb, d_x_rot_f16, out_segs, accumulate);
+    }
+    return;
+  }
+  // Volta sm_70 Batched Direct-0x6000 HMMA with Cooperative 4-Block SMEM-X (0 B Stack for ALL M=2..32!)
+  if (allow_tc && (force_wmma_fp16 || cc_maj == 7) && d_x_rot_f16 != nullptr && M >= 2 && M <= 32 && (N & 7) == 0) {
+    const int dev = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce vxq_hmma_attr;
+    if (vxq_hmma_attr.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 1, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 1, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 2, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 2, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      vxq_hmma_attr.mark_done(dev);
+    }
+    const bool sk2 = (N <= 8192 && nb >= 4);
+    const int grid = sk2 ? (((N >> 3) + 1) / 2) : (((N >> 3) + 3) / 4);
+    for (int m0 = 0; m0 < M; m0 += 16) {
+      const int mn = std::min(16, M - m0);
+      const __half* x_sub = d_x_rot_f16 + static_cast<size_t>(m0) * K;
+      const OutSeg4 sub_segs = offset_out_segs_rows(out_segs, m0);
+      if (mn <= 8) {
+        if (sk2) xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 1, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, x_sub, mn, sub_segs, accumulate);
+        else     xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 1, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, x_sub, mn, sub_segs, accumulate);
+      } else {
+        if (sk2) xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 2, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, x_sub, mn, sub_segs, accumulate);
+        else     xq_gpu::k_vxq2_hmma_sm70<TIER_IDX, 2, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, x_sub, mn, sub_segs, accumulate);
+      }
+    }
+    return;
+  }
+  // Low-latency 0-xsum dp4a GEMV (M=1 zero-overhead scalar path + M=2..4 unrolled 0-spill path)
+  if (d_xq != nullptr && (N & 7) == 0) {
+    const int grid = ((N >> 3) + 1) / 2;
+    if (M == 1) {
+      xq_gpu::k_vxq2_dp4a_gemv<TIER_IDX, 1, FitqAct128, OutSeg4><<<grid, 64, 0, stream>>>(
+          d_w, N, nb, d_xq, 1, out_segs, accumulate);
+    } else {
+      for (int m0 = 0; m0 < M; m0 += 4) {
+        const int mn = std::min(4, M - m0);
+        xq_gpu::k_vxq2_dp4a_gemv<TIER_IDX, 4, FitqAct128, OutSeg4><<<grid, 64, 0, stream>>>(
+            d_w, N, nb, d_xq + static_cast<size_t>(m0) * nb, mn, offset_out_segs_rows(out_segs, m0), accumulate);
+      }
+    }
+    return;
+  }
+  const int n_jobs = (N >> 3) + (N & 7);
+  xq_gpu::k_vxq2_exact_fp32_gemv<TIER_IDX, OutSeg4><<<(n_jobs + 3) / 4, 128, 0, stream>>>(
+      d_w, N, K, d_x_rot, M, out_segs, accumulate, is_qp);
+}
+
+template <int TIER_IDX>
+inline void dispatch_atxq_linear_typed(
+    cudaStream_t stream, const uint8_t* d_w, int N, int K,
+    const FitqAct128* d_xq, const float* d_x_rot, const __half* d_x_rot_f16, int M,
+    const OutSeg4& out_segs, bool accumulate, bool exact_fp32, bool allow_tc,
+    bool force_wmma_fp16, void* d_w_unpack_scratch, size_t unpack_scratch_bytes, bool is_aligned) {
+  const int nb = K >> 7;
+  if (exact_fp32 || !is_aligned) {
+    const int n_jobs = is_aligned ? ((N >> 3) + (N & 7)) : N;
+    const int grid = (n_jobs + 3) / 4;
+    xq_gpu::k_atxq_exact_fp32_gemv<TIER_IDX, OutSeg4><<<grid, 128, 0, stream>>>(
+        d_w, N, K, d_x_rot, M, out_segs, accumulate, is_aligned);
+    return;
+  }
+  const int cc = current_device_cc();
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a tcgen05 prefill is disabled pending B200/B300 TMEM epilogue verification
+  //     (routes through the verified IMMA/cuBLAS fallback below).
+  // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill (822-1,060 TFLOPS FP32-accum!)
+  if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            bxq_sm120::k_unpack_atxq_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 2) Hopper sm_90a WGMMA FP8 Prefill (1,548-1,844 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_atxq_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 3) Ada sm_89 Adaptive Full-Rate Block-128 FP8 Prefill (649-733 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && cc == 89 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::ada::launch_xq_ada_fp8_prefill_sm89<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_atxq_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell Direct INT8 IMMA (`m8n8k16` on sm_75, `m16n8k32` on sm_80+; 0 B weight SMEM, 0 xsum!)
+  if (allow_tc && cc >= 75 && vx::gpu::compiled_binary_has_sm75_imma(stream) && !force_wmma_fp16 &&
+      d_xq != nullptr && M >= 2 && (N & 15) == 0) {
+    const int dev = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce atxq_imma_attr;
+    if (atxq_imma_attr.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(xq_gpu::k_atxq_imma_gemm<TIER_IDX, 1, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_atxq_imma_gemm<TIER_IDX, 1, 2, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_atxq_imma_gemm<TIER_IDX, 2, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_atxq_imma_gemm<TIER_IDX, 2, 2, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_atxq_imma_gemm<TIER_IDX, 4, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_atxq_imma_gemm<TIER_IDX, 8, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      atxq_imma_attr.mark_done(dev);
+    }
+    const bool sk2 = (N <= 8192 && nb >= 4);
+    if (M <= 8) {
+      const dim3 grid(sk2 ? (((N >> 4) + 1) / 2) : (((N >> 4) + 3) / 4), 1);
+      if (sk2) xq_gpu::k_atxq_imma_gemm<TIER_IDX, 1, 2, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, d_xq, M, out_segs, accumulate);
+      else     xq_gpu::k_atxq_imma_gemm<TIER_IDX, 1, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, d_xq, M, out_segs, accumulate);
+    } else if (M <= 16) {
+      const dim3 grid(sk2 ? (((N >> 4) + 1) / 2) : (((N >> 4) + 3) / 4), 1);
+      if (sk2) xq_gpu::k_atxq_imma_gemm<TIER_IDX, 2, 2, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, d_xq, M, out_segs, accumulate);
+      else     xq_gpu::k_atxq_imma_gemm<TIER_IDX, 2, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w, N, nb, d_xq, M, out_segs, accumulate);
+    } else if (M <= 32) {
+      const dim3 grid(((N >> 4) + 3) / 4, 1);
+      xq_gpu::k_atxq_imma_gemm<TIER_IDX, 4, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w, N, nb, d_xq, M, out_segs, accumulate);
+    } else {
+      const dim3 grid(((N >> 4) + 3) / 4, (M + 63) / 64);
+      xq_gpu::k_atxq_imma_gemm<TIER_IDX, 8, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w, N, nb, d_xq, M, out_segs, accumulate);
+    }
+    return;
+  }
+  // Volta sm_70 Prefill (M >= 48): 2-stream overlapped uint2 strip-unpack + cuBLAS gemm_f16_tn_f32!
+  if (allow_tc && M >= 48 && (N & 7) == 0 &&
+      run_xq_strip_cublas_prefill(
+          stream, K, d_x_rot_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, 8,
+          [&](cudaStream_t st, int r_start, int n_strip, __half* dst_f16) {
+            const int up_grid = std::min(320, ((n_strip >> 3) * nb + 7) / 8);
+            xq_gpu::k_unpack_atxq_strip_f16<TIER_IDX><<<up_grid, 256, 0, st>>>(d_w, N, r_start, n_strip, K, dst_f16);
+          })) {
+    return;
+  }
+  // Low-latency 128B-aligned Separate-Scale dp4a (M=1 Cooperative Split-K, M=2..47 Single-Weight-Read Batched SMEM-X!)
+  if (d_xq != nullptr && (N & 7) == 0) {
+    if (M == 1) {
+      const int grid = N >> 3;
+      if (N <= 8192 && nb >= 8) {
+        xq_gpu::k_atxq_dp4a_m1_splitk<TIER_IDX, 4, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+            d_w, N, nb, d_xq, out_segs, accumulate);
+      } else if (nb >= 4) {
+        xq_gpu::k_atxq_dp4a_m1_splitk<TIER_IDX, 2, FitqAct128, OutSeg4><<<grid, 64, 0, stream>>>(
+            d_w, N, nb, d_xq, out_segs, accumulate);
+      } else {
+        xq_gpu::k_atxq_dp4a_gemv<TIER_IDX, 1, FitqAct128, OutSeg4><<<((N >> 3) + 1) / 2, 64, 0, stream>>>(
+            d_w, N, nb, d_xq, 1, out_segs, accumulate);
+      }
+    } else if (M <= 8) {
+      const dim3 grid(((N >> 3) + 3) / 4, 1);
+      xq_gpu::k_atxq_dp4a_batch_sm70<TIER_IDX, 8, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w, N, nb, d_xq, M, out_segs, accumulate);
+    } else {
+      const dim3 grid(((N >> 3) + 3) / 4, (M + 15) / 16);
+      xq_gpu::k_atxq_dp4a_batch_sm70<TIER_IDX, 16, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w, N, nb, d_xq, M, out_segs, accumulate);
+    }
+    return;
+  }
+  const int n_jobs = (N >> 3) + (N & 7);
+  xq_gpu::k_atxq_exact_fp32_gemv<TIER_IDX, OutSeg4><<<(n_jobs + 3) / 4, 128, 0, stream>>>(
+      d_w, N, K, d_x_rot, M, out_segs, accumulate, is_aligned);
+}
+
+template <int KS>
+inline void dispatch_txq_linear_typed(
+    cudaStream_t stream, const uint8_t* d_w, int N, int K,
+    const FitqAct128* d_xq, const float* d_x_rot, const __half* d_x_rot_f16, int M,
+    const OutSeg4& out_segs, bool accumulate, bool exact_fp32, bool allow_tc,
+    bool force_wmma_fp16, void* d_w_unpack_scratch, size_t unpack_scratch_bytes) {
+  const int nb = K >> 7;
+  const uint32_t* d_w32 = reinterpret_cast<const uint32_t*>(d_w);
+  if (exact_fp32) {
+    xq_gpu::k_txq_exact_fp32_gemv<KS, OutSeg4><<<(N + 15) / 16, 128, 0, stream>>>(
+        d_w32, N, K, d_x_rot, M, out_segs, accumulate);
+    return;
+  }
+  const int cc = current_device_cc();
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a tcgen05 prefill is disabled pending B200/B300 TMEM epilogue verification
+  //     (routes through the verified IMMA/cuBLAS fallback below).
+  // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * (K >> 5) + 7) / 8);
+            bxq_sm120::k_unpack_txq_strip_mxfp8_sm120<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 2) Hopper sm_90a WGMMA FP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_txq_strip_ada_fp8_sm89<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 3) Ada sm_89 Adaptive Full-Rate Block-128 FP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && cc == 89 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::ada::launch_xq_ada_fp8_prefill_sm89<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_txq_strip_ada_fp8_sm89<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell Direct INT8 IMMA (`m8n8k16` on sm_75, `m16n8k32` on sm_80+; Zero-SHFL LDG.128!)
+  if (allow_tc && cc >= 75 && vx::gpu::compiled_binary_has_sm75_imma(stream) && !force_wmma_fp16 &&
+      d_xq != nullptr && M >= 2 && (N & 15) == 0) {
+    const int dev = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce txq_imma_attr;
+    if (txq_imma_attr.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_imma_gemm<KS, 1, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_imma_gemm<KS, 1, 2, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_imma_gemm<KS, 2, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_imma_gemm<KS, 2, 2, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_imma_gemm<KS, 4, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_imma_gemm<KS, 8, 1, FitqAct128, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      txq_imma_attr.mark_done(dev);
+    }
+    const bool sk2 = (N <= 8192 && nb >= 4);
+    if (M <= 8) {
+      const dim3 grid(sk2 ? (((N >> 4) + 1) / 2) : (((N >> 4) + 3) / 4), 1);
+      if (sk2) xq_gpu::k_txq_imma_gemm<KS, 1, 2, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, d_xq, M, out_segs, accumulate);
+      else     xq_gpu::k_txq_imma_gemm<KS, 1, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, d_xq, M, out_segs, accumulate);
+    } else if (M <= 16) {
+      const dim3 grid(sk2 ? (((N >> 4) + 1) / 2) : (((N >> 4) + 3) / 4), 1);
+      if (sk2) xq_gpu::k_txq_imma_gemm<KS, 2, 2, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, d_xq, M, out_segs, accumulate);
+      else     xq_gpu::k_txq_imma_gemm<KS, 2, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, d_xq, M, out_segs, accumulate);
+    } else if (M <= 32) {
+      const dim3 grid(((N >> 4) + 3) / 4, 1);
+      xq_gpu::k_txq_imma_gemm<KS, 4, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w32, N, nb, d_xq, M, out_segs, accumulate);
+    } else {
+      const dim3 grid(((N >> 4) + 3) / 4, (M + 63) / 64);
+      xq_gpu::k_txq_imma_gemm<KS, 8, 1, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w32, N, nb, d_xq, M, out_segs, accumulate);
+    }
+    return;
+  }
+  // Volta sm_70 Prefill (M >= 48): 2-stream overlapped uint2 strip-unpack + cuBLAS gemm_f16_tn_f32!
+  if (allow_tc && M >= 48 && (N & 15) == 0 &&
+      run_xq_strip_cublas_prefill(
+          stream, K, d_x_rot_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, 16,
+          [&](cudaStream_t st, int r_start, int n_strip, __half* dst_f16) {
+            const int up_grid = std::min(320, ((n_strip >> 4) * (K >> 5) + 7) / 8);
+            xq_gpu::k_unpack_txq_strip_f16<KS><<<up_grid, 256, 0, st>>>(d_w32, out_segs.row_scales, r_start, n_strip, K, dst_f16);
+          })) {
+    return;
+  }
+  // Low-latency Coalesced LDG.128 Zero-SHFL SMEM-W dp4a (M=1 Split-K u8 + sum_a, M=2..47 Single-Weight-Read Batched SMEM-X!)
+  if (d_xq != nullptr && (N & 15) == 0) {
+    if (M == 1) {
+      const int grid = N >> 4;
+      if (accumulate && N <= 4096 && nb >= 24) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 8, FitqAct128, OutSeg4, 3><<<dim3(grid, 3), 256, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, true);
+      } else if (nb >= 16) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 8, FitqAct128, OutSeg4, 1><<<grid, 256, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, accumulate);
+      } else if (nb >= 8) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 4, FitqAct128, OutSeg4, 1><<<grid, 128, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, accumulate);
+      } else if (nb >= 4) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 2, FitqAct128, OutSeg4, 1><<<grid, 64, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, accumulate);
+      } else {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 1, FitqAct128, OutSeg4, 1><<<grid, 32, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, accumulate);
+      }
+    } else if (M <= 8) {
+      const dim3 grid(((N >> 4) + 3) / 4, 1);
+      xq_gpu::k_txq_dp4a_batch_sm70<KS, 8, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w32, N, nb, d_xq, M, out_segs, accumulate);
+    } else {
+      const dim3 grid(((N >> 4) + 3) / 4, (M + 15) / 16);
+      xq_gpu::k_txq_dp4a_batch_sm70<KS, 16, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w32, N, nb, d_xq, M, out_segs, accumulate);
+    }
+    return;
+  }
+  xq_gpu::k_txq_exact_fp32_gemv<KS, OutSeg4><<<(N + 15) / 16, 128, 0, stream>>>(
+      d_w32, N, K, d_x_rot, M, out_segs, accumulate);
+}
+
 inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           const uint8_t* d_w, size_t rb, int N, int K,
                                           const float* d_x, int ldx,
@@ -8739,7 +9296,8 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                           bool fitq_sp = false, bool prefer_two_term = false,
                                           bool pre_quant_nvfp4 = false, bool allow_adapair = true,
-                                          bool allow_imma4 = false, bool pre_quant_ada_fp8 = false) {
+                                          bool allow_imma4 = false, bool pre_quant_ada_fp8 = false,
+                                          bool allow_volta_q4k = false, bool allow_volta_mmq = false) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4) &&
       (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4 || pre_quant_ada_fp8)) {
@@ -8814,9 +9372,62 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
         break;
     }
   }
+  if (vx::ggml_is_vxq2(type)) {
+    switch (static_cast<int>(type) - 80) {
+      case  0: dispatch_vxq2_linear_typed< 0>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  1: dispatch_vxq2_linear_typed< 1>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  2: dispatch_vxq2_linear_typed< 2>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  3: dispatch_vxq2_linear_typed< 3>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  4: dispatch_vxq2_linear_typed< 4>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  5: dispatch_vxq2_linear_typed< 5>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  6: dispatch_vxq2_linear_typed< 6>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  7: dispatch_vxq2_linear_typed< 7>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  8: dispatch_vxq2_linear_typed< 8>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  9: dispatch_vxq2_linear_typed< 9>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case 10: dispatch_vxq2_linear_typed<10>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case 11: dispatch_vxq2_linear_typed<11>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      default: dispatch_vxq2_linear_typed<12>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+    }
+  }
+  if (vx::ggml_is_atxq(type)) {
+    switch (static_cast<int>(type) - 96) {
+      case  0: dispatch_atxq_linear_typed< 0>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  1: dispatch_atxq_linear_typed< 1>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  2: dispatch_atxq_linear_typed< 2>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  3: dispatch_atxq_linear_typed< 3>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  4: dispatch_atxq_linear_typed< 4>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  5: dispatch_atxq_linear_typed< 5>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  6: dispatch_atxq_linear_typed< 6>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  7: dispatch_atxq_linear_typed< 7>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  8: dispatch_atxq_linear_typed< 8>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case  9: dispatch_atxq_linear_typed< 9>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case 10: dispatch_atxq_linear_typed<10>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      case 11: dispatch_atxq_linear_typed<11>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+      default: dispatch_atxq_linear_typed<12>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp); return;
+    }
+  }
+  if (vx::ggml_is_txq(type)) {
+    switch (xq::txq::txq_ks_from_id(static_cast<int>(type))) {
+      case 3: dispatch_txq_linear_typed<3>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes); return;
+      case 4: dispatch_txq_linear_typed<4>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes); return;
+      case 5: dispatch_txq_linear_typed<5>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes); return;
+      case 6: dispatch_txq_linear_typed<6>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes); return;
+      case 7: dispatch_txq_linear_typed<7>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes); return;
+      default: dispatch_txq_linear_typed<8>(stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes); return;
+    }
+  }
   if (ggml_gpu::is_standard_ggml_gpu_type(type)) {
     if (!exact_fp32 && allow_tc && M >= 16 && d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0) {
       drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (allow_volta_q4k && !exact_fp32 && allow_tc &&
+        try_launch_q4k_tc_sm70(stream, type, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate)) {
+      return;
+    }
+    if (allow_volta_mmq && !exact_fp32 && allow_tc &&
+        try_launch_q4k_mmq_sm70(stream, type, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate,
+                                d_w_unpack_scratch, unpack_scratch_bytes)) {
+      return;
     }
     // Always pass d_x_f16 = nullptr here so FWHT/Quadpair-rotated `d_x_rot_f16` from FITQ/VTQ is never
     // aliased as raw FP16; dispatch_ggml_standard_linear_sm86 casts clean `d_x` into scratch safely.
@@ -8844,11 +9455,12 @@ inline void launch_dense_linear_cuda(cudaStream_t stream, uint32_t type,
                                      const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                      void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                      bool fitq_sp = false, bool allow_adapair = true,
-                                     float out_scale = 1.0f, bool allow_imma4 = false) {
+                                     float out_scale = 1.0f, bool allow_imma4 = false,
+                                     bool allow_volta_q4k = false, const float* row_scales = nullptr) {
   launch_dense_linear_segs_cuda(stream, type, d_w, rb, N, K, d_x, ldx, d_xq, d_x_rot, d_x_sum,
-                                M, OutSeg4::single(d_y, N, ldy, out_scale), accumulate, exact_fp32, allow_tc,
+                                M, OutSeg4::single(d_y, N, ldy, out_scale, row_scales), accumulate, exact_fp32, allow_tc,
                                 d_x_rot_f16, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
-                                false, false, allow_adapair, allow_imma4);
+                                false, false, allow_adapair, allow_imma4, false, allow_volta_q4k);
 }
 
 

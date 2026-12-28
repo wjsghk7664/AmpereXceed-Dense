@@ -64,16 +64,19 @@ inline float apply_glu_gate(model::ActKind act, float g, float u) {
 
 bool host_has_avx2_fma();
 
-// NUMA-aware 64-byte aligned physical memory allocation (`VirtualAllocExNuma` on Windows, aligned first-touch on Linux).
+// NUMA-aware 64-byte aligned physical memory allocation (`VirtualAllocExNuma` on Windows, `mbind` on Linux).
 // Pass `numa_node < 0` for default OS placement.
 uint8_t* alloc_numa_bytes(size_t nbytes, int numa_node = -1);
+// Multi-NUMA page-interleaved allocation (`MPOL_INTERLEAVE` on Linux across `numa_nodes`; single-node fallback on Windows).
+uint8_t* alloc_numa_interleaved_bytes(size_t nbytes, const std::vector<int>& numa_nodes);
 void free_numa_bytes(uint8_t* ptr, size_t nbytes);
 
-// Helper that unpacks `nrows` of FITQ-128 `[nrows, ncols]` into contiguous signed `int8_t w_s8[nrows, ncols]`
-// (`q_u8 - kBiasInt`) and `float w_d[nrows, ncols / 128]` ONCE at load time, eliminating 100% of runtime trellis decode!
+// Helper that unpacks `nrows` of FITQ-128 or XQ v2.2 (`VXQ`/`ATXQ`/`TXQ`) `[nrows, ncols]` into contiguous
+// `int8_t w_s8[nrows, ncols]` and `float w_d[nrows, ncols / 128]` ONCE at load time, eliminating 100% of runtime trellis decode!
 void unpack_fitq_rows_to_i8(uint32_t type, const uint8_t* src, size_t src_rb,
                             int nrows, int ncols,
-                            int8_t* dst_s8, float* dst_d);
+                            int8_t* dst_s8, float* dst_d,
+                            const float* row_scales = nullptr);
 
 // Fast multi-threaded cache-blocked `W_down` (`[n_embd, n_cpu]`) -> Hadamard-rotated 8-bit `W_down^T` (`[n_cpu, n_embd]`)
 // load-time converter (~300x faster than Viterbi re-encoding and preserves ~46 dB 8-bit precision with zero double-FITQ loss!).
@@ -148,6 +151,10 @@ struct CpuFfnSlice {
   float gate_scale2 = 1.0f;
   float up_scale2 = 1.0f;
   float down_scale2 = 1.0f;
+  // Optional TXQ v1 per-row FP32 scales (`[n_cpu]` for gate/up, `[n_embd]` for down; nullptr for non-TXQ):
+  const float* gate_row_scales = nullptr;
+  const float* up_row_scales = nullptr;
+  const float* down_row_scales = nullptr;
 };
 
 // General single-threaded or worker-range matrix-vector / small-batch GEMM (`y[M, N] = x[M, K] * W[N, K]^T`).
@@ -156,7 +163,8 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
                       int row_begin, int row_end, int ncols,
                       const float* x, int ldx, int M,
                       float* y, int ldy, bool accumulate = false,
-                      bool exact_fp32 = true, float scale2 = 1.0f);
+                      bool exact_fp32 = true, float scale2 = 1.0f,
+                      const float* row_scales = nullptr);
 
 // Persistent multi-threaded NUMA-pinned CPU FFN worker pool with ~80 ns spin-then-park doorbell:
 class CpuFfnPool {

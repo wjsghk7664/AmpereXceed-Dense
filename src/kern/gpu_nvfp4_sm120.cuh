@@ -778,7 +778,7 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
 // ---- Tier 2b: Zero-cuBLAS Native `GGML_F16` (`M = 2..32`) Coalesced Split-K Tensor Core (`Conv_Proj` & `SelHidden` in DFlash-2!) ----
 // Eliminates 11 per-round cuBLAS small-M dispatch calls on `DFlash-2` (`1.94 ms -> ~0.30 ms` on GB10!), cooperatively loading
 // row-major `F16` `[16, 16]` tiles via 100%-coalesced `uint4` (16B/lane) into 48B-strided zero-bank-conflict SMEM + `ldmatrix.x4`.
-template <typename OutSegT, int NP, bool SPLIT_K = true>
+template <typename OutSegT, int NP, bool SPLIT_K = true, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
     const __half* __restrict__ weight_f16, int N, int K,
     const __half* __restrict__ x_f16, int M,
@@ -861,6 +861,13 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
         for (int bl = 0; bl < chunk_blks; ++bl) {
           const int col_base = (b0 + bl) * 64;
           const uint32_t* x_ldm_blk = &sm.x_h2[ldm_tok][bl * 32 + ldm_k4];
+          uint32_t hsub0[2] = {0u, 0u};
+          uint32_t hsub1[2] = {0u, 0u};
+          uint32_t hsub2[2] = {0u, 0u};
+          uint32_t hsub3[2] = {0u, 0u};
+          if constexpr (!FAST_F16_ACC) { (void)hsub0; (void)hsub1; (void)hsub2; (void)hsub3; }
+          if constexpr (NP < 2) { (void)hsub1; }
+          if constexpr (NP < 4) { (void)hsub2; (void)hsub3; }
 
 #pragma unroll
           for (int sb = 0; sb < 4; ++sb) {
@@ -876,20 +883,44 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
             if constexpr (NP >= 2) {
               uint32_t bf[4];
               vx::gpu::ldmatrix_m8n8_x4_b16(bf, x_ldm_blk + sb * 8);
-              vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
-              vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], wa[0], wa[1], wa[2], wa[3], bf[2], bf[3]);
+              if constexpr (FAST_F16_ACC) {
+                vx::gpu::mma_m16n8k16_f16_f16(hsub0[0], hsub0[1], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+                vx::gpu::mma_m16n8k16_f16_f16(hsub1[0], hsub1[1], wa[0], wa[1], wa[2], wa[3], bf[2], bf[3]);
+              } else {
+                vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+                vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], wa[0], wa[1], wa[2], wa[3], bf[2], bf[3]);
+              }
               if constexpr (NP == 4) {
                 const uint32_t* x_ldm_blk_hi = &sm.x_h2[16 + ldm_tok][bl * 32 + ldm_k4];
                 vx::gpu::ldmatrix_m8n8_x4_b16(bf, x_ldm_blk_hi + sb * 8);
-                vx::gpu::mma_m16n8k16_f32_f16(acc2[0], acc2[1], acc2[2], acc2[3], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
-                vx::gpu::mma_m16n8k16_f32_f16(acc3[0], acc3[1], acc3[2], acc3[3], wa[0], wa[1], wa[2], wa[3], bf[2], bf[3]);
+                if constexpr (FAST_F16_ACC) {
+                  vx::gpu::mma_m16n8k16_f16_f16(hsub2[0], hsub2[1], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+                  vx::gpu::mma_m16n8k16_f16_f16(hsub3[0], hsub3[1], wa[0], wa[1], wa[2], wa[3], bf[2], bf[3]);
+                } else {
+                  vx::gpu::mma_m16n8k16_f32_f16(acc2[0], acc2[1], acc2[2], acc2[3], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+                  vx::gpu::mma_m16n8k16_f32_f16(acc3[0], acc3[1], acc3[2], acc3[3], wa[0], wa[1], wa[2], wa[3], bf[2], bf[3]);
+                }
               }
             } else {
               uint32_t bf[2];
               vx::gpu::ldmatrix_m8n8_x2_b16(bf, x_ldm_blk + sb * 8);
-              vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+              if constexpr (FAST_F16_ACC) {
+                vx::gpu::mma_m16n8k16_f16_f16(hsub0[0], hsub0[1], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+              } else {
+                vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], wa[0], wa[1], wa[2], wa[3], bf[0], bf[1]);
+              }
             }
             __syncwarp();
+          }
+          if constexpr (FAST_F16_ACC) {
+            auto fold_h = [](float (&dst)[4], const uint32_t (&src)[2]) {
+              const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&src[0]));
+              const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&src[1]));
+              dst[0] += f0.x; dst[1] += f0.y; dst[2] += f1.x; dst[3] += f1.y;
+            };
+            fold_h(acc0, hsub0);
+            if constexpr (NP >= 2) fold_h(acc1, hsub1);
+            if constexpr (NP == 4) { fold_h(acc2, hsub2); fold_h(acc3, hsub3); }
           }
         }
       }

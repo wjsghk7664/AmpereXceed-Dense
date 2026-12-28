@@ -574,6 +574,7 @@ struct LoadedModelRuntime {
   uint64_t vram_bytes = 0;
   int max_context = 4096;
   int default_spec_window = 0;  // 0 = inherit ServerConfig::default_spec_window
+  int auto_verify_rows = 0;     // > 0: --spec-m was automatic, active requests share this many rows per step
 
   // Owned engine objects (populated by async/router loaders).
   // Declaration order ensures reverse destruction frees vision -> dflash -> companion -> target -> tokenizer cleanly!

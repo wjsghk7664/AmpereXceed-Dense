@@ -44,7 +44,7 @@ inline constexpr bool df_type_is_vtq(uint32_t t) {
 }
 
 inline constexpr bool df_type_is_trellis128(uint32_t t) {
-  return df_type_is_fitq(t) || df_type_is_vtq(t);
+  return df_type_is_fitq(t) || df_type_is_vtq(t) || vx::ggml_is_xq_v22(t);
 }
 
 inline constexpr bool df_type_needs_raw_f16(uint32_t t) {
@@ -63,10 +63,12 @@ inline DFlashActPrepPlan plan_dflash_shared_act(uint32_t weight_type,
                                                 bool has_d_xq,
                                                 DFlashSharedActState& st,
                                                 bool allow_adapair = false,
-                                                int M = 16) {
+                                                int M = 16,
+                                                bool need_xq_on_wmma = false) {
   DFlashActPrepPlan plan;
   if (df_type_is_trellis128(weight_type)) {
     const bool is_vtq = df_type_is_vtq(weight_type);
+    const bool is_xq = vx::ggml_is_xq_v22(weight_type);
     const bool vtq_uses_xq = is_vtq && !fitq_uses_wmma && has_d_xq &&
                              (allow_adapair || M >= 2 || !use_wmma_fp16);
     const DFlashActF16Kind want_f16 =
@@ -75,7 +77,7 @@ inline DFlashActPrepPlan plan_dflash_shared_act(uint32_t weight_type,
                       : (fitq_uses_wmma ? DFlashActF16Kind::FitqRot128 : DFlashActF16Kind::None))
             : DFlashActF16Kind::None;
     const DFlashActXqKind want_xq =
-        (!fitq_uses_wmma && has_d_xq)
+        ((!fitq_uses_wmma || (is_xq && need_xq_on_wmma)) && has_d_xq)
             ? (is_vtq ? (vtq_uses_xq ? (allow_adapair ? DFlashActXqKind::VtqAdaPair : DFlashActXqKind::VtqQp)
                                      : DFlashActXqKind::None)
                       : DFlashActXqKind::Fitq)

@@ -24,6 +24,7 @@ struct DenseModelMeta {
   int ctx_train = 0;
   uint64_t total_bytes = 0;
   bool is_fitq1_container = false;
+  bool is_fitq2_container = false;
   std::filesystem::path tokenizer_json_path;
 };
 

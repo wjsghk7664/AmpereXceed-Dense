@@ -4586,7 +4586,7 @@ std::unique_ptr<OpenAIServer::ActiveRuntime> OpenAIServer::build_active_runtime(
     ar->all_end_toks.push_back(tok.eos_id());
   }
   ar->scheduler = std::make_unique<spec::ContinuousBatchScheduler>(
-      target, companion, dflash, cfg_.prefill_chunk_size, cfg_.max_pending_jobs);
+      target, companion, dflash, cfg_.prefill_chunk_size, cfg_.max_pending_jobs, ar->owned->auto_verify_rows);
   return ar;
 }
 

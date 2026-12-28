@@ -330,7 +330,29 @@ void test_adaptive_dflash_and_ring_kv() {
   CHECK(!resolve_adaptive_draft_k_enabled(true, false, false, true, false), "off on explicit pinned draft");
   CHECK(!resolve_adaptive_draft_k_enabled(true, false, false, false, true), "off on explicit block env");
   CHECK(!resolve_adaptive_draft_k_enabled(true, false, false, false, false, "0"), "off on env=0");
-  CHECK(resolve_adaptive_draft_k_enabled(true, false, false, false, false, nullptr), "on by default");
+  CHECK(!resolve_adaptive_draft_k_enabled(true, false, false, false, false, nullptr),
+        "B1: Dense defaults OFF (full B=16)");
+  CHECK(!resolve_adaptive_draft_k_enabled(true, false, false, false, false, ""),
+        "B1: Dense empty env defaults OFF (full B=16)");
+  CHECK(resolve_adaptive_draft_k_enabled(true, false, false, false, false, "1"),
+        "B1: Dense opt-in via AXD_ADAPTIVE_DRAFT_K=1 works");
+  CHECK(!resolve_adaptive_draft_k_enabled(true, true, false, false, false, "1"),
+        "B1: batch invariance still blocks opt-in");
+  CHECK(!resolve_adaptive_draft_k_enabled(true, false, true, false, false, "1"),
+        "B1: verify mode still blocks opt-in");
+
+  // Default-configured Dense controller stays locked at full B=16 even on sustained low-tau prose
+  {
+    AdaptiveDraftKController def_ctrl;
+    AdaptiveDraftKConfig def_cfg{};
+    CHECK(!def_cfg.enabled, "B1: AdaptiveDraftKConfig defaults enabled=false on Dense");
+    def_ctrl.configure(def_cfg);
+    for (int i = 0; i < 8; ++i) {
+      CHECK(def_ctrl.target_B(0, true, false) == 16, "B1: disabled Dense controller stays at full B=16");
+      def_ctrl.note_draft_emitted(0, 15, 16);
+      CHECK(def_ctrl.observe_commit(0, 2, true, false) == 16, "B1: low-tau prose keeps full B=16 when disabled");
+    }
+  }
 
   AdaptiveDraftKController ctrl;
   AdaptiveDraftKConfig cfg{};
@@ -365,7 +387,8 @@ void test_adaptive_dflash_and_ring_kv() {
   ctrl.effective_thresholds(false, false, lo_vram, hi_vram);
   ctrl.set_offload(0.35, 12.0);
   ctrl.effective_thresholds(false, false, lo_off, hi_off);
-  CHECK(lo_off > lo_vram && hi_off > hi_vram, "offload raises adaptive-K thresholds");
+  CHECK(ctrl.offload_reject_penalty() == 0.0 && lo_off == lo_vram && hi_off == hi_vram,
+        "B1: Dense offload_reject_penalty neutralized (target weight transfer is B-invariant for B<=16)");
 }
 
 void test_ple_host_worker() {

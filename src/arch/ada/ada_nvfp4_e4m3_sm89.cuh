@@ -1008,12 +1008,14 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
                 vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
                                                a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
               } else {
-                vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
-                                               sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
-                                               a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][0], bf[ip][1]);
-                vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
-                                               sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
-                                               a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
+                vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(
+                    sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
+                    sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
+                    a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][0], bf[ip][1]);
+                vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(
+                    sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
+                    sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
+                    a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
               }
             }
           }
@@ -1031,12 +1033,14 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
                 vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
                                                af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
               } else {
-                vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
-                                               sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
-                                               af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
-                vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
-                                               sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
-                                               af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+                vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(
+                    sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
+                    sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
+                    af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
+                vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(
+                    sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
+                    sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
+                    af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
               }
             }
           }

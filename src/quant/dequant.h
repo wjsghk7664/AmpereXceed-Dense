@@ -3,15 +3,19 @@
 // unified across CUDAXceed MoE/Hybrid and Universal Dense/VLM engines.
 // Supports all 30 upstream GGML formats (F32, F16 incl. sNaN->qNaN, BF16, Q1_0, Q2_0, Q4_0..Q8_1, Q2_K..Q8_K,
 // IQ1_S..IQ4_XS, TQ1_0, TQ2_0, MXFP4, GGML_NVFP4 id 40) plus internal VX_NVFP4/VX_NVFP3 (54/55),
-// FITQ_T2..T5 (58..63), VTQ_T2..T5 (64..69), and Blackwell MXFP8 (70).
+// FITQ_T2..T5 (58..63), VTQ_T2..T5 (64..69), Blackwell MXFP8 (70), VXQ v2.1 (80..92), ATXQ v2 (96..108), TXQ v1 (112..117).
 #include <cstddef>
 #include <cstdint>
 
 namespace vx::quant {
 
-// True if dequant_row supports this ggml type id.
+// True if dequant_row supports this ggml type id (or TXQ v1 matrix dequantizer).
 bool dequant_supported(uint32_t type);
 inline bool can_dequant_type(uint32_t type) { return dequant_supported(type); }
+
+// Dequantizes one row `row_idx` of a TXQ v1 `[16x16]` tiled matrix (`ncols % 128 == 0`, `nrows % 16 == 0`)
+// with its companion per-row scale `row_scale` into FP32 (including inverse R_128 rotation).
+void dequant_txq_row(uint32_t type, const uint8_t* mat_tiles, float row_scale, int ncols, int row_idx, float* dst);
 
 // Dequantize n elements (a whole number of blocks) starting at the block that src points to. The lane-laid expert types
 // 48-53 have no row address (4-row groups) and are refused here: use dequant_row_l4.

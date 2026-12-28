@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
     int N, int K, int row_offset,
     const uint8_t* __restrict__ a_codes,
     const float* __restrict__ a_scales,
-    int M, OutSegT out_segs, bool accumulate, int m_offset = 0) {
+    int M, OutSegT out_segs, bool accumulate, int m_offset = 0, int group_m = 8) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   static constexpr int kBK = 64;
   static constexpr int kStages = 3;
@@ -138,15 +138,15 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
   const int g = lane >> 2;    // 0..7
   const int t4 = lane & 3;    // 0..3
 
-  // 2D CTA swizzle (`kGroupM=8`) keeps L2 working set hot across both A and B tiles on 24..142 SMs.
+  // 2D CTA swizzle (`group_m` sized to SKU L2 cache: 4 for <=36 MiB, 6 for 48-64 MiB, 8 for >=72 MiB).
   const int gn_tiles = static_cast<int>(gridDim.x);
   const int gm_tiles = static_cast<int>(gridDim.y);
   const int linear = static_cast<int>(blockIdx.y) * gn_tiles + static_cast<int>(blockIdx.x);
-  constexpr int kGroupM = 8;
-  const int group_size = kGroupM * gn_tiles;
+  const int eff_group_m = (group_m > 0) ? group_m : 4;
+  const int group_size = eff_group_m * gn_tiles;
   const int group_id = linear / group_size;
-  const int first_m = group_id * kGroupM;
-  const int cur_group_m = min(kGroupM, gm_tiles - first_m);
+  const int first_m = group_id * eff_group_m;
+  const int cur_group_m = min(eff_group_m, gm_tiles - first_m);
   const int in_group = linear - group_id * group_size;
   const int tile_m = first_m + (in_group % cur_group_m);
   const int tile_n = in_group / cur_group_m;
@@ -413,12 +413,12 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
             const uint32_t* a_cur = af[im & 1];
 #pragma unroll
             for (int ip = 0; ip < kBNPairs; ++ip) {
-              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
-                                             sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
-                                             a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][0], bf[ip][1]);
-              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
-                                             sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
-                                             a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
+              vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
+                                                              sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
+                                                              a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][0], bf[ip][1]);
+              vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
+                                                              sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
+                                                              a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
             }
           }
         } else {
@@ -429,12 +429,12 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
             vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
 #pragma unroll
             for (int ip = 0; ip < kBNPairs; ++ip) {
-              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
-                                             sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
-                                             af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
-              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
-                                             sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
-                                             af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+              vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
+                                                              sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
+                                                              af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
+              vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
+                                                              sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
+                                                              af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
             }
           }
         }
@@ -507,7 +507,7 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
   }
 #else
   (void)b_codes; (void)b_scales; (void)N; (void)K; (void)row_offset;
-  (void)a_codes; (void)a_scales; (void)M; (void)out_segs; (void)accumulate; (void)m_offset;
+  (void)a_codes; (void)a_scales; (void)M; (void)out_segs; (void)accumulate; (void)m_offset; (void)group_m;
 #endif
 }
 
@@ -523,6 +523,7 @@ inline bool launch_ada_fp8_block128_gemm(
   if (N_strip <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 || !tel.compiled_has_fp8) return false;
   const AdaFp8TilePlan tp = plan_ada_fp8_tile(M, N_strip, K, tel, env);
   const int dev = tel.device;
+  const int group_m = vx::gpu::recommended_gemm_group_m(tel.l2_bytes);
 
   auto launch_cfg = [&]<bool USE_F16, int BM, int BN, int MIN_BLK>() -> bool {
     constexpr size_t kSmem = 3ull * (static_cast<size_t>(BM) * 64ull + static_cast<size_t>(BN) * 64ull);
@@ -544,7 +545,7 @@ inline bool launch_ada_fp8_block128_gemm(
         &k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN, MIN_BLK>,
         grid, dim3(256), kSmem, stream,
         d_b_codes, d_b_scales, N_strip, K, row_offset,
-        d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
+        d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset, group_m);
     return true;
   };
 
@@ -554,6 +555,7 @@ inline bool launch_ada_fp8_block128_gemm(
     if (tp.bm == 128 && tp.bn == 64) return launch_cfg.template operator()<true, 128, 64, 2>();
     return launch_cfg.template operator()<true, 64, 64, 2>();
   } else {
+    if (tp.bm == 128 && tp.bn == 128) return launch_cfg.template operator()<false, 128, 128, 1>();
     if (tp.bm == 128) return launch_cfg.template operator()<false, 128, 64, 2>();
     return launch_cfg.template operator()<false, 64, 64, 2>();
   }

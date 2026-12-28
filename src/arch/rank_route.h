@@ -133,12 +133,16 @@ inline RankRoute resolve_rank_route(ModelFamily family,
   const bool is_turing = (cc == 75);
   const bool is_ampere = (cc == 80 || cc == 86 || cc == 87);
   const bool is_ada = (cc == 89);
+  const bool is_hopper = (cc == 90);
   const bool is_blackwell = (cc == 100 || cc == 120 || cc == 121);
 
   if (is_blackwell && is_pack_compiled("blackwell") && st.tier == ExecutionTier::NativeSpecialized) {
     r.active_pack = "blackwell";
     r.supports_nvfp4 = true;
     r.mma_route = "5th-gen NVFP4/MXFP8 (mxf4nvf4) + 3-stage";
+  } else if (is_hopper && is_pack_compiled("hopper") && st.tier == ExecutionTier::NativeSpecialized) {
+    r.active_pack = "hopper";
+    r.mma_route = "Hopper sm_90a WGMMA (FP8/INT8/FP16) + TMA 2D + PDL (228 KiB SMEM, 50 MiB L2)";
   } else if (is_ada && is_pack_compiled("ada") && st.tier == ExecutionTier::NativeSpecialized) {
     r.active_pack = "ada";
     r.mma_route = "Ada-Dual-8 (AdaPair-S8 IMMA + Full-Rate FP8 E4M3 + Adaptive L2)";

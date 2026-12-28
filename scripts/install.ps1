@@ -17,7 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$UserAgent = "CUDAXceed-Installer/1.0.1"
+$UserAgent = "CUDAXceed-Installer/1.1.0"
 
 function Resolve-LatestTag([string]$RepoSlug) {
     # Prefer HTTP redirect on /releases/latest to avoid unauthenticated 60 req/hr GitHub API limits.
@@ -233,7 +233,7 @@ try {
 
         $knownBins = @(
             "vx.exe", "vx-serve.exe", "vx-spec.exe", "vx-tier.exe", "vx-prefill.exe",
-            "vxd.exe", "txd.exe", "axd.exe", "adx.exe", "bxd.exe"
+            "vxd.exe", "txd.exe", "axd.exe", "adx.exe", "hxd.exe", "bxd.exe"
         )
         foreach ($binName in $knownBins) {
             $cand = Join-Path $binSrcDir $binName

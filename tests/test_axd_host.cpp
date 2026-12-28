@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -37,7 +39,11 @@
 #include "core/kv_mode.h"
 #include "core/sha256.h"
 #include "engine/paged_kv.h"
+#include "fitq/fitq2_codec.h"
+#include "fitq/fitq2_file.h"
+#include "fitq/fitq_dense_model.h"
 #include "gguf/gguf.h"
+#include "kern/cpu_fitq2_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
 #include "model/engram_adapter.h"
@@ -115,6 +121,7 @@ void softmax_sample_probs_single_slot(const float* logits, int V, float temp,
 #include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
@@ -1109,6 +1116,21 @@ void test_v051_planner_wddm_and_ampere() {
              "WDDM usable_vram_budget applies a single margin deduction (no double-deduction)");
   AXD_EXPECT(sp3090.ffn_vram_ratio == 1.0 && sp3090.host_pinned_dma_bytes == 0 && sp3090.host_avx2_ram_bytes == 0,
              "RTX 3090 24GB WDDM + Muse-30B FITQ + DFlash-2 + 32K KV stays 100% Full-VRAM");
+
+  // 1b) Explicit --vram-margin-mb MUST be honored on Linux (non-WDDM) instead of silently ignored
+  auto hw_linux = axd::plan::make_preset_card("rtx3090-24g");
+  hw_linux.is_wddm = false;
+  axd::plan::PlanOptions po_linux_def = po;
+  po_linux_def.wddm_margin_bytes = 6ull * 1024 * 1024 * 1024;
+  po_linux_def.vram_margin_explicit = false;
+  const auto sp_linux_def = axd::plan::build_split_plan(muse_fitq, hw_linux, po_linux_def);
+  AXD_EXPECT(sp_linux_def.usable_vram_budget == hw_linux.vram_free_bytes - (256ull * 1024 * 1024),
+             "Linux default usable_vram_budget keeps 256 MiB safety margin when margin is not explicit");
+  axd::plan::PlanOptions po_linux_exp = po_linux_def;
+  po_linux_exp.vram_margin_explicit = true;
+  const auto sp_linux_exp = axd::plan::build_split_plan(muse_fitq, hw_linux, po_linux_exp);
+  AXD_EXPECT(sp_linux_exp.usable_vram_budget == hw_linux.vram_free_bytes - po_linux_exp.wddm_margin_bytes,
+             "Linux usable_vram_budget honors explicit --vram-margin-mb override");
 
   // 2) Vision VRAM reservation directly increases workspace_vram_bytes by exact vision_vram_bytes
   axd::plan::PlanOptions po_vis = po;
@@ -2275,7 +2297,9 @@ void test_universal_rope_templates_and_think_parser() {
 
 void write_minimal_gguf(const std::filesystem::path& path,
                         const std::vector<std::pair<std::string, float>>& f32_kvs,
-                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors) {
+                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors,
+                        const std::string& arch = {},
+                        const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {}) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   AXD_EXPECT(static_cast<bool>(out), "write_minimal_gguf opens temp file");
   auto w32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
@@ -2288,7 +2312,17 @@ void write_minimal_gguf(const std::filesystem::path& path,
   out.write("GGUF", 4);
   w32(3u);  // GGUF v3
   w64(static_cast<uint64_t>(tensors.size()));
-  w64(static_cast<uint64_t>(f32_kvs.size()));
+  w64(static_cast<uint64_t>(f32_kvs.size() + u32_kvs.size() + !arch.empty()));
+  if (!arch.empty()) {
+    wstr("general.architecture");
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+    wstr(arch);
+  }
+  for (const auto& [k, v] : u32_kvs) {
+    wstr(k);
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::U32));
+    w32(v);
+  }
   for (const auto& [k, v] : f32_kvs) {
     wstr(k);
     w32(static_cast<uint32_t>(vx::gguf::ValueType::F32));
@@ -2315,6 +2349,37 @@ void write_minimal_gguf(const std::filesystem::path& path,
     const uint64_t tpad = ((nbytes + 31ull) & ~31ull) - nbytes;
     for (uint64_t i = 0; i < tpad; ++i) out.put('\0');
   }
+}
+
+void test_muse_gguf_rope() {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("axd_muse_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+  std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>> tensors;
+  tensors.emplace_back("token_embd.weight", std::vector<uint64_t>{32, 32}, std::vector<float>(1024));
+  tensors.emplace_back("output_norm.weight", std::vector<uint64_t>{32}, std::vector<float>(32));
+  for (int l = 0; l < 4; ++l) {
+    const auto prefix = "blk." + std::to_string(l) + ".";
+    for (auto name : {"attn_norm", "ffn_norm"})
+      tensors.emplace_back(prefix + name + ".weight", std::vector<uint64_t>{32}, std::vector<float>(32));
+    for (auto name : {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+      tensors.emplace_back(prefix + name + ".weight", std::vector<uint64_t>{32, 32}, std::vector<float>(1024));
+  }
+  auto load = [&](const std::string& arch, bool override_neox = false) {
+    std::vector<std::pair<std::string, uint32_t>> kvs = {
+        {arch + ".block_count", 4}, {arch + ".embedding_length", 32}, {arch + ".attention.head_count", 1}};
+    if (override_neox) kvs.emplace_back(arch + ".rope.is_neox", 1);
+    write_minimal_gguf(path, {{arch + ".rope.freq_base", 500000.f}, {arch + ".rope.freq_base_swa", 12345.f}},
+                       tensors, arch, kvs);
+    auto mf = vx::gguf::ModelFiles::open(path);
+    return axd::model::bind_dense_gguf(mf).spec;
+  };
+  const auto spec = load("muse-glimmer");
+  AXD_EXPECT(!spec.rope_neox, "community Muse uses adjacent RoPE pairs");
+  AXD_EXPECT(spec.layers[0].rope_base == 12345.f && spec.layers[0].rope_dim == 32, "Muse SWA frequency");
+  AXD_EXPECT(spec.layers[3].rope_dim == 0, "Muse global layers use NoPE despite scalar frequency");
+  AXD_EXPECT(load("muse-glimmer", true).rope_neox, "explicit RoPE layout takes precedence");
+  AXD_EXPECT(load("muse_glimmer").rope_neox, "native Muse retains split-half RoPE");
+  std::filesystem::remove(path);
 }
 
 void test_v070_commercial_features() {
@@ -4840,7 +4905,712 @@ void test_v101_codex_r3_lane1_fixes() {
   std::printf(" [PASS] v1.0.1 Codex R3 Lane 1 Fixes (Immutable Relative Cache IDs, Ambiguous rm Guard, Subdir Split-GGUF)\n");
 }
 
+void test_fitq2_dense_avx2_and_discovery() {
+  using namespace vx::fitq2;
+  using namespace vx::dense_fitq2_cpu;
+
+  // 1) All 15 FITQ 2.0 codes (`fq0p5..fq6`): AVX2 vs Scalar vs FP64 reference (M=1 Decode & M=16 Prefill,
+  //    input_major tiles, FP32 s_row, Block-128 A8, rot_in=128, rot_out=128, sign_in + out_signs).
+  {
+    constexpr int N = 128;
+    constexpr int K = 256;
+    constexpr int M = 16;
+    constexpr int rot_in = 128;
+    constexpr int rot_out = 128;
+    constexpr int a8_blk = 128;
+    const int nb = K / a8_blk;
+
+    std::mt19937 rng(20261227u);
+    std::normal_distribution<float> nd(0.0f, 0.45f);
+    std::vector<float> x(static_cast<size_t>(M) * K);
+    for (float& v : x) v = nd(rng);
+
+    std::vector<uint32_t> sign_in(static_cast<size_t>(K / 32));
+    std::vector<uint32_t> out_signs(static_cast<size_t>(N / 32));
+    for (uint32_t& w : sign_in) w = rng();
+    for (uint32_t& w : out_signs) w = rng();
+
+    std::vector<float> s_row(N);
+    for (int r = 0; r < N; ++r) s_row[static_cast<size_t>(r)] = 0.05f + 0.01f * static_cast<float>(r % 13);
+
+    // Verify rot_a8_cpu AVX2 vs Scalar vs normative FP64+FP32 reference.
+    std::vector<int8_t> x_i8_avx(static_cast<size_t>(M) * K), x_i8_sca(static_cast<size_t>(M) * K);
+    std::vector<float> sc_avx(static_cast<size_t>(M) * nb), sc_sca(static_cast<size_t>(M) * nb);
+    std::vector<int32_t> sum_avx(static_cast<size_t>(M) * nb), sum_sca(static_cast<size_t>(M) * nb);
+    std::vector<float> wsum_avx(M), wsum_sca(M);
+    rot_a8_cpu(x.data(), sign_in.data(), M, K, rot_in, a8_blk,
+               x_i8_avx.data(), sc_avx.data(), sum_avx.data(), wsum_avx.data(), CpuIsa::Avx2);
+    rot_a8_cpu(x.data(), sign_in.data(), M, K, rot_in, a8_blk,
+               x_i8_sca.data(), sc_sca.data(), sum_sca.data(), wsum_sca.data(), CpuIsa::Scalar);
+
+    float max_sc_diff = 0.0f;
+    int max_i8_diff = 0;
+    for (size_t i = 0; i < sc_avx.size(); ++i) {
+      max_sc_diff = std::max(max_sc_diff, std::fabs(sc_avx[i] - sc_sca[i]));
+    }
+    for (size_t i = 0; i < x_i8_avx.size(); ++i) {
+      max_i8_diff = std::max(max_i8_diff, std::abs(static_cast<int>(x_i8_avx[i]) - static_cast<int>(x_i8_sca[i])));
+    }
+    AXD_EXPECT(max_sc_diff < 1e-6f && max_i8_diff <= 1,
+               "FITQ 2.0 rot_a8_cpu AVX2 matches Scalar tightly");
+
+    // Precompute FP64 quantized activations `a_f64[m, k] = x_i8_sca[m, k] * sc_sca[m, k / a8_blk]`.
+    std::vector<double> x_q_f64(static_cast<size_t>(M) * K);
+    for (int m = 0; m < M; ++m) {
+      for (int k = 0; k < K; ++k) {
+        x_q_f64[static_cast<size_t>(m) * K + k] =
+            static_cast<double>(x_i8_sca[static_cast<size_t>(m) * K + k]) *
+            static_cast<double>(sc_sca[static_cast<size_t>(m) * nb + (k / a8_blk)]);
+      }
+    }
+
+    for (int ci = 0; ci < kNumFitq2Codes; ++ci) {
+      const Fitq2CodeSpec& cs = kFitq2CodeSpecs[ci];
+      const int kt_cnt = K / 16;
+      const int nt_cnt = N / 16;
+      const float unit = default_unit_f32(cs);
+      std::vector<uint32_t> streams(static_cast<size_t>(kt_cnt) * nt_cnt * cs.W);
+      for (uint32_t& w : streams) w = rng();
+      // Zero any coarse/fine pad bits if present (none for full 256-value tiles, guaranteed valid).
+
+      // Decode input_major tiles to exact FP64 rotated weights W_tilde[N, K]
+      std::vector<double> w_tilde(static_cast<size_t>(N) * K, 0.0);
+      uint8_t q_tile[256];
+      for (int kt = 0; kt < kt_cnt; ++kt) {
+        for (int nt = 0; nt < nt_cnt; ++nt) {
+          const uint32_t* tw = streams.data() + (static_cast<size_t>(kt) * nt_cnt + nt) * cs.W;
+          decode_ring(tw, 256, cs, q_tile);
+          for (int r = 0; r < 16; ++r) {
+            const int gr = nt * 16 + r;
+            const double sr = static_cast<double>(s_row[static_cast<size_t>(gr)]);
+            for (int c = 0; c < 16; ++c) {
+              const int gc = kt * 16 + c;
+              const double wv = (static_cast<double>(q_tile[r * 16 + c]) - static_cast<double>(cs.centre)) *
+                                static_cast<double>(unit) * sr;
+              w_tilde[static_cast<size_t>(gr) * K + gc] = wv;
+            }
+          }
+        }
+      }
+
+      // Golden FP64 matmul + FP64 unrotate_out
+      std::vector<float> y_rot_ref(static_cast<size_t>(M) * N, 0.0f);
+      for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < N; ++r) {
+          double acc = 0.0;
+          for (int k = 0; k < K; ++k) {
+            acc += w_tilde[static_cast<size_t>(r) * K + k] * x_q_f64[static_cast<size_t>(m) * K + k];
+          }
+          y_rot_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+        }
+      }
+      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+      unrotate_activations_fp64_to_fp32(y_rot_ref.data(), M, N, out_signs.data(), rot_out, y_ref.data());
+
+      std::vector<float> y_avx_m16(static_cast<size_t>(M) * N, 0.0f);
+      std::vector<float> y_avx_m1(static_cast<size_t>(M) * N, 0.0f);
+      std::vector<float> y_sca_m16(static_cast<size_t>(M) * N, 0.0f);
+      packed_linear_a8_cpu(static_cast<uint8_t>(cs.code), streams.data(), s_row.data(), out_signs.data(),
+                           unit, rot_out, a8_blk, x_i8_sca.data(), sc_sca.data(), sum_sca.data(),
+                           wsum_sca.data(), M, N, K, false, y_avx_m16.data(), CpuIsa::Avx2, 2);
+      packed_linear_a8_cpu(static_cast<uint8_t>(cs.code), streams.data(), s_row.data(), out_signs.data(),
+                           unit, rot_out, a8_blk, x_i8_sca.data(), sc_sca.data(), sum_sca.data(),
+                           wsum_sca.data(), M, N, K, false, y_sca_m16.data(), CpuIsa::Scalar, 1);
+      for (int m = 0; m < M; ++m) {
+        packed_linear_a8_cpu(static_cast<uint8_t>(cs.code), streams.data(), s_row.data(), out_signs.data(),
+                             unit, rot_out, a8_blk,
+                             x_i8_sca.data() + static_cast<size_t>(m) * K,
+                             sc_sca.data() + static_cast<size_t>(m) * nb,
+                             sum_sca.data() + static_cast<size_t>(m) * nb,
+                             wsum_sca.data() + m,
+                             1, N, K, false, y_avx_m1.data() + static_cast<size_t>(m) * N, CpuIsa::Avx2, 1);
+      }
+
+      float max_avx_ref = 0.0f, max_avx_sca = 0.0f, max_m1_m16 = 0.0f;
+      for (size_t i = 0; i < y_ref.size(); ++i) {
+        max_avx_ref = std::max(max_avx_ref, std::fabs(y_avx_m16[i] - y_ref[i]));
+        max_avx_sca = std::max(max_avx_sca, std::fabs(y_avx_m16[i] - y_sca_m16[i]));
+        max_m1_m16 = std::max(max_m1_m16, std::fabs(y_avx_m16[i] - y_avx_m1[i]));
+      }
+      AXD_EXPECT(max_avx_ref < 5e-4f && max_avx_sca < 1e-5f && max_m1_m16 == 0.0f,
+                 "FITQ 2.0 packed_linear_a8_cpu matches FP64 reference, Scalar, and M=1 vs M=16 invariance");
+    }
+
+    // 2) plain8 linear (AVX2 vs Scalar vs FP64 reference, Block-128 A8, rot_out=128)
+    {
+      std::vector<uint8_t> u8_w(static_cast<size_t>(N) * K);
+      for (uint8_t& b : u8_w) b = static_cast<uint8_t>(rng() & 0xFFu);
+      std::vector<float> y_rot_ref(static_cast<size_t>(M) * N, 0.0f);
+      for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < N; ++r) {
+          double acc = 0.0;
+          const double sr = static_cast<double>(s_row[static_cast<size_t>(r)]);
+          for (int k = 0; k < K; ++k) {
+            const int8_t qs = static_cast<int8_t>(u8_w[static_cast<size_t>(r) * K + k] ^ 0x80u);
+            acc += (static_cast<double>(qs) * sr) * x_q_f64[static_cast<size_t>(m) * K + k];
+          }
+          y_rot_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+        }
+      }
+      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+      unrotate_activations_fp64_to_fp32(y_rot_ref.data(), M, N, out_signs.data(), rot_out, y_ref.data());
+
+      std::vector<float> y_avx(static_cast<size_t>(M) * N, 0.0f), y_sca(static_cast<size_t>(M) * N, 0.0f);
+      plain8_linear_a8_cpu(u8_w.data(), s_row.data(), out_signs.data(), rot_out, a8_blk,
+                           x_i8_sca.data(), sc_sca.data(), M, N, K, false, y_avx.data(), CpuIsa::Avx2, 2);
+      plain8_linear_a8_cpu(u8_w.data(), s_row.data(), out_signs.data(), rot_out, a8_blk,
+                           x_i8_sca.data(), sc_sca.data(), M, N, K, false, y_sca.data(), CpuIsa::Scalar, 1);
+      float d_ref = 0.0f, d_sca = 0.0f;
+      for (size_t i = 0; i < y_ref.size(); ++i) {
+        d_ref = std::max(d_ref, std::fabs(y_avx[i] - y_ref[i]));
+        d_sca = std::max(d_sca, std::fabs(y_avx[i] - y_sca[i]));
+      }
+      AXD_EXPECT(d_ref < 5e-4f && d_sca < 1e-5f, "FITQ 2.0 plain8_linear_a8_cpu matches FP64 reference and Scalar");
+    }
+
+    // 3) packedrow (with tail ring d=320) & int8row lookup decoders
+    {
+      constexpr int d = 320;  // 256 full + 64 tail ring!
+      constexpr int V_rows = 4;
+      const uint16_t f16_half = 0x3800u;  // 0.5 in IEEE-754 FP16
+      std::vector<uint16_t> scales(V_rows, f16_half);
+
+      // int8row
+      std::vector<uint8_t> u8_emb(static_cast<size_t>(V_rows) * d);
+      for (uint8_t& b : u8_emb) b = static_cast<uint8_t>(rng() & 0xFFu);
+      std::vector<float> got_i8(d);
+      decode_int8row_row_cpu(u8_emb.data(), scales.data(), 2, d, got_i8.data(), 2.0f);
+      float max_i8_err = 0.0f;
+      for (int c = 0; c < d; ++c) {
+        const float exp_v = (static_cast<float>(u8_emb[2u * d + c]) - 128.0f) * 0.5f * 2.0f;
+        max_i8_err = std::max(max_i8_err, std::fabs(got_i8[static_cast<size_t>(c)] - exp_v));
+      }
+      AXD_EXPECT(max_i8_err < 1e-6f, "FITQ 2.0 decode_int8row_row_cpu matches exact reference");
+
+      // packedrow (fq4 and fq6 with tail ring 64)
+      for (Fitq2Code c : {Fitq2Code::FQ4, Fitq2Code::FQ6}) {
+        const auto cs = fitq2_code_spec_value(c);
+        const int rw = row_words(d, cs);
+        const float unit = default_unit_f32(cs);
+        std::vector<uint32_t> pr_streams(static_cast<size_t>(V_rows) * rw);
+        for (uint32_t& w : pr_streams) w = rng();
+        std::vector<float> got_pr(d);
+        decode_packedrow_row_cpu(static_cast<uint8_t>(c), pr_streams.data(), scales.data(), unit, 1, d, got_pr.data(), 1.5f);
+        uint8_t q_full[256], q_tail[64];
+        const uint32_t* row_p = pr_streams.data() + rw;
+        decode_ring(row_p, 256, cs, q_full);
+        decode_ring(row_p + cs.W, 64, cs, q_tail);
+        float max_pr_err = 0.0f;
+        for (int j = 0; j < 256; ++j) {
+          const float exp_v = ((static_cast<float>(q_full[j]) - cs.centre) * unit) * 0.5f * 1.5f;
+          max_pr_err = std::max(max_pr_err, std::fabs(got_pr[static_cast<size_t>(j)] - exp_v));
+        }
+        for (int j = 0; j < 64; ++j) {
+          const float exp_v = ((static_cast<float>(q_tail[j]) - cs.centre) * unit) * 0.5f * 1.5f;
+          max_pr_err = std::max(max_pr_err, std::fabs(got_pr[static_cast<size_t>(256 + j)] - exp_v));
+        }
+        AXD_EXPECT(max_pr_err < 1e-5f, "FITQ 2.0 decode_packedrow_row_cpu (full + tail ring) matches exact reference");
+      }
+    }
+
+    // 4) Fitq2DenseFfnCpuPool multi-threaded async FFN offload parity (SwiGLU + GeGLU, M=1 & M=8)
+    {
+      constexpr int H = 128;
+      constexpr int N_cpu = 128;
+      constexpr int R_m = 8;
+      const auto cs = fitq2_code_spec_value(Fitq2Code::FQ4);
+      const float unit = default_unit_f32(cs);
+      const size_t n_tiles_gu = static_cast<size_t>(H / 16) * (N_cpu / 16);
+      const size_t n_tiles_dn = static_cast<size_t>(N_cpu / 16) * (H / 16);
+      std::vector<uint32_t> w_g(n_tiles_gu * cs.W), w_u(n_tiles_gu * cs.W), w_d(n_tiles_dn * cs.W);
+      for (uint32_t& w : w_g) w = rng();
+      for (uint32_t& w : w_u) w = rng();
+      for (uint32_t& w : w_d) w = rng();
+      std::vector<float> sr_g(N_cpu, 0.08f), sr_u(N_cpu, 0.07f), sr_d(H, 0.06f);
+      std::vector<uint32_t> dn_sin(N_cpu / 32, 0xA55A1234u), dn_sout(H / 32, 0x3C99F00Fu);
+
+      std::vector<float> x_in(static_cast<size_t>(R_m) * H);
+      for (float& v : x_in) v = nd(rng);
+      std::vector<int8_t> xi8(static_cast<size_t>(R_m) * H);
+      std::vector<float> xsc(R_m), xws(R_m);
+      std::vector<int32_t> xsu(R_m);
+      rot_a8_cpu(x_in.data(), nullptr, R_m, H, 128, 128, xi8.data(), xsc.data(), xsu.data(), xws.data(), CpuIsa::Avx2);
+
+      Fitq2DenseFfnCpuPool pool(2, CpuIsa::Avx2);
+      Fitq2DenseFfnCpuPool pool_auto(0, CpuIsa::Avx2);  // Auto-resolve hardware threads (never clamp 0 -> 1 on multi-core)
+      for (bool is_geglu : {false, true}) {
+        std::vector<float> y_pool(static_cast<size_t>(R_m) * H, 0.0f);
+        DenseFfnJob2 job{};
+        job.gate_streams = w_g.data(); job.gate_s_row = sr_g.data(); job.gate_unit = unit;
+        job.gate_code = static_cast<uint8_t>(cs.code); job.gate_rot_out = 1;
+        job.up_streams = w_u.data(); job.up_s_row = sr_u.data(); job.up_unit = unit;
+        job.up_code = static_cast<uint8_t>(cs.code); job.up_rot_out = 1;
+        job.dn_streams = w_d.data(); job.dn_s_row = sr_d.data(); job.dn_out_signs = dn_sout.data();
+        job.dn_sign_in = dn_sin.data(); job.dn_unit = unit; job.dn_code = static_cast<uint8_t>(cs.code);
+        job.dn_rot_in = 128; job.dn_rot_out = 128;
+        job.x_i8 = xi8.data(); job.x_scale = xsc.data(); job.x_sum = xsu.data(); job.x_wsum = xws.data();
+        job.R = R_m; job.n_embd = H; job.n_cpu = N_cpu; job.a8_block_size = 128;
+        job.is_geglu = is_geglu; job.has_gate = true; job.apply_dn_rot_out = true;
+        job.y_out = y_pool.data();
+        pool.submit(job);
+        const double ms = pool.wait();
+
+        std::vector<float> y_auto(static_cast<size_t>(R_m) * H, 0.0f);
+        DenseFfnJob2 job_auto = job;
+        job_auto.y_out = y_auto.data();
+        pool_auto.submit(job_auto);
+        const double ms_auto = pool_auto.wait();
+
+        // Single-threaded reference pipeline
+        std::vector<float> g_ref(static_cast<size_t>(R_m) * N_cpu), u_ref(static_cast<size_t>(R_m) * N_cpu);
+        packed_linear_a8_cpu(job.gate_code, w_g.data(), sr_g.data(), nullptr, unit, 1, 128,
+                             xi8.data(), xsc.data(), xsu.data(), xws.data(), R_m, N_cpu, H, false, g_ref.data(), CpuIsa::Scalar, 1);
+        packed_linear_a8_cpu(job.up_code, w_u.data(), sr_u.data(), nullptr, unit, 1, 128,
+                             xi8.data(), xsc.data(), xsu.data(), xws.data(), R_m, N_cpu, H, false, u_ref.data(), CpuIsa::Scalar, 1);
+        std::vector<float> act(static_cast<size_t>(R_m) * N_cpu);
+        for (size_t i = 0; i < act.size(); ++i) {
+          const float g = g_ref[i];
+          if (is_geglu) {
+            constexpr float kC = 0.79788456080286535588f;
+            act[i] = 0.5f * g * (1.0f + std::tanh(kC * (g + 0.044715f * g * g * g))) * u_ref[i];
+          } else {
+            act[i] = (g / (1.0f + std::exp(-g))) * u_ref[i];
+          }
+        }
+        std::vector<int8_t> ai8(static_cast<size_t>(R_m) * N_cpu);
+        std::vector<float> asc(R_m), aws(R_m);
+        std::vector<int32_t> asu(R_m);
+        rot_a8_cpu(act.data(), dn_sin.data(), R_m, N_cpu, 128, 128, ai8.data(), asc.data(), asu.data(), aws.data(), CpuIsa::Scalar);
+        std::vector<float> y_ref(static_cast<size_t>(R_m) * H, 0.0f);
+        packed_linear_a8_cpu(job.dn_code, w_d.data(), sr_d.data(), dn_sout.data(), unit, 128, 128,
+                             ai8.data(), asc.data(), asu.data(), aws.data(), R_m, H, N_cpu, false, y_ref.data(), CpuIsa::Scalar, 1);
+
+        float max_ffn_diff = 0.0f;
+        float max_auto_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+          max_ffn_diff = std::max(max_ffn_diff, std::fabs(y_pool[i] - y_ref[i]));
+          max_auto_diff = std::max(max_auto_diff, std::fabs(y_auto[i] - y_pool[i]));
+        }
+        AXD_EXPECT(ms >= 0.0 && ms_auto >= 0.0 && max_ffn_diff < 5e-4f && max_auto_diff < 1e-6f,
+                   "FITQ 2.0 Fitq2DenseFfnCpuPool async SwiGLU/GeGLU (explicit & auto threads) matches scalar reference");
+      }
+    }
+
+    // 5) `input_major` row-slice & col-slice helpers (`axd::fitq::copy_packed_row_slice` / `copy_packed_col_slice`)
+    {
+      const auto cs = fitq2_code_spec_value(Fitq2Code::FQ4);
+      axd::fitq::Fitq1MatrixView mv{};
+      mv.is_fitq2 = true;
+      mv.input_major = true;
+      mv.kind = vx::fitq::StorageKind::Packed;
+      mv.code = static_cast<uint8_t>(cs.code);
+      mv.nrows = 64;  // 4 row tiles
+      mv.ncols = 48;  // 3 col tiles
+      mv.tile_words = cs.W;
+      std::vector<uint32_t> full_streams(static_cast<size_t>(3 * 4) * cs.W);
+      for (int kt = 0; kt < 3; ++kt) {
+        for (int nt = 0; nt < 4; ++nt) {
+          for (int w = 0; w < cs.W; ++w) {
+            full_streams[(static_cast<size_t>(kt) * 4 + nt) * cs.W + w] =
+                static_cast<uint32_t>((kt << 16) | (nt << 8) | w);
+          }
+        }
+      }
+      std::vector<float> full_srow(64);
+      for (int r = 0; r < 64; ++r) full_srow[static_cast<size_t>(r)] = 1.0f + 0.1f * static_cast<float>(r);
+      mv.streams = full_streams.data();
+      mv.s_row_f32 = full_srow.data();
+
+      std::vector<uint32_t> rslice(static_cast<size_t>(3 * 2) * cs.W, 0u);
+      std::vector<float> sr_slice(32, 0.0f);
+      axd::fitq::copy_packed_row_slice(mv, 16, 32, rslice.data(), nullptr, nullptr, sr_slice.data());
+      bool r_ok = true;
+      for (int kt = 0; kt < 3; ++kt) {
+        for (int nt = 0; nt < 2; ++nt) {
+          for (int w = 0; w < cs.W; ++w) {
+            const uint32_t expect = static_cast<uint32_t>((kt << 16) | ((nt + 1) << 8) | w);
+            if (rslice[(static_cast<size_t>(kt) * 2 + nt) * cs.W + w] != expect) r_ok = false;
+          }
+        }
+      }
+      for (int r = 0; r < 32; ++r) {
+        if (sr_slice[static_cast<size_t>(r)] != full_srow[static_cast<size_t>(16 + r)]) r_ok = false;
+      }
+      std::vector<uint32_t> cslice(static_cast<size_t>(2 * 4) * cs.W, 0u);
+      axd::fitq::copy_packed_col_slice(mv, 16, 32, cslice.data(), nullptr);
+      bool c_ok = true;
+      for (int kt = 0; kt < 2; ++kt) {
+        for (int nt = 0; nt < 4; ++nt) {
+          for (int w = 0; w < cs.W; ++w) {
+            const uint32_t expect = static_cast<uint32_t>(((kt + 1) << 16) | (nt << 8) | w);
+            if (cslice[(static_cast<size_t>(kt) * 4 + nt) * cs.W + w] != expect) c_ok = false;
+          }
+        }
+      }
+      AXD_EXPECT(r_ok && c_ok, "FITQ 2.0 input_major copy_packed_row_slice & copy_packed_col_slice are bit-exact");
+    }
+  }
+
+  std::printf(" [PASS] FITQ 2.0 Dense CPU AVX2 (all 15 fq0p5..fq6 + plain8 + packedrow/int8row + Block-128 A8 + FfnCpuPool + input_major slice)\n");
+}
+
 }  // namespace
+
+#if defined(AXD_HAVE_CUDA)
+static void test_ddtree_draft_depths() {
+  using namespace axd::spec;
+
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 1) == 1, "DDTree depth cap: window 1");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 2) == 1, "DDTree depth cap: window 2");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 3) == 2, "DDTree depth cap: window 3");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 8) == 7, "DDTree depth cap: window 8");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 15) == 14, "DDTree depth cap: window 15");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 16) == 0, "DDTree depth cap: window 16");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 17) == 0, "DDTree depth cap: window 17");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 32) == 0, "DDTree depth cap: window 32");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(8, 4) == 3, "DDTree depth cap: block 8, window 4");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(8, 8) == 0, "DDTree depth cap: block 8, window 8");
+  AXD_EXPECT(dflash2::volta_q4k_mmq(false), "Volta Q4_K MMQ enabled for FP16 KV");
+  const char* mmq_env = std::getenv("AXD_VOLTA_Q4K_MMQ_INT8");
+  AXD_EXPECT(dflash2::volta_q4k_mmq(true) == (mmq_env && std::string_view(mmq_env) == "1"),
+             "Volta Q4_K MMQ requires an explicit INT8 opt-in");
+  AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(0), "Volta Q4_K prompt rows: zero is false");
+  AXD_EXPECT(dflash2::volta_q4k_prompt_tc(1), "Volta Q4_K prompt rows: one is true");
+  AXD_EXPECT(dflash2::volta_q4k_prompt_tc(128), "Volta Q4_K prompt rows: 128 is true");
+  AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(129), "Volta Q4_K prompt rows: 129 is false");
+  AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(4096), "Volta Q4_K prompt rows: 4096 is false");
+  AXD_EXPECT(dflash2::auto_slot_window(1, 1) == 1, "INT8 Q4_K auto rows: target only");
+  AXD_EXPECT(dflash2::auto_slot_window(1, 2) == 1, "INT8 Q4_K auto rows: target-only batch");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 0) == 8, "Volta Q4_K auto rows: active 0");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 1) == 8, "Volta Q4_K auto rows: active 1");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 2) == 4, "Volta Q4_K auto rows: active 2");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 3) == 2, "Volta Q4_K auto rows: active 3");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 4) == 2, "Volta Q4_K auto rows: active 4");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 5) == 1, "Volta Q4_K auto rows: active 5");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 16) == 1, "Volta Q4_K auto rows: active 16");
+
+  auto full = std::make_unique<DFlashDdTreeCandidates>();
+  auto cut = std::make_unique<DFlashDdTreeCandidates>();
+  std::mt19937 rng(20261226);
+  std::uniform_int_distribution<int> random_id(0, 4095);
+  std::normal_distribution<float> unary_noise(0.0f, 2.0f);
+  std::normal_distribution<float> compat_noise(0.0f, 1.0f);
+  std::uniform_real_distribution<float> mass_dist(0.5f, 1.0f);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  int deep_count = 0;
+  int branched_count = 0;
+  const int windows[] = {2, 3, 4, 6, 8, 12, 15, 16, 24, 32};
+
+  for (int round = 0; round < 200; ++round) {
+    full->depth = 15;
+    full->top_k = 16;
+    full->has_compat = 1;
+    const float first_bonus = round % 4 < 2 ? 14.0f : (round % 4 == 2 ? 3.0f : 0.0f);  // deep chains .. wide trees
+    for (int d = 0; d < full->depth; ++d) {
+      full->row_mass[d] = mass_dist(rng);
+      for (int c = 0; c < full->top_k; ++c) {
+        const int index = d * full->top_k + c;
+        full->cand_ids[index] = c * 4096 + random_id(rng);
+        float unary = unary_noise(rng);
+        if (c == 0) unary += first_bonus;
+        full->cand_unary[index] = unary;
+      }
+      for (int p = 0; p <= full->top_k; ++p) {
+        for (int c = 0; c < full->top_k; ++c) {
+          full->compat[((d * (full->top_k + 1) + p) * full->top_k) + c] = compat_noise(rng);
+        }
+      }
+    }
+
+    for (int w : windows) {
+      *cut = *full;
+      const int n = dflash2::ddtree_draft_depths(16, w);
+      if (n != 0) {
+        cut->depth = n;
+        for (int d = n; d < full->depth; ++d) {
+          for (int c = 0; c < full->top_k; ++c) {
+            cut->cand_ids[d * full->top_k + c] = -1;
+            cut->cand_unary[d * full->top_k + c] = nan;
+          }
+          cut->row_mass[d] = nan;
+          for (int p = 0; p <= full->top_k; ++p) {
+            for (int c = 0; c < full->top_k; ++c) {
+              cut->compat[((d * (full->top_k + 1) + p) * full->top_k) + c] = nan;
+            }
+          }
+        }
+      }
+
+      DFlashProposal df_prop;
+      df_prop.n_draft = 15;
+      DFlashTreeBuildInput input;
+      input.win_budget = w;
+      input.greedy = round % 2 == 0;
+      input.temperature = input.greedy ? 0.0f : 0.8f;
+      input.cur_tok = 7;
+      input.sel_top_k = 16;
+      input.ddtree = full.get();
+
+      axd::engine::TreeWindow full_tree;
+      std::vector<JsonGrammarState> full_states;
+      std::vector<int32_t> full_stoch;
+      int full_primary = 0;
+      int full_leaf = -1;
+      int full_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          full_tree, full_states, full_stoch, full_primary, full_leaf, full_step);
+
+      input.ddtree = cut.get();
+      df_prop.n_draft = n == 0 ? 15 : n;
+      axd::engine::TreeWindow cut_tree;
+      std::vector<JsonGrammarState> cut_states;
+      std::vector<int32_t> cut_stoch;
+      int cut_primary = 0;
+      int cut_leaf = -1;
+      int cut_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          cut_tree, cut_states, cut_stoch, cut_primary, cut_leaf, cut_step);
+
+      AXD_EXPECT(full_tree.tokens == cut_tree.tokens && full_tree.parent == cut_tree.parent &&
+                     full_stoch == cut_stoch && full_primary == cut_primary,
+                 "DDTree depth cap leaves the verification tree unchanged");
+      AXD_EXPECT(cut_tree.tokens.size() <= static_cast<size_t>(w),
+                 "DDTree verification tree respects the window budget");
+
+      if (w >= 8 && cut_primary == w - 1) ++deep_count;
+      for (size_t i = 1; i < cut_tree.parent.size(); ++i) {
+        if (cut_tree.parent[i] != static_cast<int32_t>(i - 1)) {
+          ++branched_count;
+          break;
+        }
+      }
+
+      input.win_budget = std::max(2, w - 3);
+      input.ddtree = full.get();
+      df_prop.n_draft = 15;
+      axd::engine::TreeWindow remaining_full_tree;
+      std::vector<JsonGrammarState> remaining_full_states;
+      std::vector<int32_t> remaining_full_stoch;
+      int remaining_full_primary = 0;
+      int remaining_full_leaf = -1;
+      int remaining_full_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          remaining_full_tree, remaining_full_states, remaining_full_stoch,
+          remaining_full_primary, remaining_full_leaf, remaining_full_step);
+
+      input.ddtree = cut.get();
+      df_prop.n_draft = n == 0 ? 15 : n;
+      axd::engine::TreeWindow remaining_cut_tree;
+      std::vector<JsonGrammarState> remaining_cut_states;
+      std::vector<int32_t> remaining_cut_stoch;
+      int remaining_cut_primary = 0;
+      int remaining_cut_leaf = -1;
+      int remaining_cut_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          remaining_cut_tree, remaining_cut_states, remaining_cut_stoch,
+          remaining_cut_primary, remaining_cut_leaf, remaining_cut_step);
+
+      AXD_EXPECT(remaining_full_tree.tokens == remaining_cut_tree.tokens &&
+                     remaining_full_tree.parent == remaining_cut_tree.parent &&
+                     remaining_full_stoch == remaining_cut_stoch &&
+                     remaining_full_primary == remaining_cut_primary,
+                 "DDTree depth cap leaves the remaining-token tree unchanged");
+    }
+  }
+
+  AXD_EXPECT(deep_count > 0, "DDTree test sees chains of the full window depth");
+  AXD_EXPECT(branched_count > 0, "DDTree test sees branched trees");
+  std::printf(" [PASS] DDTree draft depth cap (tree unchanged for windows 2..32)\n");
+}
+#endif
+
+void test_xq_v22_cpu_avx2_and_dflash_state() {
+  using namespace axd::kern::cpu;
+  const int N = 32;   // multiple of 16 for TXQ
+  const int K = 256;  // multiple of 128
+  const int M = 16;
+
+  std::mt19937 rng(4242u);
+  std::normal_distribution<float> nd(0.0f, 0.25f);
+  std::vector<float> x(static_cast<size_t>(M) * K);
+  for (float& v : x) v = nd(rng);
+
+  auto fill_xq_blocks = [](uint32_t tp, int nrows, int ncols, std::vector<uint8_t>& buf, uint32_t seed) {
+    const size_t rb = vx::quant::row_bytes(tp, ncols);
+    buf.resize(static_cast<size_t>(nrows) * rb);
+    const int nb_loc = ncols / 128;
+    const size_t bb = rb / static_cast<size_t>(nb_loc);
+    uint32_t s = seed;
+    for (int r = 0; r < nrows; ++r) {
+      for (int b = 0; b < nb_loc; ++b) {
+        uint8_t* blk = buf.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bb;
+        // Valid positive FP16 scale in ~[0.0156, 0.0468]
+        const uint16_t sc16 = static_cast<uint16_t>(0x2400u + (((r * 13 + b * 7 + static_cast<int>(seed)) & 7) << 8));
+        blk[0] = static_cast<uint8_t>(sc16 & 0xFFu);
+        blk[1] = static_cast<uint8_t>((sc16 >> 8) & 0xFFu);
+        for (size_t i = 2; i < bb; ++i) {
+          s = s * 1664525u + 1013904223u;
+          blk[i] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+        }
+      }
+    }
+  };
+
+  const uint32_t xq_types[] = {
+      static_cast<uint32_t>(vx::GgmlType::VXQ_T4F),
+      static_cast<uint32_t>(vx::GgmlType::VXQ_T6),
+      static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F),
+      static_cast<uint32_t>(vx::GgmlType::ATXQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::ATXQ_T6),
+      static_cast<uint32_t>(vx::GgmlType::TXQ_T3),
+      static_cast<uint32_t>(vx::GgmlType::TXQ_T2),
+  };
+
+  for (uint32_t tp : xq_types) {
+    const size_t rb = vx::quant::row_bytes(tp, K);
+    std::vector<uint8_t> w_q(static_cast<size_t>(N) * rb);
+    std::vector<float> row_scales;
+    if (vx::ggml_is_txq(tp)) {
+      row_scales.resize(static_cast<size_t>(N));
+      for (int r = 0; r < N; ++r) row_scales[static_cast<size_t>(r)] = 0.02f + 0.001f * static_cast<float>(r % 7);
+      // Fill deterministic non-zero TXQ tile bytes
+      for (size_t i = 0; i < w_q.size(); ++i) w_q[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    } else {
+      fill_xq_blocks(tp, N, K, w_q, 1001u + tp);
+    }
+
+    // Golden reference matmul
+    std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> w_row(static_cast<size_t>(K));
+    for (int r = 0; r < N; ++r) {
+      if (vx::ggml_is_txq(tp)) {
+        vx::quant::dequant_txq_row(tp, w_q.data(), row_scales[static_cast<size_t>(r)], K, r, w_row.data());
+      } else {
+        vx::quant::dequant_row(tp, w_q.data() + static_cast<size_t>(r) * rb, K, w_row.data());
+      }
+      for (int m = 0; m < M; ++m) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += static_cast<double>(w_row[static_cast<size_t>(k)]) * x[static_cast<size_t>(m) * K + k];
+        y_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+      }
+    }
+
+    const float* rs_ptr = row_scales.empty() ? nullptr : row_scales.data();
+    std::vector<float> y_ex(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_i8_m16(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_i8_m1(static_cast<size_t>(N), 0.0f);
+    dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x.data(), K, M, y_ex.data(), N, false, /*exact_fp32=*/true, 1.0f, rs_ptr);
+    dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x.data(), K, M, y_i8_m16.data(), N, false, /*exact_fp32=*/false, 1.0f, rs_ptr);
+    dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x.data(), K, 1, y_i8_m1.data(), N, false, /*exact_fp32=*/false, 1.0f, rs_ptr);
+
+    auto rel_l2 = [](const float* a, const float* b, size_t n) {
+      double e = 0.0, s = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        e += d * d; s += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+      }
+      return std::sqrt(e / std::max(s, 1e-30));
+    };
+    double max_m1_m16 = 0.0;
+    for (int r = 0; r < N; ++r) {
+      max_m1_m16 = std::max(max_m1_m16, std::fabs(static_cast<double>(y_i8_m1[r]) - static_cast<double>(y_i8_m16[r])));
+    }
+    const double e_ex = rel_l2(y_ex.data(), y_ref.data(), y_ref.size());
+    const double e_i8 = rel_l2(y_i8_m16.data(), y_ref.data(), y_ref.size());
+    AXD_EXPECT(e_ex < 1e-5, "CPU AVX2 XQ v2.2 exact_fp32 matches golden reference");
+    AXD_EXPECT(e_i8 < 1.5e-2, "CPU AVX2 XQ v2.2 vpmaddubsw matches golden reference");
+    AXD_EXPECT(max_m1_m16 == 0.0, "CPU AVX2 XQ v2.2 M=1 vs M=16 is bit-exact invariant");
+
+    // Pre-unpacked CpuFfnPool test (128x256 FFN -> 256)
+    const int FFN_D = 128;
+    const int FFN_H = 128;
+    const size_t rb_gu = vx::quant::row_bytes(tp, FFN_D);
+    const size_t rb_dn = vx::quant::row_bytes(tp, FFN_H);
+    std::vector<uint8_t> wg(static_cast<size_t>(FFN_H) * rb_gu), wu(static_cast<size_t>(FFN_H) * rb_gu), wd(static_cast<size_t>(FFN_D) * rb_dn);
+    std::vector<float> g_rs, u_rs, d_rs;
+    if (vx::ggml_is_txq(tp)) {
+      g_rs.assign(FFN_H, 0.025f); u_rs.assign(FFN_H, 0.03f); d_rs.assign(FFN_D, 0.02f);
+      for (size_t i = 0; i < wg.size(); ++i) { wg[i] = static_cast<uint8_t>((i * 37u + 5u) & 0xFFu); wu[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu); }
+      for (size_t i = 0; i < wd.size(); ++i) wd[i] = static_cast<uint8_t>((i * 61u + 3u) & 0xFFu);
+    } else {
+      fill_xq_blocks(tp, FFN_H, FFN_D, wg, 2001u + tp);
+      fill_xq_blocks(tp, FFN_H, FFN_D, wu, 3001u + tp);
+      fill_xq_blocks(tp, FFN_D, FFN_H, wd, 4001u + tp);
+    }
+    std::vector<int8_t> g_s8(FFN_H * FFN_D), u_s8(FFN_H * FFN_D), d_s8(FFN_D * FFN_H);
+    std::vector<float> g_d(FFN_H * (FFN_D / 128)), u_d(FFN_H * (FFN_D / 128)), d_d(FFN_D * (FFN_H / 128));
+    unpack_fitq_rows_to_i8(tp, wg.data(), rb_gu, FFN_H, FFN_D, g_s8.data(), g_d.data(), g_rs.empty() ? nullptr : g_rs.data());
+    unpack_fitq_rows_to_i8(tp, wu.data(), rb_gu, FFN_H, FFN_D, u_s8.data(), u_d.data(), u_rs.empty() ? nullptr : u_rs.data());
+    unpack_fitq_rows_to_i8(tp, wd.data(), rb_dn, FFN_D, FFN_H, d_s8.data(), d_d.data(), d_rs.empty() ? nullptr : d_rs.data());
+
+    CpuNumaStripe st{};
+    st.numa_node = -1;
+    st.p1_r0 = 0; st.p1_r1 = FFN_H; st.p2_r0 = 0; st.p2_r1 = FFN_D;
+    st.gate = wg.data(); st.up = wu.data(); st.down = wd.data();
+    st.gate_s8 = g_s8.data(); st.gate_d = g_d.data();
+    st.up_s8 = u_s8.data(); st.up_d = u_d.data();
+    st.down_s8 = d_s8.data(); st.down_d = d_d.data();
+
+    CpuFfnSlice sl{};
+    sl.type = tp; sl.gate_type = tp; sl.up_type = tp; sl.down_type = tp;
+    sl.has_gate = true; sl.n_embd = FFN_D; sl.n_cpu = FFN_H;
+    sl.rb_gu = rb_gu; sl.rb_gate = rb_gu; sl.rb_up = rb_gu; sl.rb_down = rb_dn;
+    sl.gate = wg.data(); sl.up = wu.data(); sl.down = wd.data();
+    sl.stripes = &st; sl.num_stripes = 1;
+    sl.gate_row_scales = g_rs.empty() ? nullptr : g_rs.data();
+    sl.up_row_scales = u_rs.empty() ? nullptr : u_rs.data();
+    sl.down_row_scales = d_rs.empty() ? nullptr : d_rs.data();
+
+    const int FM = 8;
+    std::vector<float> fx(static_cast<size_t>(FM) * FFN_D);
+    for (float& v : fx) v = nd(rng);
+    std::vector<float> y_pool_ex(static_cast<size_t>(FM) * FFN_D, 0.0f);
+    std::vector<float> y_pool_fast(static_cast<size_t>(FM) * FFN_D, 0.0f);
+    std::vector<float> y_pool_m1(static_cast<size_t>(FFN_D), 0.0f);
+    CpuFfnPool pool_ex(2, {}, /*exact_fp32=*/true);
+    pool_ex.compute_sync(axd::model::ActKind::SwiGLU, sl, fx.data(), FFN_D, FM, y_pool_ex.data(), FFN_D);
+    CpuFfnPool pool_fast(2, {}, /*exact_fp32=*/false);
+    pool_fast.compute_sync(axd::model::ActKind::SwiGLU, sl, fx.data(), FFN_D, FM, y_pool_fast.data(), FFN_D);
+    pool_fast.compute_sync(axd::model::ActKind::SwiGLU, sl, fx.data(), FFN_D, 1, y_pool_m1.data(), FFN_D);
+    const double e_pool = rel_l2(y_pool_fast.data(), y_pool_ex.data(), y_pool_ex.size());
+    double max_pm1 = 0.0;
+    for (int i = 0; i < FFN_D; ++i) max_pm1 = std::max(max_pm1, std::fabs(static_cast<double>(y_pool_m1[i]) - static_cast<double>(y_pool_fast[i])));
+    AXD_EXPECT(e_pool < 2.5e-2, "CpuFfnPool pre-unpacked XQ v2.2 AVX2 matches exact FP32 FFN");
+    AXD_EXPECT(max_pm1 == 0.0, "CpuFfnPool XQ v2.2 M=1 vs M=8 is bit-exact invariant");
+  }
+
+  // Verify DFlash shared activation state machine populates d_xq for XQ v2.2 on Volta WMMA
+  {
+    using namespace axd::spec;
+    DFlashSharedActState dst{};
+    const auto p_atxq = plan_dflash_shared_act(static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F),
+                                               /*use_wmma_fp16=*/true, /*fitq_uses_wmma=*/true,
+                                               /*has_d_xq=*/true, dst, false, 16, /*need_xq_on_wmma=*/true);
+    AXD_EXPECT(p_atxq.run_quant_act && !p_atxq.quant_vtq_r64 &&
+                   dst.f16 == DFlashActF16Kind::FitqRot128 && dst.xq == DFlashActXqKind::Fitq,
+               "DFlash shared act state populates BOTH FitqRot128 and Fitq d_xq for XQ v2.2 on Volta WMMA");
+  }
+
+  // Verify dense_planner allows CPU AVX2 offload for overflowing XQ v2.2 models
+  {
+    const auto muse_atxq = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F),
+        static_cast<uint32_t>(vx::GgmlType::ATXQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F));
+    auto hw_3060 = axd::plan::make_preset_card("rtx3060-12g");
+    axd::plan::PlanOptions po;
+    po.max_context = 4096;
+    const auto sp_atxq = axd::plan::build_split_plan(muse_atxq, hw_3060, po);
+    AXD_EXPECT(sp_atxq.host_avx2_ram_bytes > 0, "dense_planner routes XQ v2.2 overflow to Dual-NUMA CPU AVX2 + PCIe DMA");
+  }
+  std::printf(" [PASS] XQ v2.2 CPU AVX2 (VXQ/ATXQ/TXQ bit-exact M=1..16), CpuFfnPool, Planner & DFlash State\n");
+}
 
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -4862,6 +5632,7 @@ int main() {
     test_dense_multimodel_rope_and_presets();
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
+    test_muse_gguf_rope();
     test_v070_commercial_features();
     test_v040_usability_suite();
     test_engram_adapter_vxeg_and_tree_gather();
@@ -4869,10 +5640,13 @@ int main() {
     test_v101_codex_r1_fixes();
     test_v101_codex_r3_lane2_fixes();
     test_v101_codex_r3_lane1_fixes();
+    test_xq_v22_cpu_avx2_and_dflash_state();
+    test_fitq2_dense_avx2_and_discovery();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
     test_v083_ddtree_pairwise_and_temp_unbiasedness();
+    test_ddtree_draft_depths();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

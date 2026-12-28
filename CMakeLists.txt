@@ -1,6 +1,6 @@
-# Auto-generated from CUDAXceed v1.0.1 SSOT via scripts/export_fork.py (amperexceed-dense)
+# Auto-generated from CUDAXceed v1.1.0 SSOT via scripts/export_fork.py (amperexceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(AmpereXceedDense VERSION 1.0.1 LANGUAGES CXX)
+project(AmpereXceedDense VERSION 1.1.0 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -164,7 +164,7 @@ if(AXD_CUDA)
     )
     if(_xceed_nvsmi_rc EQUAL 0 AND _xceed_nvsmi_out MATCHES "([0-9]+)\.([0-9]+)")
       set(_xceed_cc "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
-      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
+      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "103" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
         set(_XCEED_NATIVE_SM "${_xceed_cc}a-real")
       else()
         set(_XCEED_NATIVE_SM "${_xceed_cc}-real")
@@ -305,6 +305,7 @@ add_library(axdhost STATIC
   src/gguf/gguf.cpp
   src/gguf/gguf_writer.cpp
   src/fitq/fitq_file.cpp
+  src/fitq/fitq2_file.cpp
   src/fitq/fitq_dense_model.cpp
   src/probe/probe_host.cpp
   src/quant/dequant.cpp
@@ -317,6 +318,7 @@ add_library(axdhost STATIC
   src/engine/kv_page_pool.cpp
   src/kern/cpu_fitq_avx2.cpp
   src/kern/cpu_fitq1_avx2.cpp
+  src/kern/cpu_fitq2_avx2.cpp
   src/spec/batch_scheduler_core.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
@@ -338,12 +340,14 @@ else()
 endif()
 
 if(AXD_CUDA)
-  target_compile_definitions(axdhost PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
+  target_compile_definitions(axdhost PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
   add_library(axdcuda STATIC
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
+    src/quant/xq_encoder.cu
     src/kern/gpu_fitq1.cu
+    src/kern/gpu_fitq2.cu
     src/engine/hybrid_engine.cu
     src/engine/fitq1_engine_backend.cu
     src/engine/fitq1_tp2_backend.cu
@@ -355,7 +359,7 @@ if(AXD_CUDA)
     src/spec/batch_scheduler.cpp
     src/cli/axd_kcheck.cu
   )
-  target_compile_definitions(axdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="ampere,portable" CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
+  target_compile_definitions(axdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="ampere,portable" CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
   if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
     target_compile_definitions(axdcuda PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\"${CUDAToolkit_LIBRARY_DIR}\"")
   endif()

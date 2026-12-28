@@ -38,6 +38,24 @@ constexpr std::array kTypes = {
     GgmlTypeInfo{GgmlType::VTQ_T3, "VTQ_T3", 128, 50},          GgmlTypeInfo{GgmlType::VTQ_T3P5, "VTQ_T3P5", 128, 58},
     GgmlTypeInfo{GgmlType::VTQ_T4, "VTQ_T4", 128, 66},          GgmlTypeInfo{GgmlType::VTQ_T5, "VTQ_T5", 128, 82},
     GgmlTypeInfo{GgmlType::MXFP8, "MXFP8", 32, 33},
+    GgmlTypeInfo{GgmlType::VXQ_T0P5, "VXQ_T0P5", 128, 10},      GgmlTypeInfo{GgmlType::VXQ_T1, "VXQ_T1", 128, 18},
+    GgmlTypeInfo{GgmlType::VXQ_T1P5, "VXQ_T1P5", 128, 26},      GgmlTypeInfo{GgmlType::VXQ_T2, "VXQ_T2", 128, 34},
+    GgmlTypeInfo{GgmlType::VXQ_T2P5, "VXQ_T2P5", 128, 42},      GgmlTypeInfo{GgmlType::VXQ_T3, "VXQ_T3", 128, 50},
+    GgmlTypeInfo{GgmlType::VXQ_T3P5, "VXQ_T3P5", 128, 58},      GgmlTypeInfo{GgmlType::VXQ_T4, "VXQ_T4", 128, 66},
+    GgmlTypeInfo{GgmlType::VXQ_T4P5, "VXQ_T4P5", 128, 74},      GgmlTypeInfo{GgmlType::VXQ_T5, "VXQ_T5", 128, 82},
+    GgmlTypeInfo{GgmlType::VXQ_T5P5, "VXQ_T5P5", 128, 90},      GgmlTypeInfo{GgmlType::VXQ_T6, "VXQ_T6", 128, 98},
+    GgmlTypeInfo{GgmlType::VXQ_T4F, "VXQ_T4F", 128, 66},
+    GgmlTypeInfo{GgmlType::ATXQ_T0P5, "ATXQ_T0P5", 128, 10},    GgmlTypeInfo{GgmlType::ATXQ_T1, "ATXQ_T1", 128, 18},
+    GgmlTypeInfo{GgmlType::ATXQ_T1P5, "ATXQ_T1P5", 128, 26},    GgmlTypeInfo{GgmlType::ATXQ_T2, "ATXQ_T2", 128, 34},
+    GgmlTypeInfo{GgmlType::ATXQ_T2P5, "ATXQ_T2P5", 128, 42},    GgmlTypeInfo{GgmlType::ATXQ_T3, "ATXQ_T3", 128, 50},
+    GgmlTypeInfo{GgmlType::ATXQ_T3P5, "ATXQ_T3P5", 128, 58},    GgmlTypeInfo{GgmlType::ATXQ_T4, "ATXQ_T4", 128, 66},
+    GgmlTypeInfo{GgmlType::ATXQ_T4P5, "ATXQ_T4P5", 128, 74},    GgmlTypeInfo{GgmlType::ATXQ_T5, "ATXQ_T5", 128, 82},
+    GgmlTypeInfo{GgmlType::ATXQ_T5P5, "ATXQ_T5P5", 128, 90},    GgmlTypeInfo{GgmlType::ATXQ_T6, "ATXQ_T6", 128, 98},
+    GgmlTypeInfo{GgmlType::ATXQ_T4F, "ATXQ_T4F", 128, 66},
+    // TXQ v1 stores [16x16] tiles (48..128 B/tile = 3..8 B per 16 elems; 16 * row_bytes == exact tile-strip stride).
+    GgmlTypeInfo{GgmlType::TXQ_T1P5, "TXQ_T1P5", 16, 3},        GgmlTypeInfo{GgmlType::TXQ_T2, "TXQ_T2", 16, 4},
+    GgmlTypeInfo{GgmlType::TXQ_T2P5, "TXQ_T2P5", 16, 5},        GgmlTypeInfo{GgmlType::TXQ_T3, "TXQ_T3", 16, 6},
+    GgmlTypeInfo{GgmlType::TXQ_T3P5, "TXQ_T3P5", 16, 7},        GgmlTypeInfo{GgmlType::TXQ_T4, "TXQ_T4", 16, 8},
 };
 
 }  // namespace

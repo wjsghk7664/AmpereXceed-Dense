@@ -1,3 +1,4 @@
+#include "spec/dflash_policy.h"
 #include "engine/tp2_engine.h"
 #include "engine/tp2_executor.h"
 
@@ -1200,7 +1201,28 @@ inline constexpr bool is_vtq_type(uint32_t t) {
 }
 
 inline constexpr bool is_trellis128_type(uint32_t t) {
-  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+  return vx::quant::fitq::is_fitq(static_cast<int>(t)) ||
+         vx::quant::vtq::is_vtq(static_cast<int>(t)) ||
+         vx::ggml_is_xq_v22(t);
+}
+
+inline void copy_col_slice_tp2(uint32_t type, const uint8_t* src, size_t src_rb, size_t src_col_off,
+                               uint8_t* dst, size_t dst_rb, int nrows) {
+  if (vx::ggml_is_txq(type)) {
+    const int n_st = nrows >> 4;
+    const size_t dst_st = 16u * dst_rb;
+    const size_t src_st = 16u * src_rb;
+    const size_t off_st = 16u * src_col_off;
+    for (int st = 0; st < n_st; ++st) {
+      std::memcpy(dst + static_cast<size_t>(st) * dst_st,
+                  src + static_cast<size_t>(st) * src_st + off_st, dst_st);
+    }
+  } else {
+    for (int i = 0; i < nrows; ++i) {
+      std::memcpy(dst + static_cast<size_t>(i) * dst_rb,
+                  src + static_cast<size_t>(i) * src_rb + src_col_off, dst_rb);
+    }
+  }
 }
 
 struct Tp2DeviceArena {
@@ -1307,6 +1329,22 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
     out_is_sp = true;
   } else if (is_vtq_type(type) && (ncols % 128 == 0)) {
     kern::vtq_gpu::pack_vtq_concat_qp(type, segs, src_rb, host_buf.data(), ncols / 128);
+    out_is_sp = true;
+  } else if (vx::ggml_is_vxq2(type) && (ncols % 128 == 0)) {
+    kern::xq_gpu::pack_vxq2_concat_qp(type, segs, src_rb, host_buf.data(), ncols / 128);
+    out_is_sp = true;
+  } else if (vx::ggml_is_atxq(type) && (ncols % 128 == 0)) {
+    kern::xq_gpu::pack_atxq_concat_aligned(type, segs, src_rb, host_buf.data(), ncols / 128);
+    out_is_sp = true;
+  } else if (vx::ggml_is_txq(type) && (ncols % 128 == 0)) {
+    size_t off = 0;
+    for (const auto& sg : segs) {
+      if (sg.first && sg.second > 0) {
+        const size_t nb = static_cast<size_t>(sg.second) * src_rb;
+        std::memcpy(host_buf.data() + off, sg.first, nb);
+        off += nb;
+      }
+    }
     out_is_sp = true;
   } else if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(type)) && (ncols % 64 == 0)) {
     kern::nvfp4_gpu::pack_nvfp4_concat_sp(segs, src_rb, host_buf.data(), ncols / 64);
@@ -1795,6 +1833,8 @@ struct GgufTpState {
     float wo_scale2 = 1.0f;
     uint8_t* d_qkvg = nullptr;
     uint8_t* d_wo = nullptr;
+    float* d_qkvg_row_scales = nullptr;
+    float* d_wo_row_scales = nullptr;
 
     int swa_ring_cap = 0;
     int kv_cap_tokens = 0;
@@ -1815,6 +1855,8 @@ struct GgufTpState {
     float down_scale2 = 1.0f;
     uint8_t* d_gate_up = nullptr;
     uint8_t* d_down = nullptr;
+    float* d_gu_row_scales = nullptr;
+    float* d_down_row_scales = nullptr;
 
     // Gemma-4 Small (E2B / E4B) PLE per-layer GPU weights (replicated on both ranks):
     float* d_ple_inp_gate = nullptr;
@@ -1874,6 +1916,9 @@ struct GgufTpState {
     int head_local_rows = 0;
     int head_alloc_rows = 0;
     uint8_t* d_output_head = nullptr;
+    float* d_head_row_scales = nullptr;
+    bool any_xq_v22 = false;
+    bool need_xq_fp32_fallback = false;
 
     std::vector<LayerRuntime> layers;
     Tp2DeviceArena kv_arena;
@@ -2558,8 +2603,10 @@ struct GgufTpState {
     exec = std::make_unique<DualRankExecutor>(cfg.devices);
 
     // Parallel initialization & weight upload across all `world` GPUs!
+    const bool head_is_txq = vx::ggml_is_txq(rw.output_head.type);
     auto vocab_shard = [&](int r, int& out_off, int& out_rows) {
-      if (spec.n_vocab < 8 * world) {
+      const int align_v = head_is_txq ? 16 : 8;
+      if (spec.n_vocab < align_v * world) {
         const int o0 = (r * spec.n_vocab) / world;
         const int o1 = ((r + 1) * spec.n_vocab) / world;
         out_off = o0;
@@ -2568,7 +2615,7 @@ struct GgufTpState {
         auto bound = [&](int k) {
           if (k == 0) return 0;
           if (k == world) return spec.n_vocab;
-          return std::min(spec.n_vocab, (((k * spec.n_vocab) / world) + 7) & ~7);
+          return std::min(spec.n_vocab, (((k * spec.n_vocab) / world) + (align_v - 1)) & ~(align_v - 1));
         };
         out_off = bound(r);
         out_rows = std::max(0, bound(r + 1) - out_off);
@@ -2605,6 +2652,14 @@ struct GgufTpState {
                          (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
 
       // Output norm & vocab-sharded LM head (`Rank 0` keeps full head when needed for single-GPU DFlash sharing!)
+      auto note_xq_fp32_need = [&](uint32_t t, int nrows, bool is_sp) {
+        if (vx::ggml_is_xq_v22(t)) rs.any_xq_v22 = true;
+        if (vx::ggml_is_vxq2(t) || vx::ggml_is_atxq(t)) {
+          if (!is_sp || (nrows & 7) != 0) rs.need_xq_fp32_fallback = true;
+        } else if (vx::ggml_is_txq(t)) {
+          if (!is_sp || (nrows & 15) != 0) rs.need_xq_fp32_fallback = true;
+        }
+      };
       rs.d_output_norm = upload_fp32_slice(rw.output_norm);
       rs.head_type = rw.output_head.type;
       rs.head_scale2 = rw.output_head.scale2;
@@ -2616,6 +2671,14 @@ struct GgufTpState {
             rs.head_type,
             rw.output_head.ptr() + static_cast<size_t>(rs.head_vocab_off) * rs.head_rb,
             rs.head_alloc_rows, rs.head_rb, spec.n_embd, rs.head_is_sp);
+        note_xq_fp32_need(rs.head_type, rs.head_local_rows, rs.head_is_sp);
+        note_xq_fp32_need(rs.head_type, rs.head_alloc_rows, rs.head_is_sp);
+        if (vx::ggml_is_txq(rs.head_type) &&
+            static_cast<int>(rw.output_head.row_scales.size()) >= rs.head_vocab_off + rs.head_alloc_rows) {
+          rs.d_head_row_scales = upload_fp32_slice(
+              rw.output_head.row_scales, static_cast<size_t>(rs.head_vocab_off),
+              static_cast<size_t>(rs.head_alloc_rows));
+        }
       }
 
       // Single-Slab Zero-VMM-Fragmentation Pre-Pass (`OPT-7`) per TP rank:
@@ -2651,10 +2714,14 @@ struct GgufTpState {
         if (ls.has_attn_gate && lw.wgate.ptr()) qkvg_r += ql;
         if (qkvg_r > 0 && lw.wq.row_bytes() > 0) {
           rs.w_arena.reserve(static_cast<size_t>(qkvg_r) * lw.wq.row_bytes() + 64);
+          if (vx::ggml_is_txq(lw.wq.type)) rs.w_arena.reserve(static_cast<size_t>(qkvg_r) * sizeof(float));
         }
         const size_t rb_wo_l = vx::quant::row_bytes(lw.wq.type, ql);
         if (spec.n_embd > 0 && rb_wo_l > 0) {
           rs.w_arena.reserve(static_cast<size_t>(spec.n_embd) * rb_wo_l + 64);
+          if (vx::ggml_is_txq(lw.wo.type) && !lw.wo.row_scales.empty()) {
+            rs.w_arena.reserve(static_cast<size_t>(spec.n_embd) * sizeof(float));
+          }
         }
 
         const int kv_cap_l = ls.is_sliding
@@ -2685,10 +2752,14 @@ struct GgufTpState {
         const int ff_l = (fb1 - fb0) * ffn_unit;
         if (ff_l > 0 && lw.ffn_gate.row_bytes() > 0) {
           rs.w_arena.reserve(static_cast<size_t>(2 * ff_l) * lw.ffn_gate.row_bytes() + 64);
+          if (vx::ggml_is_txq(ft)) rs.w_arena.reserve(static_cast<size_t>(2 * ff_l) * sizeof(float));
         }
         const size_t rb_dn_l = vx::quant::row_bytes(ft, ff_l);
         if (spec.n_embd > 0 && rb_dn_l > 0) {
           rs.w_arena.reserve(static_cast<size_t>(spec.n_embd) * rb_dn_l + 64);
+          if (vx::ggml_is_txq(ft) && !lw.ffn_down.row_scales.empty()) {
+            rs.w_arena.reserve(static_cast<size_t>(spec.n_embd) * sizeof(float));
+          }
         }
       }
       rs.kv_arena.alloc(/*zero_all=*/true);
@@ -2732,22 +2803,40 @@ struct GgufTpState {
         rt.rb_qkv_in = lw.wq.row_bytes();
         {
           std::vector<std::pair<const uint8_t*, int>> qkvg_segs;
+          std::vector<float> qkvg_rs;
+          const bool is_txq_attn = vx::ggml_is_txq(rt.attn_type);
           int s2i = 0;
           qkvg_segs.emplace_back(lw.wq.ptr() + static_cast<size_t>(q_off) * rt.rb_qkv_in, rt.q_local);
           rt.qkvg_scale2[s2i++] = lw.wq.scale2;
+          if (is_txq_attn) {
+            qkvg_rs.insert(qkvg_rs.end(), lw.wq.row_scales.begin() + q_off, lw.wq.row_scales.begin() + q_off + rt.q_local);
+          }
           qkvg_segs.emplace_back(lw.wk.ptr() + static_cast<size_t>(kv_off) * rt.rb_qkv_in, rt.kv_local);
           rt.qkvg_scale2[s2i++] = lw.wk.scale2;
+          if (is_txq_attn) {
+            qkvg_rs.insert(qkvg_rs.end(), lw.wk.row_scales.begin() + kv_off, lw.wk.row_scales.begin() + kv_off + rt.kv_local);
+          }
           if (!ls.k_eq_v) {
             qkvg_segs.emplace_back(lw.wv.ptr() + static_cast<size_t>(kv_off) * rt.rb_qkv_in, rt.kv_local);
             rt.qkvg_scale2[s2i++] = lw.wv.scale2;
+            if (is_txq_attn) {
+              qkvg_rs.insert(qkvg_rs.end(), lw.wv.row_scales.begin() + kv_off, lw.wv.row_scales.begin() + kv_off + rt.kv_local);
+            }
           }
           if (ls.has_attn_gate && lw.wgate.ptr()) {
             qkvg_segs.emplace_back(lw.wgate.ptr() + static_cast<size_t>(q_off) * rt.rb_qkv_in, rt.q_local);
             rt.qkvg_scale2[s2i++] = lw.wgate.scale2;
+            if (is_txq_attn) {
+              qkvg_rs.insert(qkvg_rs.end(), lw.wgate.row_scales.begin() + q_off, lw.wgate.row_scales.begin() + q_off + rt.q_local);
+            }
           }
           rt.qkvg_rows_local = 0;
           for (const auto& sg : qkvg_segs) rt.qkvg_rows_local += sg.second;
           rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp, &rs.w_arena);
+          note_xq_fp32_need(rt.attn_type, rt.qkvg_rows_local, rt.qkvg_is_sp);
+          if (is_txq_attn && !qkvg_rs.empty()) {
+            rt.d_qkvg_row_scales = upload_fp32_slice(qkvg_rs, 0, 0, &rs.w_arena);
+          }
         }
         rt.wo_scale2 = lw.wo.scale2;
 
@@ -2757,12 +2846,13 @@ struct GgufTpState {
         rt.rb_wo_local = vx::quant::row_bytes(rt.attn_type, rt.q_local);
         {
           std::vector<uint8_t> wo_tmp(static_cast<size_t>(spec.n_embd) * rt.rb_wo_local);
-          for (int i = 0; i < spec.n_embd; ++i) {
-            std::memcpy(wo_tmp.data() + static_cast<size_t>(i) * rt.rb_wo_local,
-                        lw.wo.ptr() + static_cast<size_t>(i) * full_wo_rb + wo_col_off_b,
-                        rt.rb_wo_local);
-          }
+          copy_col_slice_tp2(rt.attn_type, lw.wo.ptr(), full_wo_rb, wo_col_off_b,
+                             wo_tmp.data(), rt.rb_wo_local, spec.n_embd);
           rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, wo_tmp.data(), spec.n_embd, rt.rb_wo_local, rt.q_local, rt.wo_is_sp, &rs.w_arena);
+          note_xq_fp32_need(rt.attn_type, spec.n_embd, rt.wo_is_sp);
+          if (vx::ggml_is_txq(rt.attn_type) && !lw.wo.row_scales.empty()) {
+            rt.d_wo_row_scales = upload_fp32_slice(lw.wo.row_scales, 0, 0, &rs.w_arena);
+          }
         }
 
         // Slice pre-zeroed `rs.kv_arena` for per-slot SWA rings + unified Paged Global KV Pool:
@@ -2810,19 +2900,30 @@ struct GgufTpState {
         rt.d_gate_up = upload_fitq_sp_concat(
             rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_segs, 2),
             rt.rb_gu, spec.n_embd, rt.gu_is_sp, &rs.w_arena);
+        note_xq_fp32_need(rt.ffn_type, 2 * rt.ff_local, rt.gu_is_sp);
+        if (vx::ggml_is_txq(rt.ffn_type) &&
+            static_cast<int>(lw.ffn_gate.row_scales.size()) >= ff_off + rt.ff_local &&
+            static_cast<int>(lw.ffn_up.row_scales.size()) >= ff_off + rt.ff_local) {
+          std::vector<float> gu_rs;
+          gu_rs.reserve(static_cast<size_t>(2 * rt.ff_local));
+          gu_rs.insert(gu_rs.end(), lw.ffn_gate.row_scales.begin() + ff_off, lw.ffn_gate.row_scales.begin() + ff_off + rt.ff_local);
+          gu_rs.insert(gu_rs.end(), lw.ffn_up.row_scales.begin() + ff_off, lw.ffn_up.row_scales.begin() + ff_off + rt.ff_local);
+          rt.d_gu_row_scales = upload_fp32_slice(gu_rs, 0, 0, &rs.w_arena);
+        }
 
         const size_t full_down_rb = lw.ffn_down.row_bytes();
         const size_t dn_col_off_b = (ff_off > 0) ? vx::quant::row_bytes(rt.ffn_type, ff_off) : 0;
         rt.rb_down_local = vx::quant::row_bytes(rt.ffn_type, rt.ff_local);
         {
           std::vector<uint8_t> down_tmp(static_cast<size_t>(spec.n_embd) * rt.rb_down_local);
-          for (int i = 0; i < spec.n_embd; ++i) {
-            std::memcpy(down_tmp.data() + static_cast<size_t>(i) * rt.rb_down_local,
-                        lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb + dn_col_off_b,
-                        rt.rb_down_local);
-          }
+          copy_col_slice_tp2(rt.ffn_type, lw.ffn_down.ptr(), full_down_rb, dn_col_off_b,
+                             down_tmp.data(), rt.rb_down_local, spec.n_embd);
           rt.d_down = upload_fitq_sp_matrix(
               rt.ffn_type, down_tmp.data(), spec.n_embd, rt.rb_down_local, rt.ff_local, rt.down_is_sp, &rs.w_arena);
+          note_xq_fp32_need(rt.ffn_type, spec.n_embd, rt.down_is_sp);
+          if (vx::ggml_is_txq(rt.ffn_type) && !lw.ffn_down.row_scales.empty()) {
+            rt.d_down_row_scales = upload_fp32_slice(lw.ffn_down.row_scales, 0, 0, &rs.w_arena);
+          }
         }
 
         // Gemma-4 PLE per-layer weights (replicated on both ranks):
@@ -3045,10 +3146,10 @@ struct GgufTpState {
       *rs.h_timeout_pin = 0u;
 
       const int max_nb128 = (max_k_dim + 127) / 128;
-      if (!(rs.use_wmma_fp16 && !cfg.exact_fp32_fitq)) {
+      if (!(rs.use_wmma_fp16 && !cfg.exact_fp32_fitq && !rs.any_xq_v22)) {
         AXD_TP2_CK(cudaMalloc(&rs.d_xq, mb * max_nb128 * sizeof(kern::gpu::FitqAct128)));
       }
-      if (cfg.exact_fp32_fitq) {
+      if (cfg.exact_fp32_fitq || rs.need_xq_fp32_fallback) {
         AXD_TP2_CK(cudaMalloc(&rs.d_x_rot, mb * max_nb128 * 128 * sizeof(float)));
         AXD_TP2_CK(cudaMalloc(&rs.d_x_sum, mb * max_nb128 * sizeof(float)));
       }
@@ -3188,7 +3289,7 @@ struct GgufTpState {
         }
         rs.kv_arena.free_all();
         rs.w_arena.free_all();
-        cf(rs.d_output_norm); cf(rs.d_output_head);
+        cf(rs.d_output_norm); cf(rs.d_output_head); cf(rs.d_head_row_scales);
         cf(rs.d_kv_commit_descs); cf(rs.d_all_tree_slots_swa);
         cf(rs.d_x); cf(rs.d_x_norm); cf(rs.d_q); cf(rs.d_k_raw); cf(rs.d_v_raw); cf(rs.d_attn_gate);
         cf(rs.d_split_val); cf(rs.d_split_meta);
@@ -3427,7 +3528,7 @@ struct GgufTpState {
   }
 
   bool skip_int8_xq(int r) const {
-    return rk[r].use_wmma_fp16 && !cfg.exact_fp32_fitq;
+    return rk[r].use_wmma_fp16 && !cfg.exact_fp32_fitq && !rk[r].any_xq_v22;
   }
 
   void quant_fitq_act(int r, const float* d_in, int ld, int M, int K, bool vtq_r64 = false) {
@@ -3436,8 +3537,8 @@ struct GgufTpState {
     const bool skip_i8 = skip_int8_xq(r);
     kern::gpu::launch_quantize_fitq_act(rs.compute_stream, d_in, ld, M, K,
                                         skip_i8 ? nullptr : rs.d_xq,
-                                        cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                                        cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                                        rs.d_x_rot,
+                                        rs.d_x_sum,
                                         f16_rot ? rs.d_x_rot_f16 : nullptr,
                                         vtq_r64);
   }
@@ -3469,13 +3570,16 @@ struct GgufTpState {
         d_in, ld, rs.d_xq, rs.d_x_rot, rs.d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
-        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp);
+        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
+        false, false, true, false, false, false,
+        kv_fmt == kKvFmtFp16 || (kv_int8 && axd::spec::dflash2::volta_q4k_mmq(true)));
   }
 
   void linear_gpu(int r, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
                   const float* d_in, int ld, int M, float* d_out, int ldy, bool accumulate,
-                  bool in_ffn_phase = false, bool fitq_sp = false, float out_scale = 1.0f) {
-    linear_gpu_segs(r, type, d_w, rb, N, K, d_in, ld, M, kern::gpu::OutSeg4::single(d_out, N, ldy, out_scale),
+                  bool in_ffn_phase = false, bool fitq_sp = false, float out_scale = 1.0f,
+                  const float* row_scales = nullptr) {
+    linear_gpu_segs(r, type, d_w, rb, N, K, d_in, ld, M, kern::gpu::OutSeg4::single(d_out, N, ldy, out_scale, row_scales),
                     accumulate, in_ffn_phase, fitq_sp);
   }
 
@@ -3636,8 +3740,8 @@ struct GgufTpState {
     const int D = spec.n_embd;
     const bool need_xq = !skip_int8_xq(r);
     auto* xq_ptr = need_xq ? rs.d_xq : nullptr;
-    auto* xrot_ptr = cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr;
-    auto* xsum_ptr = cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr;
+    auto* xrot_ptr = rs.d_x_rot;
+    auto* xsum_ptr = rs.d_x_sum;
     auto* xf16_ptr = rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr;
 
     if (use_ll) {
@@ -4426,8 +4530,8 @@ struct GgufTpState {
                   spec.rms_eps, spec.norm_add_unit_offset,
                   layer_attn_lora ? rs.d_x_norm : nullptr, spec.n_embd, nullptr, 0,
                   need_xq ? rs.d_xq : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                  rs.d_x_rot,
+                  rs.d_x_sum,
                   rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                   attn_vtq);
             } else {
@@ -4444,7 +4548,7 @@ struct GgufTpState {
           if (packed_qkvg) {
             linear_gpu(r, rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows_local, spec.n_embd,
                        rs.d_x_norm, spec.n_embd, M, rs.d_gate_buf, rt.qkvg_rows_local, false, false, rt.qkvg_is_sp,
-                       rt.qkvg_scale2[0]);
+                       rt.qkvg_scale2[0], rt.d_qkvg_row_scales);
           } else {
             kern::gpu::OutSeg4 qkvg_segs;
             int cur_end = 0;
@@ -4479,6 +4583,7 @@ struct GgufTpState {
               qkvg_segs.scale[si] = rt.qkvg_scale2[si];
               ++si;
             }
+            qkvg_segs.row_scales = rt.d_qkvg_row_scales;
             qkvg_segs.nseg = si;
             linear_gpu_segs(r, rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows_local, spec.n_embd,
                             rs.d_x_norm, spec.n_embd, M, qkvg_segs, false, false, rt.qkvg_is_sp);
@@ -4609,8 +4714,8 @@ struct GgufTpState {
               kern::gpu::launch_sigmoid_gate_and_fitq_act(
                   rs.compute_stream, rs.d_attn_out, gate_src, M, rt.q_local, /*write_attn_out=*/need_attn_out_for_lora,
                   need_xq ? rs.d_xq : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                  rs.d_x_rot,
+                  rs.d_x_sum,
                   rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                   attn_vtq, gate_ld);
             } else {
@@ -4628,7 +4733,7 @@ struct GgufTpState {
           pt0();
           linear_gpu(r, rt.attn_type, rt.d_wo, rt.rb_wo_local, spec.n_embd, rt.q_local,
                      rs.d_attn_out, rt.q_local, M, rs.d_proj_tmp, spec.n_embd,
-                     /*accumulate=*/false, false, rt.wo_is_sp, rt.wo_scale2);
+                     /*accumulate=*/false, false, rt.wo_is_sp, rt.wo_scale2, rt.d_wo_row_scales);
           if (need_attn_out_for_lora) {
             apply_lora_gpu(r, rt.lora_wo, rs.d_attn_out, rt.q_local, rs.d_proj_tmp, spec.n_embd, M);
           }
@@ -4667,8 +4772,8 @@ struct GgufTpState {
                   rt.d_ffn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
                   layer_ffn_lora ? rs.d_x_norm : nullptr, spec.n_embd,
                   need_xq ? rs.d_xq : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                  rs.d_x_rot,
+                  rs.d_x_sum,
                   rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                   ffn_vtq);
               ffn_pre_rotated = true;
@@ -4689,8 +4794,8 @@ struct GgufTpState {
                     spec.rms_eps, spec.norm_add_unit_offset,
                     layer_ffn_lora ? rs.d_x_norm : nullptr, spec.n_embd, nullptr, 0,
                     need_xq ? rs.d_xq : nullptr,
-                    cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                    cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                    rs.d_x_rot,
+                    rs.d_x_sum,
                     rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                     ffn_vtq);
                 ffn_pre_rotated = true;
@@ -4712,6 +4817,7 @@ struct GgufTpState {
             kern::gpu::OutSeg4 gu_segs;
             gu_segs.y[0] = rs.d_gate_buf; gu_segs.end_row[0] = rt.ff_local; gu_segs.ldy[0] = rt.ff_local; gu_segs.scale[0] = rt.gate_scale2;
             gu_segs.y[1] = rs.d_up_buf;   gu_segs.end_row[1] = 2 * rt.ff_local; gu_segs.ldy[1] = rt.ff_local; gu_segs.scale[1] = rt.up_scale2;
+            gu_segs.row_scales = rt.d_gu_row_scales;
             gu_segs.nseg = 2;
             linear_gpu_segs(r, rt.ffn_type, rt.d_gate_up, rt.rb_gu, 2 * rt.ff_local, spec.n_embd,
                             rs.d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_is_sp);
@@ -4732,8 +4838,8 @@ struct GgufTpState {
             kern::gpu::launch_glu_and_fitq_act(
                 rs.compute_stream, rs.d_gate_buf, rs.d_up_buf, M, rt.ff_local, spec.act == model::ActKind::GeGLU,
                 nullptr, need_xq ? rs.d_xq : nullptr,
-                cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                rs.d_x_rot,
+                rs.d_x_sum,
                 rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                 ffn_vtq);
           } else {
@@ -4747,7 +4853,7 @@ struct GgufTpState {
           pt0();
           linear_gpu(r, rt.ffn_type, rt.d_down, rt.rb_down_local, spec.n_embd, rt.ff_local,
                      rs.d_h_buf, rt.ff_local, M, rs.d_ffn_accum, spec.n_embd,
-                     /*accumulate=*/false, true, rt.down_is_sp, rt.down_scale2);
+                     /*accumulate=*/false, true, rt.down_is_sp, rt.down_scale2, rt.d_down_row_scales);
           if (need_h_for_lora) {
             apply_lora_gpu(r, rt.lora_ffn_down, rs.d_h_buf, rt.ff_local, rs.d_ffn_accum, spec.n_embd, M);
           }
@@ -4824,8 +4930,8 @@ struct GgufTpState {
                     rs.layers[static_cast<size_t>(l + 1)].d_attn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
                     nullptr, spec.n_embd,
                     need_xq ? rs.d_xq : nullptr,
-                    cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                    cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                    rs.d_x_rot,
+                    rs.d_x_sum,
                     rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                     is_vtq_type(rs.layers[static_cast<size_t>(l + 1)].attn_type));
                 next_attn_pre_rotated = true;
@@ -4839,8 +4945,8 @@ struct GgufTpState {
                     rs.d_output_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
                     nullptr, spec.n_embd,
                     need_xq ? rs.d_xq : nullptr,
-                    cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                    cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                    rs.d_x_rot,
+                    rs.d_x_sum,
                     rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                     is_vtq_type(rs.head_type));
                 final_pre_rotated = true;
@@ -4897,8 +5003,8 @@ struct GgufTpState {
                   spec.rms_eps, spec.norm_add_unit_offset,
                   nullptr, spec.n_embd, nullptr, 0,
                   need_xq ? rs.d_xq : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
-                  cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
+                  rs.d_x_rot,
+                  rs.d_x_sum,
                   rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
                   head_vtq);
             } else {
@@ -4910,7 +5016,7 @@ struct GgufTpState {
           }
           linear_gpu(r, rs.head_type, rs.d_output_head, rs.head_rb, rs.head_local_rows, spec.n_embd,
                      rs.d_x_norm, spec.n_embd, logit_rows, rs.d_logits, rs.head_local_rows, false, false, rs.head_is_sp,
-                     rs.head_scale2);
+                     rs.head_scale2, rs.d_head_row_scales);
           pt1(15);  // LMHead_Lin
 
           pt0();
@@ -5432,6 +5538,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     v.n_embd = st_->spec.n_embd;
     v.fitq_sp = st_->rk[0].head_is_sp;
     v.scale2 = st_->rk[0].head_scale2;
+    v.d_row_scales = st_->rk[0].d_head_row_scales;
     return v;
   }
 
@@ -5458,6 +5565,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     v.n_embd = st_->spec.n_embd;
     v.fitq_sp = rs.head_is_sp;
     v.scale2 = rs.head_scale2;
+    v.d_row_scales = rs.d_head_row_scales;
     return v;
   }
 
@@ -6459,6 +6567,10 @@ bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
       weights.output_head.ncols != spec.n_embd) {
     return reject("output_head tensor missing or shape mismatch");
   }
+  if (vx::ggml_is_txq(weights.output_head.type) &&
+      ((spec.n_vocab % 16) != 0 || (spec.n_embd % 128) != 0 || spec.n_vocab < 16 * world)) {
+    return reject("TXQ output_head requires n_vocab % 16 == 0, n_embd % 128 == 0, and n_vocab >= 16 * TP world");
+  }
   for (int l = 0; l < spec.n_layer; ++l) {
     const auto& ls = spec.layers[static_cast<size_t>(l)];
     const auto& lw = weights.layers[static_cast<size_t>(l)];
@@ -6483,6 +6595,16 @@ bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
       return reject("layer " + std::to_string(l) + " missing required attention/FFN projection tensor");
     }
     const uint32_t at = lw.wq.type;
+    if (vx::ggml_is_txq(at)) {
+      const int ql_chk = nh_l * ls.head_dim;
+      int kh0_chk = 0, nhkv_chk = 0;
+      GgufTpState::tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kh0_chk, nhkv_chk);
+      const int kvl_chk = nhkv_chk * ls.head_dim;
+      if ((ql_chk % 16) != 0 || (kvl_chk % 16) != 0 || (spec.n_embd % 128) != 0) {
+        return reject("layer " + std::to_string(l) +
+                      " TXQ attention shard dims must satisfy q_local%16==0, kv_local%16==0, n_embd%128==0");
+      }
+    }
     if (lw.wk.type != at ||
         (!ls.k_eq_v && lw.wv.type != at) ||
         (ls.has_attn_gate && lw.wgate.ptr() && lw.wgate.type != at) ||

@@ -54,6 +54,7 @@
 //      (`mean TF KL <= 0.001` + greedy match on the 4 check prompts for `Precision::Exact`, or be explicitly graded
 //      under `Precision::Lossy`).
 
+#include <cstddef>
 #include <cstdint>
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
@@ -119,26 +120,26 @@ struct ArchTraits {
 __host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
   const int cc = cc_code / 10;
   if (cc_code >= 1200) {
-    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99KB opt-in smem/SM
+    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99 KiB opt-in smem/SM
     return {cc_code, 101376, 49152, 3, false, true, true, true, false, true, false, true, true, true, true, true, cc, 16};
   } else if (cc_code >= 1000) {
-    // Blackwell Datacenter (sm_100: B100 / B200 / GB200): 228KB smem/SM, full datacenter FP16/BF16/FP8/FP4 TC + TMA
-    return {cc_code, 233472, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, true, cc, 16};
+    // Blackwell Datacenter (sm_100a / sm_103a: B100 / B200 / B300 Ultra / GB200): 227 KiB opt-in smem/SM
+    return {cc_code, 232448, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, true, cc, 16};
   } else if (cc_code >= 900) {
-    // Hopper Datacenter (sm_90 / sm_90a: H100 / H200 / GH200): 228KB smem/SM, full datacenter FP16/BF16/FP8 TC + TMA
-    return {cc_code, 233472, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, false, cc, 16};
+    // Hopper Datacenter (sm_90 / sm_90a: H100 / H200 / GH200): 227 KiB opt-in smem/SM
+    return {cc_code, 232448, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, false, cc, 16};
   } else if (cc_code >= 890) {
-    // Ada Lovelace (sm_89: RTX 4060 ~ 4090, L40S, RTX 6000 Ada): 100KB smem/SM, 2-stage cp.async, FP8 e4m3 + INT8/FP16 TC
-    return {cc_code, 102400, 49152, 2, false, true, true, true, false, true, false, true, true, true, false, false, cc, 16};
+    // Ada Lovelace (sm_89: RTX 4060 ~ 4090, L40S, RTX 6000 Ada): 99 KiB opt-in smem/SM, 2-stage cp.async, FP8 e4m3 + INT8/FP16 TC
+    return {cc_code, 101376, 49152, 2, false, true, true, true, false, true, false, true, true, true, false, false, cc, 16};
   } else if (cc_code == 870) {
-    // Ampere Jetson Orin (sm_87: GA10B AGX Orin): 164KB smem/SM, 3-stage cp.async, full-rate INT8/FP16 TC
-    return {cc_code, 167936, 81920, 3, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
+    // Ampere Jetson Orin (sm_87: GA10B AGX Orin): 163 KiB opt-in smem/SM, 3-stage cp.async, full-rate INT8/FP16 TC
+    return {cc_code, 166912, 81920, 3, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
   } else if (cc_code >= 860) {
-    // Ampere Consumer / Workstation (sm_86: RTX 3060 ~ 3090, RTX A6000): 100KB smem/SM, 2-stage cp.async, full-rate INT8 TC
-    return {cc_code, 102400, 49152, 2, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
+    // Ampere Consumer / Workstation (sm_86: RTX 3060 ~ 3090, RTX A6000): 99 KiB opt-in smem/SM, 2-stage cp.async, full-rate INT8 TC
+    return {cc_code, 101376, 49152, 2, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
   } else if (cc_code >= 800) {
-    // Ampere Datacenter (sm_80: A100 40GB/80GB, CMP 170HX 64GB): 164KB smem/SM, 3-stage cp.async, full-rate FP16/BF16/INT8 TC
-    return {cc_code, 167936, 81920, 3, false, true, true, true, false, true, false, true, false, false, false, false, cc, 16};
+    // Ampere Datacenter (sm_80: A100 40GB/80GB, CMP 170HX 64GB): 163 KiB opt-in smem/SM, 3-stage cp.async, full-rate FP16/BF16/INT8 TC
+    return {cc_code, 166912, 81920, 3, false, true, true, true, false, true, false, true, false, false, false, false, cc, 16};
   } else if (cc_code >= 750) {
     // Turing (sm_75: Tesla T4 16GB, RTX 2080 Ti): 64KB smem/SM (<=32KB CTA for >=2 CTAs/SM), ldmatrix (LDSM) + m16n8k8/m8n8k16 TC
     return {cc_code, 65536, 32768, 0, false, true, false, true, false, false, true, false, true, false, false, false, cc, 8};
@@ -163,6 +164,65 @@ __device__ __forceinline__ constexpr ArchTraits device_arch_traits() {
 // so small GPUs do not starve main-stream HBM kernels on non-tier RAM-only S3.
 inline constexpr int recommended_pull_ctas(int sm_count) {
   return sm_count <= 0 ? 8 : (sm_count / 8 < 2 ? 2 : (sm_count / 8 > 8 ? 8 : sm_count / 8));
+}
+
+// Silicon Atlas Wave 4 architecture capability helpers (cc = major * 10 + minor).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool arch_has_tcgen05(int cc) {
+  return cc == 100 || cc == 103;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool arch_has_tma_reduce_add(int cc) {
+  return cc >= 90;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool arch_has_ultra_k96_fp4(int cc) {
+  return cc == 103;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int arch_mufu_ex2_ops_per_cyc(int cc) {
+  return (cc == 103) ? 32 : 16;
+}
+
+// L2-aware 2D CTA swizzle group_m sized across 24..128 MiB L2 SKUs:
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int recommended_gemm_group_m(size_t l2_bytes) {
+  const size_t l2_mib = l2_bytes / (1024ull * 1024ull);
+  if (l2_mib >= 72ull) return 8;
+  if (l2_mib >= 40ull) return 6;
+  return 4;
+}
+
+inline constexpr uint8_t kMxfp8UnitScaleByte = 0x7Fu;
+inline constexpr uint32_t kMxfp8UnitScaleUe8m0 = 0x7F7F7F7Fu;
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr float decode_ue8m0_scale_byte(uint8_t u) {
+  if (u == 0xFFu) return 0.0f;
+  const int exp = static_cast<int>(u) - 127;
+  if (exp == 0) return 1.0f;
+  float v = 1.0f;
+  if (exp > 0) {
+    for (int i = 0; i < exp; ++i) v *= 2.0f;
+  } else {
+    for (int i = 0; i < -exp; ++i) v *= 0.5f;
+  }
+  return v;
 }
 
 #if defined(__CUDACC__)
@@ -571,11 +631,36 @@ __device__ __forceinline__ void mma_m16n8k32_f16_e4m3(
 #endif
 }
 
-// Blackwell architecture-accelerated FP4 feature guards (sm_100a, sm_120a, sm_121a):
-// - VX_ARCH_HAS_HW_FP4_CVT: hardware cvt.rn.f16x2.e2m1x2 & cvt.rn.satfinite.e2m1x2.f32 on sm_100a, sm_120a, sm_121a.
+// Blackwell architecture-accelerated FP4 feature guards (sm_100a, sm_103a, sm_120a, sm_121a):
+// - VX_ARCH_HAS_HW_FP4_CVT: hardware cvt.rn.f16x2.e2m1x2 & cvt.rn.satfinite.e2m1x2.f32 on sm_100a, sm_103a, sm_120a, sm_121a.
 // - VX_ARCH_HAS_MMA_SM120_FP4: warp-level mma.sync...kind::f8f6f4 / kind::mxf4nvf4.block_scale on sm_120a & sm_121a.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && ( \
+    defined(__CUDA_ARCH_FEAT_SM90_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 900))
+#define VX_ARCH_HAS_WGMMA_SM90 1
+#else
+#define VX_ARCH_HAS_WGMMA_SM90 0
+#endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100) && ( \
+    defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1100))
+#define VX_ARCH_HAS_TCGEN05_SM100 1
+#else
+#define VX_ARCH_HAS_TCGEN05_SM100 0
+#endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1030) && ( \
+    defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 1030))
+#define VX_ARCH_HAS_TCGEN05_SM103 1
+#else
+#define VX_ARCH_HAS_TCGEN05_SM103 0
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && ( \
     defined(__CUDA_ARCH_FEAT_SM100_ALL) || \
+    defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
     defined(__CUDA_ARCH_FEAT_SM120_ALL) || \
     defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && ( \
@@ -631,7 +716,15 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint8_t packed_e2m1x
 // Exact 4x FP4 (packed in uint16_t) -> 2x packed __half2 (6.3x fewer ALU ops on Ada sm_89 via single 4-way PRMT!).
 __device__ __forceinline__ void cvt_e2m1x4_to_f16x4_u32x2(uint16_t packed_e2m1x4,
                                                            uint32_t& out_lo, uint32_t& out_hi) {
-#if !VX_ARCH_HAS_HW_FP4_CVT && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if !VX_ARCH_HAS_HW_FP4_CVT && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  // Hopper sm_90: bit-exact direct E2M1 -> IEEE-754 FP16 via full-rate PRMT + fused post-shift LOP3 masks!
+  const uint32_t q = static_cast<uint32_t>(packed_e2m1x4);
+  const uint32_t hi4 = __byte_perm(0x3E3C3800u, 0x46444240u, q & 0x7777u);
+  const uint32_t m_lo = __byte_perm(0u, hi4, 0x5040u);
+  const uint32_t m_hi = __byte_perm(0u, hi4, 0x7060u);
+  out_lo = (m_lo | ((q << 12) & 0x00008000u)) | ((q << 24) & 0x80000000u);
+  out_hi = (m_hi | ((q <<  4) & 0x00008000u)) | ((q << 16) & 0x80000000u);
+#elif !VX_ARCH_HAS_HW_FP4_CVT && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   const uint32_t q = static_cast<uint32_t>(packed_e2m1x4);
   const uint32_t mag = __byte_perm(0x3C383000u, 0x4C484440u, q & 0x7777u);
   const uint32_t sgn = ((q & 0x0008u) << 4) | ((q & 0x0080u) << 8) |
@@ -743,6 +836,64 @@ __device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
   mma_m16n8k32_mxfp8_ue8m0_sel<0>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+}
+
+template <int KS = 0>
+__device__ __forceinline__ void mma_m16n8k32_mxfp6_e2m3_ue8m0_sel(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  constexpr uint16_t kBid = static_cast<uint16_t>(KS);
+  constexpr uint16_t kTid = 0;
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m3.e2m3.f32.ue8m0 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+      "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k32_fp6_e3m2_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  asm volatile(
+      "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e3m2.e3m2.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
+}
+
+// Blackwell sm_120a GeForce Law 1 full-rate unit-scale MXFP8 MMA (2.00x over plain FP8->FP32 MMA!).
+__device__ __forceinline__ void mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  mma_m16n8k32_mxfp8_ue8m0_sel<0>(
+      d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
+      kMxfp8UnitScaleUe8m0, kMxfp8UnitScaleUe8m0);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  mma_m16n8k32_f32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
 }
 
 // Hardware 2x FP32 -> packed FP8 E4M3x2 (`lo` -> low byte [7:0], `hi` -> high byte [15:8]; 1-cycle HW PTX on sm_89+).
@@ -862,7 +1013,11 @@ __device__ __forceinline__ uint32_t cvt_ue4m3x2_to_f16x2_u32(uint16_t raw_pair) 
 
 // Streaming read-only loads (`ld.global.nc.L1::no_allocate` on sm_80+) for read-once weight streaming without L1 activation eviction.
 __device__ __forceinline__ uint8_t ld_nc_noalloc_u8(const uint8_t* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  uint32_t v;
+  asm("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+  return static_cast<uint8_t>(v);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint32_t v;
   asm("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(p));
   return static_cast<uint8_t>(v);
@@ -892,7 +1047,11 @@ __device__ __forceinline__ uint32_t ld_nc_noalloc_u32(const uint32_t* p) {
 }
 
 __device__ __forceinline__ uint2 ld_nc_noalloc_u2(const uint2* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  uint2 v;
+  asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint2 v;
   asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
   return v;
@@ -902,7 +1061,12 @@ __device__ __forceinline__ uint2 ld_nc_noalloc_u2(const uint2* p) {
 }
 
 __device__ __forceinline__ uint4 ld_nc_noalloc_u4(const uint4* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  uint4 v;
+  asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint4 v;
   asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
@@ -964,6 +1128,103 @@ static inline bool compiled_binary_has_sm120a_fp4(cudaStream_t stream = nullptr)
     return false;
   }
   return h_flag != 0;
+}
+
+static __global__ void k_probe_compiled_sm90a_wgmma(int* out) {
+#if VX_ARCH_HAS_WGMMA_SM90
+  __shared__ int s_sm90a_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm90a_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm90a_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm90a_wgmma(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      maj != 9 || minr != 0) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm90a_wgmma)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
+}
+
+static __global__ void k_probe_compiled_sm100a_tcgen05(int* out) {
+#if VX_ARCH_HAS_TCGEN05_SM100
+  __shared__ int s_sm100a_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm100a_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm100a_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm100a_tcgen05(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj != 10) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm100a_tcgen05)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
+}
+
+static __global__ void k_probe_compiled_sm75_imma(int* out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  __shared__ int s_sm75_imma_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm75_imma_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm75_imma_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm75_imma(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};  // 0=unprobed, 1=supported, -1=unsupported
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      (maj * 10 + minr) < 75) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm75_imma)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
 }
 
 #endif  // defined(__CUDACC__)

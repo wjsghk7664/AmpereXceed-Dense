@@ -10,6 +10,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <cstdlib>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -24,6 +28,9 @@
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/xq/atxq.h"
+#include "quant/xq/txq.h"
+#include "quant/xq/vxq.h"
 
 namespace axd::kern::cpu {
 
@@ -65,11 +72,45 @@ uint8_t* alloc_numa_bytes(size_t nbytes, int numa_node) {
   if (!p) vx::fail("alloc_numa_bytes: VirtualAlloc failed for {} bytes (node={})", nbytes, numa_node);
   return static_cast<uint8_t*>(p);
 #else
+  const size_t alloc_sz = (nbytes + 4095u) & ~size_t(4095u);
+  void* p = nullptr;
+  if (::posix_memalign(&p, 4096u, alloc_sz) != 0 || !p) {
+    vx::fail("alloc_numa_bytes: posix_memalign failed for {} bytes (node={})", nbytes, numa_node);
+  }
+#if defined(__linux__) && defined(SYS_mbind)
+  if (numa_node >= 0 && numa_node < 64) {
+    unsigned long mask = 1ul << static_cast<unsigned>(numa_node);
+    // MPOL_BIND=2, MPOL_MF_MOVE=2: bind VMA and migrate any cached heap pages before first-touch zeroing.
+    (void)::syscall(SYS_mbind, p, alloc_sz, 2, &mask, 64ul, 2u);
+  }
+#else
   (void)numa_node;
-  uint8_t* p = static_cast<uint8_t*>(vx::platform::aligned_bytes(nbytes, 64));
-  if (p) std::memset(p, 0, nbytes);
-  return p;
 #endif
+  std::memset(p, 0, nbytes);
+  return static_cast<uint8_t*>(p);
+#endif
+}
+
+uint8_t* alloc_numa_interleaved_bytes(size_t nbytes, const std::vector<int>& numa_nodes) {
+  if (nbytes == 0) return nullptr;
+#if defined(__linux__) && defined(SYS_mbind)
+  unsigned long mask = 0ul;
+  for (int nd : numa_nodes) {
+    if (nd >= 0 && nd < 64) mask |= (1ul << static_cast<unsigned>(nd));
+  }
+  if (mask != 0ul && (mask & (mask - 1ul)) != 0ul) {
+    const size_t alloc_sz = (nbytes + 4095u) & ~size_t(4095u);
+    void* p = nullptr;
+    if (::posix_memalign(&p, 4096u, alloc_sz) != 0 || !p) {
+      vx::fail("alloc_numa_interleaved_bytes: posix_memalign failed for {} bytes", nbytes);
+    }
+    // MPOL_INTERLEAVE=3, MPOL_MF_MOVE=2: stripe 4 KiB pages round-robin across all active DRAM nodes.
+    (void)::syscall(SYS_mbind, p, alloc_sz, 3, &mask, 64ul, 2u);
+    std::memset(p, 0, nbytes);
+    return static_cast<uint8_t*>(p);
+  }
+#endif
+  return alloc_numa_bytes(nbytes, numa_nodes.empty() ? -1 : numa_nodes.front());
 }
 
 void free_numa_bytes(uint8_t* ptr, size_t nbytes) {
@@ -1432,13 +1473,446 @@ void unpack_fitq_rows_typed_avx2(const uint8_t* src, size_t src_rb, int nrows, i
 
 #endif  // AVX2
 
+inline void xq_decode_row_s8_d(uint32_t type, const uint8_t* base, size_t rb,
+                               int row_idx, int ncols, const float* row_scales,
+                               int8_t* dst_s8, float* dst_d) {
+  const int nb = ncols >> 7;
+  if (vx::ggml_is_txq(type)) {
+    const int kS = xq::txq::txq_ks_from_id(static_cast<int>(type));
+    const int n_kt = ncols >> 4;
+    const int n_words = xq::txq::txq_tile_words(kS);
+    const int strip = row_idx >> 4;
+    const int rr = row_idx & 15;
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(base);
+    const float sc = row_scales ? row_scales[row_idx] : 1.0f;
+    for (int kt = 0; kt < n_kt; ++kt) {
+      const uint32_t* tp = tiles + (static_cast<size_t>(strip) * n_kt + kt) * n_words;
+      int8_t* out = dst_s8 + static_cast<size_t>(kt) * 16;
+      for (int p2 = 0; p2 < 4; ++p2) {
+        const uint32_t s4 = xq::txq::txq_decode_4wt_s8_from_tile(tp, kS, rr * 8 + p2 * 2);
+        std::memcpy(out + p2 * 4, &s4, 4);
+      }
+    }
+    for (int b = 0; b < nb; ++b) dst_d[b] = sc;
+    return;
+  }
+  const bool is_vxq = vx::ggml_is_vxq2(type);
+  const int tier_idx = is_vxq ? xq::vxq::tier_index(static_cast<int>(type))
+                              : xq::atxq::tier_index(static_cast<int>(type));
+  const xq::TrellisTierSpec sp = xq::trellis_tier_spec(tier_idx);
+  const int qb = sp.qtr_bytes;
+  const int bb = 2 + 4 * qb;
+  const uint8_t* srow = base + static_cast<size_t>(row_idx) * rb;
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* blk = srow + static_cast<size_t>(b) * bb;
+    dst_d[b] = xq::f16_to_f32(xq::rd_u16_le(blk));
+    const uint8_t* pay = blk + 2;
+    uint32_t tails[4];
+    for (int q = 0; q < 4; ++q) tails[q] = xq::quarter_coarse_tail(pay + q * qb, sp.kS_c);
+    int8_t* blk_dst = dst_s8 + static_cast<size_t>(b) * 128;
+    for (int q = 0; q < 4; ++q) {
+      uint32_t qw[8];
+      const uint32_t prev_tail = (q == 0) ? 0u : tails[q - 1];
+      xq::decode_quarter_u8(tier_idx, pay + q * qb, prev_tail, qw);
+      for (int st = 0; st < 8; ++st) {
+        const int col = is_vxq ? xq::vxq::slice_step_col128(q, st)
+                               : xq::atxq::adapair_step_col128(q, st);
+        const uint32_t s4 = xq::u8x4_to_s8x4(tier_idx, qw[st]);
+        std::memcpy(blk_dst + col, &s4, 4);
+      }
+    }
+  }
+}
+
+inline void unpack_xq_rows_to_i8_impl(uint32_t type, const uint8_t* src, size_t src_rb,
+                                      int nrows, int ncols, int8_t* dst_s8, float* dst_d,
+                                      const float* row_scales) {
+  const int nb = ncols >> 7;
+  if (vx::ggml_is_txq(type)) {
+    if ((nrows % 16) != 0 || (ncols % 128) != 0) {
+      vx::fail("unpack_fitq_rows_to_i8: TXQ requires nrows%16==0 and ncols%128==0 (got {}x{})", nrows, ncols);
+    }
+    const int kS = xq::txq::txq_ks_from_id(static_cast<int>(type));
+    const int n_kt = ncols >> 4;
+    const int n_words = xq::txq::txq_tile_words(kS);
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(src);
+    int8_t tile_s8[256];
+    for (int strip = 0; strip < (nrows >> 4); ++strip) {
+      for (int kt = 0; kt < n_kt; ++kt) {
+        const uint32_t* tp = tiles + (static_cast<size_t>(strip) * n_kt + kt) * n_words;
+        xq::txq::decode_txq_tile_s8(tp, kS, tile_s8);
+        for (int rr = 0; rr < 16; ++rr) {
+          const int row = strip * 16 + rr;
+          std::memcpy(dst_s8 + static_cast<size_t>(row) * ncols + static_cast<size_t>(kt) * 16,
+                      tile_s8 + rr * 16, 16);
+        }
+      }
+      for (int rr = 0; rr < 16; ++rr) {
+        const int row = strip * 16 + rr;
+        const float sc = row_scales ? row_scales[row] : 1.0f;
+        float* dd = dst_d + static_cast<size_t>(row) * nb;
+        for (int b = 0; b < nb; ++b) dd[b] = sc;
+      }
+    }
+    return;
+  }
+  for (int r = 0; r < nrows; ++r) {
+    xq_decode_row_s8_d(type, src, src_rb, r, ncols, row_scales,
+                       dst_s8 + static_cast<size_t>(r) * ncols,
+                       dst_d + static_cast<size_t>(r) * nb);
+  }
+}
+
+inline constexpr bool is_avx2_rot128_type(uint32_t t) {
+  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::ggml_is_xq_v22(t);
+}
+
+#if defined(__AVX2__) || defined(_MSC_VER)
+
+// Zero-Residual Signed-`s8` (`|w| <= 120`, 0 `kCentreRem`, 0 `x_sum`, 0 saturation!) MR=2 x NR=4 AVX2 Micro-Kernel
+// covering ALL 32 XQ v2.2 types (`13 VXQ + 13 ATXQ + 6 TXQ`) with strict M=1..32 bit-identical invariance!
+inline void unpacked_dot_2rows_multi_s8_norem_avx2(const int8_t* w_a_row, const float* wd_a_row,
+                                                   const int8_t* w_b_row, const float* wd_b_row,
+                                                   int nb,
+                                                   const int8_t* x_q8, int ncols,
+                                                   const float* x_d8, int M,
+                                                   float* out_a, float* out_b) {
+  constexpr int kBTile = 16;
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  float sum_a[32] = {};
+  float sum_b[32] = {};
+
+  for (int b0 = 0; b0 < nb; b0 += kBTile) {
+    const int b_end = std::min(nb, b0 + kBTile);
+    int r0 = 0;
+    for (; r0 + 3 < M; r0 += 4) {
+      __m256 aa0 = _mm256_setzero_ps(), aa1 = _mm256_setzero_ps(), aa2 = _mm256_setzero_ps(), aa3 = _mm256_setzero_ps();
+      __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps(), ab2 = _mm256_setzero_ps(), ab3 = _mm256_setzero_ps();
+      const int8_t* xr0 = x_q8 + static_cast<size_t>(r0 + 0) * ncols;
+      const int8_t* xr1 = x_q8 + static_cast<size_t>(r0 + 1) * ncols;
+      const int8_t* xr2 = x_q8 + static_cast<size_t>(r0 + 2) * ncols;
+      const int8_t* xr3 = x_q8 + static_cast<size_t>(r0 + 3) * ncols;
+      const float* xd0 = x_d8 + static_cast<size_t>(r0 + 0) * nb;
+      const float* xd1 = x_d8 + static_cast<size_t>(r0 + 1) * nb;
+      const float* xd2 = x_d8 + static_cast<size_t>(r0 + 2) * nb;
+      const float* xd3 = x_d8 + static_cast<size_t>(r0 + 3) * nb;
+
+      for (int b = b0; b < b_end; ++b) {
+        const float da = wd_a_row[b];
+        const float db = wd_b_row[b];
+        const size_t xoff = static_cast<size_t>(b) * 128;
+        const __m256i* wa = reinterpret_cast<const __m256i*>(w_a_row + xoff);
+        const __m256i* wb = reinterpret_cast<const __m256i*>(w_b_row + xoff);
+        const __m256i qa0 = _mm256_loadu_si256(wa + 0), qa1 = _mm256_loadu_si256(wa + 1);
+        const __m256i qa2 = _mm256_loadu_si256(wa + 2), qa3 = _mm256_loadu_si256(wa + 3);
+        const __m256i qb0 = _mm256_loadu_si256(wb + 0), qb1 = _mm256_loadu_si256(wb + 1);
+        const __m256i qb2 = _mm256_loadu_si256(wb + 2), qb3 = _mm256_loadu_si256(wb + 3);
+        const __m256i ua0 = _mm256_abs_epi8(qa0), ua1 = _mm256_abs_epi8(qa1);
+        const __m256i ua2 = _mm256_abs_epi8(qa2), ua3 = _mm256_abs_epi8(qa3);
+        const __m256i ub0 = _mm256_abs_epi8(qb0), ub1 = _mm256_abs_epi8(qb1);
+        const __m256i ub2 = _mm256_abs_epi8(qb2), ub3 = _mm256_abs_epi8(qb3);
+
+        auto step2 = [&](const int8_t* xrow, float xd_b, __m256& acc_a, __m256& acc_b) {
+          const __m256i* xq = reinterpret_cast<const __m256i*>(xrow + xoff);
+          __m256i xv = _mm256_loadu_si256(xq + 0);
+          __m256i pa = _mm256_madd_epi16(_mm256_maddubs_epi16(ua0, _mm256_sign_epi8(xv, qa0)), ones16);
+          __m256i pb = _mm256_madd_epi16(_mm256_maddubs_epi16(ub0, _mm256_sign_epi8(xv, qb0)), ones16);
+          xv = _mm256_loadu_si256(xq + 1);
+          pa = _mm256_add_epi32(pa, _mm256_madd_epi16(_mm256_maddubs_epi16(ua1, _mm256_sign_epi8(xv, qa1)), ones16));
+          pb = _mm256_add_epi32(pb, _mm256_madd_epi16(_mm256_maddubs_epi16(ub1, _mm256_sign_epi8(xv, qb1)), ones16));
+          xv = _mm256_loadu_si256(xq + 2);
+          pa = _mm256_add_epi32(pa, _mm256_madd_epi16(_mm256_maddubs_epi16(ua2, _mm256_sign_epi8(xv, qa2)), ones16));
+          pb = _mm256_add_epi32(pb, _mm256_madd_epi16(_mm256_maddubs_epi16(ub2, _mm256_sign_epi8(xv, qb2)), ones16));
+          xv = _mm256_loadu_si256(xq + 3);
+          pa = _mm256_add_epi32(pa, _mm256_madd_epi16(_mm256_maddubs_epi16(ua3, _mm256_sign_epi8(xv, qa3)), ones16));
+          pb = _mm256_add_epi32(pb, _mm256_madd_epi16(_mm256_maddubs_epi16(ub3, _mm256_sign_epi8(xv, qb3)), ones16));
+          acc_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pa), _mm256_set1_ps(da * xd_b), acc_a);
+          acc_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pb), _mm256_set1_ps(db * xd_b), acc_b);
+        };
+        step2(xr0, xd0[b], aa0, ab0);
+        step2(xr1, xd1[b], aa1, ab1);
+        step2(xr2, xd2[b], aa2, ab2);
+        step2(xr3, xd3[b], aa3, ab3);
+      }
+      sum_a[r0 + 0] += hsum8(aa0); sum_a[r0 + 1] += hsum8(aa1);
+      sum_a[r0 + 2] += hsum8(aa2); sum_a[r0 + 3] += hsum8(aa3);
+      sum_b[r0 + 0] += hsum8(ab0); sum_b[r0 + 1] += hsum8(ab1);
+      sum_b[r0 + 2] += hsum8(ab2); sum_b[r0 + 3] += hsum8(ab3);
+    }
+    for (; r0 < M; ++r0) {
+      __m256 aa0 = _mm256_setzero_ps(), ab0 = _mm256_setzero_ps();
+      const int8_t* xr0 = x_q8 + static_cast<size_t>(r0) * ncols;
+      const float* xd0 = x_d8 + static_cast<size_t>(r0) * nb;
+      for (int b = b0; b < b_end; ++b) {
+        const float da = wd_a_row[b];
+        const float db = wd_b_row[b];
+        const size_t xoff = static_cast<size_t>(b) * 128;
+        const __m256i* wa = reinterpret_cast<const __m256i*>(w_a_row + xoff);
+        const __m256i* wb = reinterpret_cast<const __m256i*>(w_b_row + xoff);
+        const __m256i* xq = reinterpret_cast<const __m256i*>(xr0 + xoff);
+        __m256i pa = _mm256_setzero_si256(), pb = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+          const __m256i xv = _mm256_loadu_si256(xq + j);
+          const __m256i qa = _mm256_loadu_si256(wa + j);
+          const __m256i qb = _mm256_loadu_si256(wb + j);
+          pa = _mm256_add_epi32(pa, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(qa), _mm256_sign_epi8(xv, qa)), ones16));
+          pb = _mm256_add_epi32(pb, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(qb), _mm256_sign_epi8(xv, qb)), ones16));
+        }
+        aa0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pa), _mm256_set1_ps(da * xd0[b]), aa0);
+        ab0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pb), _mm256_set1_ps(db * xd0[b]), ab0);
+      }
+      sum_a[r0] += hsum8(aa0);
+      sum_b[r0] += hsum8(ab0);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    out_a[r] = sum_a[r];
+    out_b[r] = sum_b[r];
+  }
+}
+
+inline void unpacked_dot_row_multi_s8_norem_avx2(const int8_t* w_s8_row, const float* w_d_row,
+                                                 int nb, const int8_t* x_q8, int ncols,
+                                                 const float* x_d8, int M, float* out_f) {
+  constexpr int kBTile = 16;
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  float sum_f[32] = {};
+  for (int b0 = 0; b0 < nb; b0 += kBTile) {
+    const int b_end = std::min(nb, b0 + kBTile);
+    int r0 = 0;
+    for (; r0 + 3 < M; r0 += 4) {
+      __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+      const int8_t* xr0 = x_q8 + static_cast<size_t>(r0 + 0) * ncols;
+      const int8_t* xr1 = x_q8 + static_cast<size_t>(r0 + 1) * ncols;
+      const int8_t* xr2 = x_q8 + static_cast<size_t>(r0 + 2) * ncols;
+      const int8_t* xr3 = x_q8 + static_cast<size_t>(r0 + 3) * ncols;
+      const float* xd0 = x_d8 + static_cast<size_t>(r0 + 0) * nb;
+      const float* xd1 = x_d8 + static_cast<size_t>(r0 + 1) * nb;
+      const float* xd2 = x_d8 + static_cast<size_t>(r0 + 2) * nb;
+      const float* xd3 = x_d8 + static_cast<size_t>(r0 + 3) * nb;
+      for (int b = b0; b < b_end; ++b) {
+        const float d = w_d_row[b];
+        const size_t xoff = static_cast<size_t>(b) * 128;
+        const __m256i* wq = reinterpret_cast<const __m256i*>(w_s8_row + xoff);
+        const __m256i q0 = _mm256_loadu_si256(wq + 0), q1 = _mm256_loadu_si256(wq + 1);
+        const __m256i q2 = _mm256_loadu_si256(wq + 2), q3 = _mm256_loadu_si256(wq + 3);
+        const __m256i u0 = _mm256_abs_epi8(q0), u1 = _mm256_abs_epi8(q1);
+        const __m256i u2 = _mm256_abs_epi8(q2), u3 = _mm256_abs_epi8(q3);
+        auto step1 = [&](const int8_t* xrow, float xd_b, __m256& acc) {
+          const __m256i* xq = reinterpret_cast<const __m256i*>(xrow + xoff);
+          const __m256i s01 = _mm256_add_epi32(
+              _mm256_madd_epi16(_mm256_maddubs_epi16(u0, _mm256_sign_epi8(_mm256_loadu_si256(xq + 0), q0)), ones16),
+              _mm256_madd_epi16(_mm256_maddubs_epi16(u1, _mm256_sign_epi8(_mm256_loadu_si256(xq + 1), q1)), ones16));
+          const __m256i s23 = _mm256_add_epi32(
+              _mm256_madd_epi16(_mm256_maddubs_epi16(u2, _mm256_sign_epi8(_mm256_loadu_si256(xq + 2), q2)), ones16),
+              _mm256_madd_epi16(_mm256_maddubs_epi16(u3, _mm256_sign_epi8(_mm256_loadu_si256(xq + 3), q3)), ones16));
+          acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(s01, s23)), _mm256_set1_ps(d * xd_b), acc);
+        };
+        step1(xr0, xd0[b], a0); step1(xr1, xd1[b], a1); step1(xr2, xd2[b], a2); step1(xr3, xd3[b], a3);
+      }
+      sum_f[r0 + 0] += hsum8(a0); sum_f[r0 + 1] += hsum8(a1);
+      sum_f[r0 + 2] += hsum8(a2); sum_f[r0 + 3] += hsum8(a3);
+    }
+    for (; r0 < M; ++r0) {
+      __m256 a0 = _mm256_setzero_ps();
+      const int8_t* xr0 = x_q8 + static_cast<size_t>(r0) * ncols;
+      const float* xd0 = x_d8 + static_cast<size_t>(r0) * nb;
+      for (int b = b0; b < b_end; ++b) {
+        const float d = w_d_row[b];
+        const size_t xoff = static_cast<size_t>(b) * 128;
+        const __m256i* wq = reinterpret_cast<const __m256i*>(w_s8_row + xoff);
+        const __m256i* xq = reinterpret_cast<const __m256i*>(xr0 + xoff);
+        __m256i p = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+          const __m256i q = _mm256_loadu_si256(wq + j);
+          p = _mm256_add_epi32(p, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(_mm256_loadu_si256(xq + j), q)), ones16));
+        }
+        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * xd0[b]), a0);
+      }
+      sum_f[r0] += hsum8(a0);
+    }
+  }
+  for (int r = 0; r < M; ++r) out_f[r] = sum_f[r];
+}
+
+inline void unpacked_dot_row_multi_fp32_norem_avx2(const int8_t* w_s8_row, const float* w_d_row,
+                                                   int nb, const float* x_rot, int ncols,
+                                                   int M, float* out_f) {
+  double sum_d[32] = {};
+  alignas(32) float w128[128];
+  for (int b = 0; b < nb; ++b) {
+    const float d = w_d_row[b];
+    const int8_t* ws = w_s8_row + static_cast<size_t>(b) * 128;
+    for (int j = 0; j < 4; ++j) {
+      const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws + j * 32));
+      const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws + j * 32 + 16));
+      _mm256_store_ps(w128 + j * 32 + 0,  _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)));
+      _mm256_store_ps(w128 + j * 32 + 8,  _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))));
+      _mm256_store_ps(w128 + j * 32 + 16, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)));
+      _mm256_store_ps(w128 + j * 32 + 24, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))));
+    }
+    const size_t xoff = static_cast<size_t>(b) * 128;
+    for (int r = 0; r < M; ++r) {
+      __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+      const float* xr = x_rot + static_cast<size_t>(r) * ncols + xoff;
+      for (int k = 0; k < 128; k += 16) {
+        a0 = _mm256_fmadd_ps(_mm256_load_ps(w128 + k), _mm256_loadu_ps(xr + k), a0);
+        a1 = _mm256_fmadd_ps(_mm256_load_ps(w128 + k + 8), _mm256_loadu_ps(xr + k + 8), a1);
+      }
+      sum_d[r] += static_cast<double>(d * hsum8(_mm256_add_ps(a0, a1)));
+    }
+  }
+  for (int r = 0; r < M; ++r) out_f[r] = static_cast<float>(sum_d[r]);
+}
+
+void xq_linear_range_avx2(uint32_t type, const uint8_t* weight, size_t rb,
+                          const int8_t* w_s8, const float* w_d,
+                          int r0, int r1, int y_row_offset, int ncols,
+                          const float* row_scales, bool exact_fp32,
+                          const int8_t* x_q8, const float* x_d8, const float* x_rot,
+                          int M, float* y, int ldy, bool accumulate) {
+  const int nb = ncols >> 7;
+  std::vector<int8_t> row_q;
+  std::vector<float> row_d;
+  if (exact_fp32 || !w_s8) {
+    row_q.resize(static_cast<size_t>(ncols));
+    row_d.resize(static_cast<size_t>(nb));
+  }
+  for (int m0 = 0; m0 < M; m0 += 32) {
+    const int mn = std::min(32, M - m0);
+    const int8_t* xq = x_q8 ? (x_q8 + static_cast<size_t>(m0) * ncols) : nullptr;
+    const float* xd = x_d8 ? (x_d8 + static_cast<size_t>(m0) * nb) : nullptr;
+    const float* xr = x_rot ? (x_rot + static_cast<size_t>(m0) * ncols) : nullptr;
+    int i = r0;
+    if (!exact_fp32 && w_s8) {
+      for (; i + 1 < r1; i += 2) {
+        if (i + 3 < r1) {
+#if defined(_MSC_VER)
+          _mm_prefetch(reinterpret_cast<const char*>(w_s8 + static_cast<size_t>(i + 2) * ncols), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(w_s8 + static_cast<size_t>(i + 3) * ncols), _MM_HINT_T0);
+#else
+          __builtin_prefetch(w_s8 + static_cast<size_t>(i + 2) * ncols, 0, 3);
+          __builtin_prefetch(w_s8 + static_cast<size_t>(i + 3) * ncols, 0, 3);
+#endif
+        }
+        float va[32], vb[32];
+        unpacked_dot_2rows_multi_s8_norem_avx2(
+            w_s8 + static_cast<size_t>(i) * ncols, w_d + static_cast<size_t>(i) * nb,
+            w_s8 + static_cast<size_t>(i + 1) * ncols, w_d + static_cast<size_t>(i + 1) * nb,
+            nb, xq, ncols, xd, mn, va, vb);
+        const int c0 = y_row_offset + i;
+        const int c1 = c0 + 1;
+        if (accumulate) {
+          for (int r = 0; r < mn; ++r) {
+            float* yr = y + static_cast<size_t>(m0 + r) * ldy;
+            yr[c0] += va[r];
+            yr[c1] += vb[r];
+          }
+        } else {
+          for (int r = 0; r < mn; ++r) {
+            float* yr = y + static_cast<size_t>(m0 + r) * ldy;
+            yr[c0] = va[r];
+            yr[c1] = vb[r];
+          }
+        }
+      }
+    }
+    for (; i < r1; ++i) {
+      float vals[32];
+      if (!exact_fp32 && w_s8) {
+        unpacked_dot_row_multi_s8_norem_avx2(
+            w_s8 + static_cast<size_t>(i) * ncols, w_d + static_cast<size_t>(i) * nb,
+            nb, xq, ncols, xd, mn, vals);
+      } else {
+        xq_decode_row_s8_d(type, weight, rb, i, ncols, row_scales, row_q.data(), row_d.data());
+        if (exact_fp32) {
+          unpacked_dot_row_multi_fp32_norem_avx2(row_q.data(), row_d.data(), nb, xr, ncols, mn, vals);
+        } else {
+          unpacked_dot_row_multi_s8_norem_avx2(row_q.data(), row_d.data(), nb, xq, ncols, xd, mn, vals);
+        }
+      }
+      const int out_col = y_row_offset + i;
+      if (accumulate) {
+        for (int r = 0; r < mn; ++r) y[static_cast<size_t>(m0 + r) * ldy + out_col] += vals[r];
+      } else {
+        for (int r = 0; r < mn; ++r) y[static_cast<size_t>(m0 + r) * ldy + out_col] = vals[r];
+      }
+    }
+  }
+}
+
+void xq_gu_range_avx2(uint32_t type, model::ActKind act,
+                      const uint8_t* gate_base, const uint8_t* up_base,
+                      const int8_t* gate_s8, const float* gate_d,
+                      const int8_t* up_s8, const float* up_d,
+                      const float* gate_rs, const float* up_rs,
+                      size_t rb_gu, int n_embd, int local_r0, int local_r1, int global_col_offset,
+                      bool exact_fp32, const int8_t* x_q8, const float* x_d8, const float* x_rot,
+                      int M, float* h, int ldh) {
+  const int nb = n_embd >> 7;
+  std::vector<int8_t> gq, uq;
+  std::vector<float> gd, ud;
+  if (exact_fp32 || !gate_s8 || !up_s8) {
+    gq.resize(static_cast<size_t>(n_embd));
+    uq.resize(static_cast<size_t>(n_embd));
+    gd.resize(static_cast<size_t>(nb));
+    ud.resize(static_cast<size_t>(nb));
+  }
+  for (int m0 = 0; m0 < M; m0 += 32) {
+    const int mn = std::min(32, M - m0);
+    const int8_t* xq = x_q8 ? (x_q8 + static_cast<size_t>(m0) * n_embd) : nullptr;
+    const float* xd = x_d8 ? (x_d8 + static_cast<size_t>(m0) * nb) : nullptr;
+    const float* xr = x_rot ? (x_rot + static_cast<size_t>(m0) * n_embd) : nullptr;
+    for (int i = local_r0; i < local_r1; ++i) {
+      float gv[32], uv[32];
+      if (!exact_fp32 && gate_s8 && up_s8) {
+        if (i + 2 < local_r1) {
+#if defined(_MSC_VER)
+          _mm_prefetch(reinterpret_cast<const char*>(gate_s8 + static_cast<size_t>(i + 2) * n_embd), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(up_s8 + static_cast<size_t>(i + 2) * n_embd), _MM_HINT_T0);
+#else
+          __builtin_prefetch(gate_s8 + static_cast<size_t>(i + 2) * n_embd, 0, 3);
+          __builtin_prefetch(up_s8 + static_cast<size_t>(i + 2) * n_embd, 0, 3);
+#endif
+        }
+        unpacked_dot_2rows_multi_s8_norem_avx2(
+            gate_s8 + static_cast<size_t>(i) * n_embd, gate_d + static_cast<size_t>(i) * nb,
+            up_s8 + static_cast<size_t>(i) * n_embd, up_d + static_cast<size_t>(i) * nb,
+            nb, xq, n_embd, xd, mn, gv, uv);
+      } else {
+        xq_decode_row_s8_d(type, gate_base, rb_gu, i, n_embd, gate_rs, gq.data(), gd.data());
+        xq_decode_row_s8_d(type, up_base, rb_gu, i, n_embd, up_rs, uq.data(), ud.data());
+        if (exact_fp32) {
+          unpacked_dot_row_multi_fp32_norem_avx2(gq.data(), gd.data(), nb, xr, n_embd, mn, gv);
+          unpacked_dot_row_multi_fp32_norem_avx2(uq.data(), ud.data(), nb, xr, n_embd, mn, uv);
+        } else {
+          unpacked_dot_2rows_multi_s8_norem_avx2(gq.data(), gd.data(), uq.data(), ud.data(),
+                                                 nb, xq, n_embd, xd, mn, gv, uv);
+        }
+      }
+      const int g_idx = global_col_offset + i;
+      for (int r = 0; r < mn; ++r) {
+        h[static_cast<size_t>(m0 + r) * ldh + g_idx] = apply_glu_gate(act, gv[r], uv[r]);
+      }
+    }
+  }
+}
+
+#endif  // AVX2
+
 void generic_linear_range_scalar(uint32_t type, const uint8_t* weight, size_t rb,
                                  int r0, int r1, int y_row_offset, int ncols,
                                  const float* x, int ldx, int M,
-                                 float* y, int ldy, bool accumulate, float scale2 = 1.0f) {
+                                 float* y, int ldy, bool accumulate, float scale2 = 1.0f,
+                                 const float* row_scales = nullptr) {
   std::vector<float> w_row(static_cast<size_t>(ncols));
   for (int i = r0; i < r1; ++i) {
-    vx::quant::dequant_row_scaled(type, weight + static_cast<size_t>(i) * rb, ncols, scale2, w_row.data());
+    if (vx::ggml_is_txq(type)) {
+      const float rsc = row_scales ? row_scales[i] : 1.0f;
+      vx::quant::dequant_txq_row(type, weight, rsc, ncols, i, w_row.data());
+    } else {
+      vx::quant::dequant_row_scaled(type, weight + static_cast<size_t>(i) * rb, ncols, scale2, w_row.data());
+    }
     const int out_col = y_row_offset + i;
     for (int r = 0; r < M; ++r) {
       const float* xr = x + static_cast<size_t>(r) * ldx;
@@ -1454,8 +1928,13 @@ void generic_linear_range_scalar(uint32_t type, const uint8_t* weight, size_t rb
 
 void unpack_fitq_rows_to_i8(uint32_t type, const uint8_t* src, size_t src_rb,
                             int nrows, int ncols,
-                            int8_t* dst_s8, float* dst_d) {
+                            int8_t* dst_s8, float* dst_d,
+                            const float* row_scales) {
   if (nrows <= 0 || ncols <= 0) return;
+  if (vx::ggml_is_xq_v22(type) && (ncols % 128 == 0)) {
+    unpack_xq_rows_to_i8_impl(type, src, src_rb, nrows, ncols, dst_s8, dst_d, row_scales);
+    return;
+  }
 #if defined(__AVX2__) || defined(_MSC_VER)
   if (host_has_avx2_fma() && (ncols % 128 == 0)) {
     switch (type) {
@@ -1469,7 +1948,7 @@ void unpack_fitq_rows_to_i8(uint32_t type, const uint8_t* src, size_t src_rb,
     }
   }
 #endif
-  vx::fail("unpack_fitq_rows_to_i8: requires AVX2 and FITQ-128 type");
+  vx::fail("unpack_fitq_rows_to_i8: requires AVX2 and FITQ-128 or XQ v2.2 type");
 }
 
 void dequant_fitq_matrix_mt(uint32_t type, const uint8_t* src, size_t src_rb,
@@ -1562,11 +2041,28 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
                       int row_begin, int row_end, int ncols,
                       const float* x, int ldx, int M,
                       float* y, int ldy, bool accumulate,
-                      bool exact_fp32, float scale2) {
+                      bool exact_fp32, float scale2,
+                      const float* row_scales) {
   if (row_begin >= row_end || M <= 0) return;
 #if defined(__AVX2__) || defined(_MSC_VER)
-  if (host_has_avx2_fma() && vx::quant::fitq::is_fitq(static_cast<int>(type)) && (ncols % 128 == 0) && scale2 == 1.0f) {
+  if (host_has_avx2_fma() && is_avx2_rot128_type(type) && (ncols % 128 == 0) && scale2 == 1.0f) {
     const int nb = ncols / 128;
+    if (vx::ggml_is_xq_v22(type)) {
+      if (exact_fp32) {
+        std::vector<float> x_rot(static_cast<size_t>(M) * ncols);
+        std::vector<float> x_sum(static_cast<size_t>(M) * nb);
+        fitq_prepare_x_fp32_avx2(x, ldx, M, ncols, x_rot.data(), x_sum.data());
+        xq_linear_range_avx2(type, weight, rb, nullptr, nullptr, row_begin, row_end, 0, ncols,
+                             row_scales, /*exact_fp32=*/true, nullptr, nullptr, x_rot.data(), M, y, ldy, accumulate);
+      } else {
+        std::vector<int8_t> x_q8(static_cast<size_t>(M) * ncols);
+        std::vector<float> x_d8(static_cast<size_t>(M) * nb);
+        fitq_prepare_x_i8_avx2(x, ldx, M, ncols, x_q8.data(), x_d8.data(), nullptr, nullptr);
+        xq_linear_range_avx2(type, weight, rb, nullptr, nullptr, row_begin, row_end, 0, ncols,
+                             row_scales, /*exact_fp32=*/false, x_q8.data(), x_d8.data(), nullptr, M, y, ldy, accumulate);
+      }
+      return;
+    }
     if (exact_fp32) {
       std::vector<float> x_rot(static_cast<size_t>(M) * ncols);
       std::vector<float> x_sum(static_cast<size_t>(M) * nb);
@@ -1597,7 +2093,7 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
     }
   }
 #endif
-  generic_linear_range_scalar(type, weight, rb, row_begin, row_end, 0, ncols, x, ldx, M, y, ldy, accumulate, scale2);
+  generic_linear_range_scalar(type, weight, rb, row_begin, row_end, 0, ncols, x, ldx, M, y, ldy, accumulate, scale2, row_scales);
 }
 
 CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_nodes, bool exact_fp32)
@@ -1776,12 +2272,12 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
   const uint32_t d_type = slice.down_type ? slice.down_type : slice.type;
   const bool homog_fitq = slice.has_gate && (g_type == slice.type) && (u_type == slice.type) && (d_type == slice.type) &&
                           (slice.b_gate == nullptr) && (slice.b_up == nullptr);
-  const bool fitq_avx2_ok = use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(slice.type)) &&
+  const bool fitq_avx2_ok = use_avx2_ && homog_fitq && is_avx2_rot128_type(slice.type) &&
                             ((slice.n_embd % 128) == 0) && ((slice.n_cpu % 128) == 0);
   const bool has_down_T = (slice.num_stripes > 0 && slice.stripes &&
                            (slice.stripes[0].down_transposed != nullptr || slice.stripes[0].down_T_s8 != nullptr));
   const bool has_down_s8 = (slice.num_stripes > 0 && slice.stripes && slice.stripes[0].down_s8 != nullptr);
-  job_sparse_mode_ = (fitq_avx2_ok &&
+  job_sparse_mode_ = (fitq_avx2_ok && vx::quant::fitq::is_fitq(static_cast<int>(slice.type)) &&
                       slice.gate_act_in != nullptr && has_down_T && (M <= 2 || !has_down_s8));
   job_gate_thr_ = 0.0f;
   job_gate_thr_per_m_.clear();
@@ -1935,12 +2431,20 @@ void CpuFfnPool::run_phase1_worker(int tid) {
   const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
                           (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up &&
                           job_slice_.gate_scale2 == 1.0f && job_slice_.up_scale2 == 1.0f && job_slice_.down_scale2 == 1.0f;
-  if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+  if (use_avx2_ && homog_fitq && is_avx2_rot128_type(job_slice_.type) &&
       ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
     const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
     const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
     const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
+    if (vx::ggml_is_xq_v22(job_slice_.type)) {
+      const float* g_rs = job_slice_.gate_row_scales ? (job_slice_.gate_row_scales + global_off) : nullptr;
+      const float* u_rs = job_slice_.up_row_scales ? (job_slice_.up_row_scales + global_off) : nullptr;
+      xq_gu_range_avx2(job_slice_.type, job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d,
+                       g_rs, u_rs, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off,
+                       exact_fp32_, xq, xd, xr, job_M_, h_mid_.data(), job_slice_.n_cpu);
+      return;
+    }
     // Packed FITQ path (`!up_s8`) has no `x_qsum` parameter and always requires `x_sum_`
     // (which `fitq_unpack_gpu_prequant_avx2` already populates as `scale * sum_a`).
     const float* xs = (exact_fp32_ || job_has_x_sum_ || !up_s8) ? x_sum_.data() : nullptr;
@@ -1971,13 +2475,23 @@ void CpuFfnPool::run_phase1_worker(int tid) {
   std::vector<float> wg(static_cast<size_t>(job_slice_.n_embd));
   std::vector<float> wu(static_cast<size_t>(job_slice_.n_embd));
   for (int i = local_r0; i < local_r1; ++i) {
-    if (job_slice_.has_gate && !job_slice_.gate_act_in && gate_ptr) {
-      vx::quant::dequant_row_scaled(g_type, gate_ptr + static_cast<size_t>(i) * rb_g,
-                                    job_slice_.n_embd, job_slice_.gate_scale2, wg.data());
-    }
-    vx::quant::dequant_row_scaled(u_type, up_ptr + static_cast<size_t>(i) * rb_u,
-                                  job_slice_.n_embd, job_slice_.up_scale2, wu.data());
     const int g_idx = global_off + i;
+    if (job_slice_.has_gate && !job_slice_.gate_act_in && gate_ptr) {
+      if (vx::ggml_is_txq(g_type)) {
+        const float rsc = job_slice_.gate_row_scales ? job_slice_.gate_row_scales[g_idx] : 1.0f;
+        vx::quant::dequant_txq_row(g_type, gate_ptr, rsc, job_slice_.n_embd, i, wg.data());
+      } else {
+        vx::quant::dequant_row_scaled(g_type, gate_ptr + static_cast<size_t>(i) * rb_g,
+                                      job_slice_.n_embd, job_slice_.gate_scale2, wg.data());
+      }
+    }
+    if (vx::ggml_is_txq(u_type)) {
+      const float rsc = job_slice_.up_row_scales ? job_slice_.up_row_scales[g_idx] : 1.0f;
+      vx::quant::dequant_txq_row(u_type, up_ptr, rsc, job_slice_.n_embd, i, wu.data());
+    } else {
+      vx::quant::dequant_row_scaled(u_type, up_ptr + static_cast<size_t>(i) * rb_u,
+                                    job_slice_.n_embd, job_slice_.up_scale2, wu.data());
+    }
     const float bg = job_slice_.b_gate ? job_slice_.b_gate[g_idx] : 0.0f;
     const float bu = job_slice_.b_up ? job_slice_.b_up[g_idx] : 0.0f;
     for (int r = 0; r < job_M_; ++r) {
@@ -2040,8 +2554,19 @@ void CpuFfnPool::run_phase2_worker(int tid) {
   const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
                           (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up &&
                           job_slice_.gate_scale2 == 1.0f && job_slice_.up_scale2 == 1.0f && job_slice_.down_scale2 == 1.0f;
-  if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+  if (use_avx2_ && homog_fitq && is_avx2_rot128_type(job_slice_.type) &&
       ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
+    if (vx::ggml_is_xq_v22(job_slice_.type)) {
+      const float* d_rs = job_slice_.down_row_scales ? (job_slice_.down_row_scales + y_off) : nullptr;
+      xq_linear_range_avx2(job_slice_.type, down_ptr, job_slice_.rb_down,
+                           exact_fp32_ ? nullptr : down_s8, exact_fp32_ ? nullptr : down_d,
+                           local_r0, local_r1, y_off, job_slice_.n_cpu, d_rs, exact_fp32_,
+                           exact_fp32_ ? nullptr : h_q8_.data(),
+                           exact_fp32_ ? nullptr : h_d8_.data(),
+                           exact_fp32_ ? h_rot_.data() : nullptr,
+                           job_M_, job_y_, job_ldy_, false);
+      return;
+    }
     if (!exact_fp32_ && down_s8) {
       switch (job_slice_.type) {
         case vx::quant::fitq::kFITQ_T2:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
@@ -2077,7 +2602,8 @@ void CpuFfnPool::run_phase2_worker(int tid) {
 #endif
   generic_linear_range_scalar(d_type, down_ptr, job_slice_.rb_down,
                               local_r0, local_r1, y_off, job_slice_.n_cpu, h_mid_.data(), job_slice_.n_cpu,
-                              job_M_, job_y_, job_ldy_, false, job_slice_.down_scale2);
+                              job_M_, job_y_, job_ldy_, false, job_slice_.down_scale2,
+                              job_slice_.down_row_scales ? (job_slice_.down_row_scales + y_off) : nullptr);
 }
 
 void CpuFfnPool::run_sparse_geglu_worker(int tid) {
@@ -2228,7 +2754,7 @@ void CpuFfnPool::worker_loop(int tid) {
           const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
           const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
                                   (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up;
-          if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+          if (use_avx2_ && homog_fitq && is_avx2_rot128_type(job_slice_.type) &&
               ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
             if (exact_fp32_) {
               fitq_prepare_x_fp32_avx2(h_mid_.data(), job_slice_.n_cpu, job_M_, job_slice_.n_cpu,

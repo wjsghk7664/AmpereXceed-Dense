@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "gpu/device_ctx.cuh"
 #include "kern/arch_policy.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "quant/vtq.h"
@@ -283,7 +284,7 @@ __global__ void __launch_bounds__(256, 2) k_mxfp8_gemm_sm120(
     size_t b_raw_rb, int N, int K,
     const uint8_t* __restrict__ a_codes,
     const uint8_t* __restrict__ a_scales,
-    int M, OutSegT out_segs, bool accumulate) {
+    int M, OutSegT out_segs, bool accumulate, int group_m = 8) {
 #if VX_ARCH_HAS_MMA_SM120_FP4
   static constexpr int kBK = 128;
   static constexpr int kStages = 2;
@@ -304,12 +305,12 @@ __global__ void __launch_bounds__(256, 2) k_mxfp8_gemm_sm120(
   const int cta_id = static_cast<int>(blockIdx.x);
   if (cta_id >= tok_tiles * row_tiles) return;
 
-  // 2D L2 Swizzling (`kGroupM = 8`): keeps BOTH A & B hot in L2 on 36-SM RTX 5060 Ti & 170-SM RTX 5090!
-  constexpr int kGroupM = 8;
-  const int num_pid_in_group = kGroupM * row_tiles;
+  // 2D L2 Swizzling (`group_m` sized to SKU L2 cache: 4 for <=36 MiB, 6 for 48-64 MiB, 8 for >=72 MiB).
+  const int eff_group_m = (group_m > 0) ? group_m : 4;
+  const int num_pid_in_group = eff_group_m * row_tiles;
   const int group_id = cta_id / num_pid_in_group;
-  const int first_m = group_id * kGroupM;
-  const int group_size_m = min(tok_tiles - first_m, kGroupM);
+  const int first_m = group_id * eff_group_m;
+  const int group_size_m = min(tok_tiles - first_m, eff_group_m);
   const int rem = cta_id - group_id * num_pid_in_group;
   const int tok_tile = first_m + (rem % group_size_m);
   const int row_tile = rem / group_size_m;
@@ -520,7 +521,7 @@ __global__ void __launch_bounds__(256, 2) k_mxfp8_gemm_sm120(
 #else
   (void)b_codes_or_raw; (void)b_scales_opt; (void)b_raw_rb;
   (void)N; (void)K; (void)a_codes; (void)a_scales;
-  (void)M; (void)out_segs; (void)accumulate;
+  (void)M; (void)out_segs; (void)accumulate; (void)group_m;
 #endif
 }
 
@@ -534,6 +535,8 @@ inline void launch_mxfp8_gemm_core_sm120(
   const bool use_small = (M < 128) || (N <= 1536 && M <= 512);
   int dev = 0;
   (void)cudaGetDevice(&dev);
+  const auto dinfo = vx::gpu::query_device_exec_info(dev, stream);
+  const int group_m = vx::gpu::recommended_gemm_group_m(dinfo.l2_bytes);
   const uint64_t dev_bit = (dev >= 0 && dev < 64) ? (uint64_t{1} << dev) : uint64_t{0};
   if (use_small) {
     constexpr int kBM = 64, kBN = 64, kBK = 128;
@@ -546,7 +549,7 @@ inline void launch_mxfp8_gemm_core_sm120(
     }
     const int grid = ((M + kBM - 1) / kBM) * ((N + kBN - 1) / kBN);
     k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 64, 64><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(
-        d_b_codes_or_raw, d_b_scales_opt, b_raw_rb, N, K, d_a_codes, d_a_scales, M, out_segs, accumulate);
+        d_b_codes_or_raw, d_b_scales_opt, b_raw_rb, N, K, d_a_codes, d_a_scales, M, out_segs, accumulate, group_m);
   } else {
     constexpr int kBM = 128, kBN = 64, kBK = 128;
     constexpr size_t kSmem = 2 * ((kBM * kBK + kBM * 4) + (B_NATIVE_33B ? (kBN * 4 * kMxBlockBytes) : (kBN * kBK + kBN * 4)));
@@ -560,7 +563,7 @@ inline void launch_mxfp8_gemm_core_sm120(
     }
     const int grid = ((M + kBM - 1) / kBM) * ((N + kBN - 1) / kBN);
     k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(
-        d_b_codes_or_raw, d_b_scales_opt, b_raw_rb, N, K, d_a_codes, d_a_scales, M, out_segs, accumulate);
+        d_b_codes_or_raw, d_b_scales_opt, b_raw_rb, N, K, d_a_codes, d_a_scales, M, out_segs, accumulate, group_m);
   }
 }
 

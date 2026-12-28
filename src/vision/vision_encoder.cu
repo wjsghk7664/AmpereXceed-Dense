@@ -9,14 +9,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <limits>
+#include <unordered_map>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "fitq/fitq2_codec.h"
+#include "fitq/fitq2_file.h"
 #include "kern/arch_policy.cuh"
+#include "kern/gpu_fitq2.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "platform/platform.h"
 #include "probe/probe.h"
 #include "quant/dequant.h"
 #include "quant/vtq.h"
@@ -34,6 +44,15 @@ namespace {
   } while (0)
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+
+inline uint16_t vis_f32_to_f16_bits(float v) {
+  if (!std::isfinite(v)) v = 0.0f;
+  v = std::clamp(v, -65504.0f, 65504.0f);
+  const __half h = __float2half_rn(v);
+  uint16_t bits = 0;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
+}
 
 struct AttnTile {
   int32_t seg_start;
@@ -1319,6 +1338,20 @@ struct VisionEncoder::Impl {
   float* d_std_bias = nullptr;     // Gemma 4 only (`[n_embd]`)
   float* d_std_scale = nullptr;    // Gemma 4 only (`[n_embd]`)
 
+  // Optional native FITQ 2.0 matrix metadata (`s_row` and `out_signs` live inside the layer slab or MatWeight).
+  struct Fitq2MatDesc {
+    bool is_fitq2 = false;
+    bool is_plain8 = false;
+    uint8_t code = 0;
+    int rot_in = 1;
+    int rot_out = 1;
+    int a8_block_size = 128;
+    float unit = 0.0f;
+    size_t s_row_off = 0;
+    size_t out_signs_off = std::numeric_limits<size_t>::max();
+    const uint32_t* d_sign_in = nullptr;
+  };
+
   // Multimodal adapter & projection (pinned in VRAM)
   struct MatWeight {
     uint32_t type = 0;
@@ -1328,6 +1361,9 @@ struct VisionEncoder::Impl {
     bool is_qp = false;
     float scale2 = 1.0f;
     uint8_t* d_ptr = nullptr;
+    Fitq2MatDesc f2;
+    float* d_f2_s_row = nullptr;
+    uint32_t* d_f2_out_signs = nullptr;
   };
   MatWeight w_adapter_fc1;         // Muse only
   MatWeight w_adapter_fc2;         // Muse only
@@ -1360,6 +1396,7 @@ struct VisionEncoder::Impl {
     size_t qkv_off = 0, out_off = 0, up_off = 0, down_off = 0;
     bool qkv_qp = false, out_qp = false, up_qp = false, down_qp = false;
     float qkv_scale2 = 1.0f, out_scale2 = 1.0f, up_scale2 = 1.0f, down_scale2 = 1.0f;
+    Fitq2MatDesc qkv_f2, out_f2, up_f2, down_f2;
     size_t slab_bytes = 0;
   };
   std::vector<LayerMatLayout> layer_layouts;
@@ -1385,9 +1422,27 @@ struct VisionEncoder::Impl {
   float* d_chunk_y_f32 = nullptr;      // [chunk_cap, max_k_chunk]
   float* d_chunk_geglu_f32 = nullptr;  // [chunk_cap, n_ff] (Gemma 4 GeGLU intermediate)
 
+  // Optional FITQ 2.0 chunked activation scratch & cached input sign vectors
+  int8_t* d_f2_i8 = nullptr;
+  float* d_f2_scale = nullptr;
+  int32_t* d_f2_sum = nullptr;
+  float* d_f2_wsum = nullptr;
+  float* d_f2_rot_tmp = nullptr;
+  float* d_f2_out_tmp = nullptr;
+  std::unordered_map<std::string, uint32_t*> fitq2_sign_cache;
+
   Impl(const vx::gguf::ModelFiles& mf, const VisionEncoderConfig& config) : cfg(config) {
     try {
       init(mf);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  Impl(const std::filesystem::path& fitq2_path, const VisionEncoderConfig& config) : cfg(config) {
+    try {
+      init_fitq2(fitq2_path);
     } catch (...) {
       cleanup();
       throw;
@@ -1813,6 +1868,758 @@ struct VisionEncoder::Impl {
     placement.vram_free_after = free_after;
   }
 
+  void init_fitq2(const std::filesystem::path& fitq2_path) {
+    const auto fm = vx::fitq2::Fitq2Model::open(fitq2_path);
+    const int a8_blk = fm.a8_block_size().value_or(128);
+    const std::filesystem::path dir = fm.folder();
+
+    nlohmann::json cfg_j = nlohmann::json::object();
+    {
+      const auto cp = dir / "config.json";
+      std::ifstream cf(cp, std::ios::binary);
+      if (cf) {
+        cfg_j = nlohmann::json::parse(cf);
+      } else if (!fm.meta_model_json().empty()) {
+        cfg_j = nlohmann::json::parse(fm.meta_model_json());
+      }
+    }
+    const nlohmann::json vcfg =
+        (cfg_j.contains("vision_config") && cfg_j["vision_config"].is_object())
+            ? cfg_j["vision_config"]
+            : nlohmann::json::object();
+    const nlohmann::json tcfg =
+        (cfg_j.contains("text_config") && cfg_j["text_config"].is_object())
+            ? cfg_j["text_config"]
+            : cfg_j;
+
+    nlohmann::json img_cfg = nlohmann::json::object();
+    {
+      const auto pp = dir / "processor_config.json";
+      std::ifstream pf(pp, std::ios::binary);
+      if (pf) {
+        try {
+          const auto pj = nlohmann::json::parse(pf);
+          if (pj.is_object() && pj.contains("image_processor") && pj["image_processor"].is_object()) {
+            img_cfg = pj["image_processor"];
+          }
+        } catch (...) {
+        }
+      }
+    }
+
+    auto j_int = [](const nlohmann::json& j, const char* k, int def_val) -> int {
+      return (j.is_object() && j.contains(k) && j[k].is_number_integer()) ? j[k].get<int>() : def_val;
+    };
+    auto j_flt = [](const nlohmann::json& j, const char* k, float def_val) -> float {
+      return (j.is_object() && j.contains(k) && j[k].is_number()) ? j[k].get<float>() : def_val;
+    };
+
+    const bool has_g4_patch =
+        (fm.find("model.vision_tower.patch_embedder.input_proj.weight") != nullptr) ||
+        (fm.find("vision_tower.patch_embedder.input_proj.weight") != nullptr);
+    const std::string mt = cfg_j.value("model_type", fm.model_type());
+    const bool is_gemma4 =
+        has_g4_patch || (mt.find("gemma4") != std::string::npos) || (mt.find("gemma_4") != std::string::npos);
+
+    VXD_VIS_CK(cudaSetDevice(cfg.device));
+
+    spec.vision_arch = is_gemma4 ? VisionArch::Gemma4 : VisionArch::MuseGlimmer;
+    spec.arch = is_gemma4 ? "gemma4_vision" : "muse_glimmer_vision";
+    spec.name = vx::platform::path_to_utf8(dir.filename());
+    if (spec.name.empty()) spec.name = spec.arch;
+    spec.layer_weight_type = static_cast<uint32_t>(vx::GgmlType::F16);
+
+    float rope_theta_v = is_gemma4 ? 100.0f : 10000.0f;
+    if (vcfg.contains("rope_parameters") && vcfg["rope_parameters"].is_object() &&
+        vcfg["rope_parameters"].contains("rope_theta") && vcfg["rope_parameters"]["rope_theta"].is_number()) {
+      rope_theta_v = vcfg["rope_parameters"]["rope_theta"].get<float>();
+    } else if (vcfg.contains("rope_theta") && vcfg["rope_theta"].is_number()) {
+      rope_theta_v = vcfg["rope_theta"].get<float>();
+    }
+
+    if (is_gemma4) {
+      spec.n_layer = j_int(vcfg, "num_hidden_layers", 27);
+      spec.n_embd = j_int(vcfg, "hidden_size", 1152);
+      spec.n_ff = j_int(vcfg, "intermediate_size", 4304);
+      spec.n_head = j_int(vcfg, "num_attention_heads", 16);
+      spec.head_dim = j_int(vcfg, "head_dim", spec.n_embd / std::max(1, spec.n_head));
+      spec.patch_size = j_int(vcfg, "patch_size", 16);
+      spec.patch_temporal = 1;
+      spec.merge_size = j_int(vcfg, "pooling_kernel_size", 3);
+      spec.position_embedding_size = j_int(vcfg, "position_embedding_size", 10240);
+      spec.standardize = vcfg.value("standardize", true);
+      spec.layer_norm_eps = j_flt(vcfg, "rms_norm_eps", 1e-6f);
+      spec.rope_theta = rope_theta_v;
+      spec.out_hidden_size = spec.n_embd;
+      spec.projector_hidden_size = spec.n_embd;
+      spec.text_hidden_size = j_int(tcfg, "hidden_size", 5376);
+      spec.text_rms_norm_eps = spec.layer_norm_eps;
+      spec.image_token_id = j_int(cfg_j, "image_token_id", 258880);
+      spec.image_start_token_id = j_int(cfg_j, "boi_token_id", 255999);
+      spec.image_end_token_id = j_int(cfg_j, "eoi_token_id", 258882);
+      spec.max_image_tokens = j_int(vcfg, "default_output_length",
+                                    j_int(cfg_j, "vision_soft_tokens_per_image", 280));
+      if (cfg.max_soft_tokens > 0) spec.max_image_tokens = cfg.max_soft_tokens;
+      if (cfg.max_soft_tokens_cap > 0 && spec.max_image_tokens > cfg.max_soft_tokens_cap) {
+        spec.max_image_tokens = cfg.max_soft_tokens_cap;
+      }
+      spec.layer_is_full.assign(static_cast<size_t>(spec.n_layer), 1);
+    } else {
+      spec.n_layer = j_int(vcfg, "num_hidden_layers", 50);
+      spec.n_embd = j_int(vcfg, "hidden_size", 1536);
+      spec.n_ff = j_int(vcfg, "intermediate_size", 8960);
+      spec.n_head = j_int(vcfg, "num_attention_heads", 16);
+      spec.head_dim = spec.n_embd / std::max(1, spec.n_head);
+      spec.patch_size = j_int(vcfg, "patch_size", 14);
+      spec.patch_temporal = j_int(vcfg, "patch_temporal", 2);
+      spec.merge_size = j_int(vcfg, "merge_size", 2);
+      spec.pos_emb_height = j_int(vcfg, "pos_emb_height", 32);
+      spec.pos_emb_width = j_int(vcfg, "pos_emb_width", 32);
+      spec.layer_norm_eps = j_flt(vcfg, "layer_norm_eps", 1e-5f);
+      spec.rope_theta = rope_theta_v;
+      spec.out_hidden_size = j_int(cfg_j, "out_hidden_size", spec.n_embd * spec.merge_size * spec.merge_size);
+      spec.projector_hidden_size = j_int(cfg_j, "projector_hidden_size", 4096);
+      spec.text_hidden_size = j_int(tcfg, "hidden_size", 6656);
+      spec.text_rms_norm_eps = j_flt(tcfg, "rms_norm_eps", 1e-5f);
+      spec.image_token_id = j_int(cfg_j, "image_token_id", 200092);
+      spec.image_start_token_id = 200080;
+      spec.image_end_token_id = 200081;
+      spec.max_image_tokens = j_int(img_cfg, "max_image_tokens", 4096);
+      if (cfg.max_soft_tokens > 0) spec.max_image_tokens = cfg.max_soft_tokens;
+
+      spec.layer_is_full.assign(static_cast<size_t>(spec.n_layer), 0);
+      if (vcfg.contains("layer_types") && vcfg["layer_types"].is_array() &&
+          vcfg["layer_types"].size() == static_cast<size_t>(spec.n_layer)) {
+        for (int l = 0; l < spec.n_layer; ++l) {
+          spec.layer_is_full[static_cast<size_t>(l)] =
+              (vcfg["layer_types"][static_cast<size_t>(l)].is_string() &&
+               vcfg["layer_types"][static_cast<size_t>(l)].get<std::string>() == "full_attention")
+                  ? 1
+                  : 0;
+        }
+      } else {
+        for (int l = 0; l < spec.n_layer; ++l) {
+          spec.layer_is_full[static_cast<size_t>(l)] = ((l + 1) % 4 == 0 || l == spec.n_layer - 1) ? 1 : 0;
+        }
+      }
+    }
+
+    // Read image special token IDs from tokenizer.json if present.
+    {
+      const auto tp = dir / "tokenizer.json";
+      std::ifstream tf(tp, std::ios::binary);
+      if (tf) {
+        try {
+          const auto tj = nlohmann::json::parse(tf);
+          if (tj.is_object() && tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+            for (const auto& tk : tj["added_tokens"]) {
+              if (!tk.is_object() || !tk.contains("content") || !tk.contains("id")) continue;
+              const std::string c = tk["content"].get<std::string>();
+              const int32_t id = tk["id"].get<int32_t>();
+              if (is_gemma4) {
+                if (c == "<|image>") spec.image_start_token_id = id;
+                else if (c == "<|image|>") spec.image_token_id = id;
+                else if (c == "<image|>") spec.image_end_token_id = id;
+              } else {
+                if (c == "<|image_start|>") spec.image_start_token_id = id;
+                else if (c == "<|image_end|>") spec.image_end_token_id = id;
+                else if (c == "<|patch|>") spec.image_token_id = id;
+              }
+            }
+          }
+        } catch (...) {
+        }
+      }
+    }
+
+    VXD_VIS_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
+    VXD_VIS_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
+    for (int i = 0; i < 2; ++i) {
+      VXD_VIS_CK(cudaEventCreateWithFlags(&ev_dma_ready[i], cudaEventDisableTiming));
+      VXD_VIS_CK(cudaEventCreateWithFlags(&ev_dma_consumed[i], cudaEventDisableTiming));
+    }
+
+    size_t free_b0 = 0, total_b0 = 0;
+    VXD_VIS_CK(cudaMemGetInfo(&free_b0, &total_b0));
+    placement.vram_free_before = free_b0;
+    placement.total_layers = spec.n_layer;
+
+    auto require_any = [&](const std::vector<std::string>& names) -> const vx::fitq2::TensorRecord& {
+      for (const auto& nm : names) {
+        if (const auto* r = fm.find(nm)) return *r;
+      }
+      vx::fail("vision FITQ 2.0: missing required tensor '{}'", names.empty() ? "" : names[0]);
+    };
+    auto get_sign_dev = [&](const std::string& sign_name) -> const uint32_t* {
+      if (sign_name.empty()) return nullptr;
+      if (auto it = fitq2_sign_cache.find(sign_name); it != fitq2_sign_cache.end()) return it->second;
+      const auto& srec = fm.require(sign_name);
+      const size_t nb = static_cast<size_t>(srec.bits.nbytes);
+      const size_t ab = std::max<size_t>((nb + 3u) & ~size_t(3u), 4u);
+      uint32_t* d_ptr = nullptr;
+      VXD_VIS_CK(cudaMalloc(&d_ptr, ab));
+      VXD_VIS_CK(cudaMemset(d_ptr, 0, ab));
+      if (nb > 0) {
+        VXD_VIS_CK(cudaMemcpy(d_ptr, fm.signs_bits_bytes(srec), nb, cudaMemcpyHostToDevice));
+      }
+      fitq2_sign_cache.emplace(sign_name, d_ptr);
+      return d_ptr;
+    };
+    auto upload_f16_rec = [&](const vx::fitq2::TensorRecord& rec) -> __half* {
+      std::vector<float> f32;
+      fm.decode_tensor_to_fp32(rec, f32, /*unrotate=*/true);
+      std::vector<uint16_t> f16(f32.size());
+      for (size_t i = 0; i < f32.size(); ++i) f16[i] = vis_f32_to_f16_bits(f32[i]);
+      const size_t nb = f16.size() * sizeof(uint16_t);
+      __half* ptr = nullptr;
+      VXD_VIS_CK(cudaMalloc(&ptr, nb));
+      VXD_VIS_CK(cudaMemcpy(ptr, f16.data(), nb, cudaMemcpyHostToDevice));
+      placement.total_weight_bytes += nb;
+      placement.vram_weight_bytes += nb;
+      return ptr;
+    };
+    auto upload_f32_rec = [&](const vx::fitq2::TensorRecord& rec) -> float* {
+      std::vector<float> f32;
+      fm.decode_tensor_to_fp32(rec, f32, /*unrotate=*/true);
+      const size_t nb = f32.size() * sizeof(float);
+      float* ptr = nullptr;
+      VXD_VIS_CK(cudaMalloc(&ptr, nb));
+      VXD_VIS_CK(cudaMemcpy(ptr, f32.data(), nb, cudaMemcpyHostToDevice));
+      placement.total_weight_bytes += nb;
+      placement.vram_weight_bytes += nb;
+      return ptr;
+    };
+
+    bool any_fitq2 = false;
+    auto upload_mat_f2 = [&](const vx::fitq2::TensorRecord& rec, MatWeight& out) {
+      if (rec.shape.size() != 2) vx::fail("vision FITQ 2.0: expected 2D tensor '{}'", rec.name);
+      out.N = static_cast<int>(rec.shape[0]);
+      out.K = static_cast<int>(rec.shape[1]);
+      out.scale2 = 1.0f;
+      if (rec.kind == vx::fitq2::StorageKind::Packed || rec.kind == vx::fitq2::StorageKind::Plain8) {
+        any_fitq2 = true;
+        out.f2.is_fitq2 = true;
+        out.f2.is_plain8 = (rec.kind == vx::fitq2::StorageKind::Plain8);
+        out.f2.code = static_cast<uint8_t>(rec.code);
+        out.f2.rot_in = rec.rot_in;
+        out.f2.rot_out = rec.rot_out;
+        out.f2.a8_block_size = a8_blk;
+        out.f2.unit = rec.unit;
+        out.f2.d_sign_in = get_sign_dev(rec.sign_in);
+        const size_t data_nb = out.f2.is_plain8 ? static_cast<size_t>(rec.u8.nbytes)
+                                                : static_cast<size_t>(rec.streams.nbytes);
+        const void* src_p = out.f2.is_plain8 ? static_cast<const void*>(fm.u8_ptr(rec))
+                                             : static_cast<const void*>(fm.streams_ptr(rec));
+        VXD_VIS_CK(cudaMalloc(&out.d_ptr, data_nb + 64));
+        VXD_VIS_CK(cudaMemset(out.d_ptr + data_nb, 0, 64));
+        VXD_VIS_CK(cudaMemcpy(out.d_ptr, src_p, data_nb, cudaMemcpyHostToDevice));
+        const size_t sr_nb = static_cast<size_t>(out.N) * sizeof(float);
+        VXD_VIS_CK(cudaMalloc(&out.d_f2_s_row, sr_nb));
+        VXD_VIS_CK(cudaMemcpy(out.d_f2_s_row, fm.s_row_ptr(rec), sr_nb, cudaMemcpyHostToDevice));
+        size_t os_nb = 0;
+        if (rec.has_out_signs && rec.out_signs.nbytes > 0) {
+          os_nb = static_cast<size_t>(rec.out_signs.nbytes);
+          const size_t ab = (os_nb + 3u) & ~size_t(3u);
+          VXD_VIS_CK(cudaMalloc(&out.d_f2_out_signs, ab));
+          VXD_VIS_CK(cudaMemset(out.d_f2_out_signs, 0, ab));
+          VXD_VIS_CK(cudaMemcpy(out.d_f2_out_signs, fm.out_signs_bytes(rec), os_nb, cudaMemcpyHostToDevice));
+        }
+        placement.total_weight_bytes += data_nb + sr_nb + os_nb;
+        placement.vram_weight_bytes += data_nb + sr_nb + os_nb;
+        return;
+      }
+      // `exact`, `int8row`, or `packedrow` -> decode to dense F16 for Tensor Core cuBLAS execution.
+      std::vector<float> f32;
+      fm.decode_tensor_to_fp32(rec, f32, /*unrotate=*/true);
+      std::vector<uint16_t> f16(f32.size());
+      for (size_t i = 0; i < f32.size(); ++i) f16[i] = vis_f32_to_f16_bits(f32[i]);
+      out.type = static_cast<uint32_t>(vx::GgmlType::F16);
+      out.rb = static_cast<size_t>(out.K) * sizeof(uint16_t);
+      const size_t nb = f16.size() * sizeof(uint16_t);
+      VXD_VIS_CK(cudaMalloc(&out.d_ptr, nb + 64));
+      VXD_VIS_CK(cudaMemset(out.d_ptr + nb, 0, 64));
+      VXD_VIS_CK(cudaMemcpy(out.d_ptr, f16.data(), nb, cudaMemcpyHostToDevice));
+      placement.total_weight_bytes += nb;
+      placement.vram_weight_bytes += nb;
+    };
+
+    const std::string vt_prefix =
+        (fm.find("model.vision_tower.patch_embedder.input_proj.weight") != nullptr ||
+         fm.find("model.vision_tower.patch_embedder.patch_embedding.weight") != nullptr)
+            ? "model.vision_tower."
+            : "vision_tower.";
+    const std::string ev_prefix =
+        (fm.find("model.embed_vision.embedding_projection.weight") != nullptr)
+            ? "model.embed_vision."
+            : "embed_vision.";
+
+    if (is_gemma4) {
+      d_patch_embd = upload_f16_rec(fm.require(vt_prefix + "patch_embedder.input_proj.weight"));
+      d_pos_embd = upload_f16_rec(require_any({vt_prefix + "patch_embedder.position_embedding_table",
+                                               vt_prefix + "patch_embedder.position_embedding_table.weight"}));
+      if (spec.standardize) {
+        d_std_bias = upload_f32_rec(fm.require(vt_prefix + "std_bias"));
+        d_std_scale = upload_f32_rec(fm.require(vt_prefix + "std_scale"));
+      }
+      upload_mat_f2(fm.require(ev_prefix + "embedding_projection.weight"), w_projection);
+    } else {
+      d_patch_embd = upload_f16_rec(fm.require(vt_prefix + "patch_embedder.patch_embedding.weight"));
+      d_pos_embd = upload_f16_rec(require_any({vt_prefix + "patch_embedder.position_embedding_table.weight",
+                                               vt_prefix + "patch_embedder.position_embedding_table"}));
+      d_ln_pre_w = upload_f32_rec(fm.require(vt_prefix + "ln_pre.weight"));
+      d_ln_pre_b = upload_f32_rec(fm.require(vt_prefix + "ln_pre.bias"));
+      d_ln_post_w = upload_f32_rec(fm.require(vt_prefix + "ln_post.weight"));
+      d_ln_post_b = upload_f32_rec(fm.require(vt_prefix + "ln_post.bias"));
+      upload_mat_f2(require_any({"model.vision_adapter.fc1.weight", "vision_adapter.fc1.weight"}), w_adapter_fc1);
+      upload_mat_f2(require_any({"model.vision_adapter.fc2.weight", "vision_adapter.fc2.weight"}), w_adapter_fc2);
+      upload_mat_f2(require_any({"model.vision_projection.weight", "vision_projection.weight"}), w_projection);
+    }
+
+    // Upload all layers' F32 norms + biases in one contiguous VRAM allocation.
+    const size_t vecs_per_layer =
+        is_gemma4 ? static_cast<size_t>(4 * spec.n_embd + 2 * spec.head_dim)
+                  : static_cast<size_t>(4 * spec.n_embd + 3 * spec.n_embd + spec.n_embd + spec.n_ff + spec.n_embd);
+    const size_t total_vec_floats = static_cast<size_t>(spec.n_layer) * vecs_per_layer;
+    std::vector<float> h_all_vecs(total_vec_floats);
+    VXD_VIS_CK(cudaMalloc(&d_all_layer_vecs, total_vec_floats * sizeof(float)));
+    layer_vecs.resize(static_cast<size_t>(spec.n_layer));
+    for (int l = 0; l < spec.n_layer; ++l) {
+      size_t off = static_cast<size_t>(l) * vecs_per_layer;
+      auto copy_vec = [&](const std::string& name, int expected) -> float* {
+        std::vector<float> tmp;
+        fm.decode_tensor_to_fp32(fm.require(name), tmp, /*unrotate=*/true);
+        if (static_cast<int>(tmp.size()) != expected) {
+          vx::fail("vision FITQ 2.0: tensor '{}' elems={} != expected {}", name, tmp.size(), expected);
+        }
+        std::memcpy(h_all_vecs.data() + off, tmp.data(), static_cast<size_t>(expected) * sizeof(float));
+        float* dptr = d_all_layer_vecs + off;
+        off += static_cast<size_t>(expected);
+        return dptr;
+      };
+      auto copy_concat3 = [&](const std::string& n0, const std::string& n1, const std::string& n2, int each) -> float* {
+        float* dptr = d_all_layer_vecs + off;
+        for (const std::string* nm : {&n0, &n1, &n2}) {
+          std::vector<float> tmp;
+          fm.decode_tensor_to_fp32(fm.require(*nm), tmp, /*unrotate=*/true);
+          if (static_cast<int>(tmp.size()) != each) {
+            vx::fail("vision FITQ 2.0: bias '{}' elems={} != expected {}", *nm, tmp.size(), each);
+          }
+          std::memcpy(h_all_vecs.data() + off, tmp.data(), static_cast<size_t>(each) * sizeof(float));
+          off += static_cast<size_t>(each);
+        }
+        return dptr;
+      };
+      auto& lv = layer_vecs[static_cast<size_t>(l)];
+      if (is_gemma4) {
+        const std::string lp = std::format("{}encoder.layers.{}.", vt_prefix, l);
+        lv.norm1_w = copy_vec(lp + "input_layernorm.weight", spec.n_embd);
+        lv.post_attn_norm_w = copy_vec(lp + "post_attention_layernorm.weight", spec.n_embd);
+        lv.norm2_w = copy_vec(lp + "pre_feedforward_layernorm.weight", spec.n_embd);
+        lv.post_ffn_norm_w = copy_vec(lp + "post_feedforward_layernorm.weight", spec.n_embd);
+        lv.q_norm_w = copy_vec(lp + "self_attn.q_norm.weight", spec.head_dim);
+        lv.k_norm_w = copy_vec(lp + "self_attn.k_norm.weight", spec.head_dim);
+      } else {
+        const std::string vp = std::format("{}layers.{}.", vt_prefix, l);
+        lv.norm1_w = copy_vec(vp + "norm1.weight", spec.n_embd);
+        lv.norm1_b = copy_vec(vp + "norm1.bias", spec.n_embd);
+        lv.norm2_w = copy_vec(vp + "norm2.weight", spec.n_embd);
+        lv.norm2_b = copy_vec(vp + "norm2.bias", spec.n_embd);
+        lv.b_qkv = copy_concat3(vp + "attn.q_proj.bias", vp + "attn.k_proj.bias", vp + "attn.v_proj.bias", spec.n_embd);
+        lv.b_out = copy_vec(vp + "attn.proj.bias", spec.n_embd);
+        lv.b_up = copy_vec(vp + "mlp.fc1.bias", spec.n_ff);
+        lv.b_down = copy_vec(vp + "mlp.fc2.bias", spec.n_embd);
+      }
+    }
+    VXD_VIS_CK(cudaMemcpy(d_all_layer_vecs, h_all_vecs.data(), total_vec_floats * sizeof(float), cudaMemcpyHostToDevice));
+    placement.total_weight_bytes += total_vec_floats * sizeof(float);
+    placement.vram_weight_bytes += total_vec_floats * sizeof(float);
+
+    // Helper: inspect or pack a group of 1..3 matrices sharing K into either native FITQ 2.0 or dense F16.
+    auto can_concat_fitq2_packed = [](const std::vector<const vx::fitq2::TensorRecord*>& recs) -> bool {
+      if (recs.empty()) return false;
+      const auto* r0 = recs[0];
+      if (r0->kind != vx::fitq2::StorageKind::Packed || r0->shape.size() != 2) return false;
+      if ((r0->shape[1] % 16) != 0) return false;
+      if (recs.size() > 1 && r0->rot_out > 1) return false;
+      for (const auto* r : recs) {
+        if (r->kind != vx::fitq2::StorageKind::Packed || r->shape.size() != 2) return false;
+        if (r->shape[1] != r0->shape[1] || (r->shape[0] % 16) != 0) return false;
+        if (r->code != r0->code || r->rot_in != r0->rot_in || r->rot_out != r0->rot_out ||
+            r->sign_in != r0->sign_in || r->unit != r0->unit) {
+          return false;
+        }
+      }
+      return true;
+    };
+    auto can_concat_fitq2_plain8 = [](const std::vector<const vx::fitq2::TensorRecord*>& recs) -> bool {
+      if (recs.empty()) return false;
+      const auto* r0 = recs[0];
+      if (r0->kind != vx::fitq2::StorageKind::Plain8 || r0->shape.size() != 2) return false;
+      if (recs.size() > 1 && r0->rot_out > 1) return false;
+      for (const auto* r : recs) {
+        if (r->kind != vx::fitq2::StorageKind::Plain8 || r->shape.size() != 2) return false;
+        if (r->shape[1] != r0->shape[1]) return false;
+        if (r->rot_in != r0->rot_in || r->rot_out != r0->rot_out || r->sign_in != r0->sign_in) return false;
+      }
+      return true;
+    };
+
+    auto measure_and_plan_mat = [&](const std::vector<const vx::fitq2::TensorRecord*>& recs,
+                                    size_t& cur_off,
+                                    uint32_t& out_type,
+                                    size_t& out_rb,
+                                    size_t& out_mat_off,
+                                    Fitq2MatDesc& out_f2) {
+      int64_t total_n = 0;
+      const int64_t K = recs[0]->shape[1];
+      for (const auto* r : recs) total_n += r->shape[0];
+      out_mat_off = cur_off;
+      out_f2 = {};
+      if (can_concat_fitq2_packed(recs)) {
+        any_fitq2 = true;
+        const auto* r0 = recs[0];
+        const auto cs = vx::fitq2::fitq2_code_spec_value(r0->code);
+        const size_t stream_nb =
+            static_cast<size_t>(K / 16) * static_cast<size_t>(total_n / 16) * static_cast<size_t>(cs.W) * 4u;
+        out_type = 0;
+        out_rb = 0;
+        out_f2.is_fitq2 = true;
+        out_f2.is_plain8 = false;
+        out_f2.code = static_cast<uint8_t>(r0->code);
+        out_f2.rot_in = r0->rot_in;
+        out_f2.rot_out = r0->rot_out;
+        out_f2.a8_block_size = a8_blk;
+        out_f2.unit = r0->unit;
+        out_f2.d_sign_in = get_sign_dev(r0->sign_in);
+        cur_off = align256(cur_off + stream_nb);
+        out_f2.s_row_off = cur_off;
+        cur_off = align256(cur_off + static_cast<size_t>(total_n) * sizeof(float));
+        if (recs.size() == 1 && r0->has_out_signs && r0->out_signs.nbytes > 0) {
+          out_f2.out_signs_off = cur_off;
+          cur_off = align256(cur_off + static_cast<size_t>((r0->out_signs.nbytes + 3u) & ~uint64_t(3u)));
+        }
+        return;
+      }
+      if (can_concat_fitq2_plain8(recs)) {
+        any_fitq2 = true;
+        const auto* r0 = recs[0];
+        const size_t u8_nb = static_cast<size_t>(total_n) * static_cast<size_t>(K);
+        out_type = 0;
+        out_rb = static_cast<size_t>(K);
+        out_f2.is_fitq2 = true;
+        out_f2.is_plain8 = true;
+        out_f2.rot_in = r0->rot_in;
+        out_f2.rot_out = r0->rot_out;
+        out_f2.a8_block_size = a8_blk;
+        out_f2.d_sign_in = get_sign_dev(r0->sign_in);
+        cur_off = align256(cur_off + u8_nb);
+        out_f2.s_row_off = cur_off;
+        cur_off = align256(cur_off + static_cast<size_t>(total_n) * sizeof(float));
+        if (recs.size() == 1 && r0->has_out_signs && r0->out_signs.nbytes > 0) {
+          out_f2.out_signs_off = cur_off;
+          cur_off = align256(cur_off + static_cast<size_t>((r0->out_signs.nbytes + 3u) & ~uint64_t(3u)));
+        }
+        return;
+      }
+      out_type = static_cast<uint32_t>(vx::GgmlType::F16);
+      out_rb = static_cast<size_t>(K) * sizeof(uint16_t);
+      cur_off = align256(cur_off + static_cast<size_t>(total_n) * out_rb);
+    };
+
+    auto pack_mat_into_slab = [&](const std::vector<const vx::fitq2::TensorRecord*>& recs,
+                                  size_t mat_off,
+                                  const Fitq2MatDesc& f2,
+                                  uint8_t* slab_dst) {
+      if (f2.is_fitq2 && !f2.is_plain8) {
+        const auto cs = vx::fitq2::fitq2_code_spec_value(static_cast<vx::fitq2::Fitq2Code>(f2.code));
+        const int64_t kt_cnt = recs[0]->shape[1] / 16;
+        int64_t total_nt = 0;
+        for (const auto* r : recs) total_nt += r->shape[0] / 16;
+        const size_t tile_bytes = static_cast<size_t>(cs.W) * 4u;
+        uint8_t* dst_streams = slab_dst + mat_off;
+        for (int64_t kt = 0; kt < kt_cnt; ++kt) {
+          int64_t nt_off = 0;
+          for (const auto* r : recs) {
+            const int64_t nt = r->shape[0] / 16;
+            const uint8_t* src_p =
+                reinterpret_cast<const uint8_t*>(fm.streams_ptr(*r)) + static_cast<size_t>(kt * nt) * tile_bytes;
+            uint8_t* dst_p = dst_streams + static_cast<size_t>(kt * total_nt + nt_off) * tile_bytes;
+            std::memcpy(dst_p, src_p, static_cast<size_t>(nt) * tile_bytes);
+            nt_off += nt;
+          }
+        }
+        float* dst_sr = reinterpret_cast<float*>(slab_dst + f2.s_row_off);
+        for (const auto* r : recs) {
+          std::memcpy(dst_sr, fm.s_row_ptr(*r), static_cast<size_t>(r->shape[0]) * sizeof(float));
+          dst_sr += r->shape[0];
+        }
+        if (f2.out_signs_off != std::numeric_limits<size_t>::max() && recs.size() == 1) {
+          std::memcpy(slab_dst + f2.out_signs_off, fm.out_signs_bytes(*recs[0]),
+                      static_cast<size_t>(recs[0]->out_signs.nbytes));
+        }
+        return;
+      }
+      if (f2.is_fitq2 && f2.is_plain8) {
+        uint8_t* dst_u8 = slab_dst + mat_off;
+        float* dst_sr = reinterpret_cast<float*>(slab_dst + f2.s_row_off);
+        for (const auto* r : recs) {
+          const size_t nb = static_cast<size_t>(r->u8.nbytes);
+          std::memcpy(dst_u8, fm.u8_ptr(*r), nb);
+          dst_u8 += nb;
+          std::memcpy(dst_sr, fm.s_row_ptr(*r), static_cast<size_t>(r->shape[0]) * sizeof(float));
+          dst_sr += r->shape[0];
+        }
+        if (f2.out_signs_off != std::numeric_limits<size_t>::max() && recs.size() == 1) {
+          std::memcpy(slab_dst + f2.out_signs_off, fm.out_signs_bytes(*recs[0]),
+                      static_cast<size_t>(recs[0]->out_signs.nbytes));
+        }
+        return;
+      }
+      // Dense F16 fallback (covers `exact` F16/BF16/F32, `int8row`, `packedrow`, or heterogeneous QKV).
+      uint16_t* dst_f16 = reinterpret_cast<uint16_t*>(slab_dst + mat_off);
+      for (const auto* r : recs) {
+        std::vector<float> f32;
+        fm.decode_tensor_to_fp32(*r, f32, /*unrotate=*/true);
+        for (size_t i = 0; i < f32.size(); ++i) dst_f16[i] = vis_f32_to_f16_bits(f32[i]);
+        dst_f16 += f32.size();
+      }
+    };
+
+    struct LayerRecGroup {
+      std::vector<const vx::fitq2::TensorRecord*> qkv, out, up, down;
+    };
+    std::vector<LayerRecGroup> layer_recs(static_cast<size_t>(spec.n_layer));
+    layer_layouts.resize(static_cast<size_t>(spec.n_layer));
+    uint64_t all_layers_bytes = 0;
+    for (int l = 0; l < spec.n_layer; ++l) {
+      auto& rg = layer_recs[static_cast<size_t>(l)];
+      if (is_gemma4) {
+        const std::string lp = std::format("{}encoder.layers.{}.", vt_prefix, l);
+        rg.qkv = {
+            &require_any({lp + "self_attn.q_proj.linear.weight", lp + "self_attn.q_proj.weight"}),
+            &require_any({lp + "self_attn.k_proj.linear.weight", lp + "self_attn.k_proj.weight"}),
+            &require_any({lp + "self_attn.v_proj.linear.weight", lp + "self_attn.v_proj.weight"}),
+        };
+        rg.out = {&require_any({lp + "self_attn.o_proj.linear.weight", lp + "self_attn.o_proj.weight"})};
+        rg.up = {
+            &require_any({lp + "mlp.gate_proj.linear.weight", lp + "mlp.gate_proj.weight"}),
+            &require_any({lp + "mlp.up_proj.linear.weight", lp + "mlp.up_proj.weight"}),
+        };
+        rg.down = {&require_any({lp + "mlp.down_proj.linear.weight", lp + "mlp.down_proj.weight"})};
+      } else {
+        const std::string vp = std::format("{}layers.{}.", vt_prefix, l);
+        rg.qkv = {&fm.require(vp + "attn.q_proj.weight"), &fm.require(vp + "attn.k_proj.weight"),
+                  &fm.require(vp + "attn.v_proj.weight")};
+        rg.out = {&fm.require(vp + "attn.proj.weight")};
+        rg.up = {&fm.require(vp + "mlp.fc1.weight")};
+        rg.down = {&fm.require(vp + "mlp.fc2.weight")};
+      }
+      auto& ly = layer_layouts[static_cast<size_t>(l)];
+      size_t off = 0;
+      measure_and_plan_mat(rg.qkv, off, ly.qkv_type, ly.qkv_rb, ly.qkv_off, ly.qkv_f2);
+      measure_and_plan_mat(rg.out, off, ly.out_type, ly.out_rb, ly.out_off, ly.out_f2);
+      measure_and_plan_mat(rg.up, off, ly.up_type, ly.up_rb, ly.up_off, ly.up_f2);
+      measure_and_plan_mat(rg.down, off, ly.down_type, ly.down_rb, ly.down_off, ly.down_f2);
+      ly.slab_bytes = off;
+      if (l == 0) {
+        if (ly.qkv_f2.is_fitq2) {
+          spec.layer_weight_label =
+              ly.qkv_f2.is_plain8
+                  ? "FITQ2-plain8"
+                  : std::string("FITQ2-") +
+                        vx::fitq2::fitq2_code_name(static_cast<vx::fitq2::Fitq2Code>(ly.qkv_f2.code));
+        } else {
+          spec.layer_weight_label = "FITQ2-F16";
+        }
+      }
+      max_layer_slab_bytes = std::max(max_layer_slab_bytes, ly.slab_bytes);
+      all_layers_bytes += ly.slab_bytes;
+    }
+    placement.total_weight_bytes += all_layers_bytes;
+
+    // Auto-Tier VRAM vs Hybrid vs Pinned-RAM Placement Decision (identical to GGUF path).
+    size_t free_now_rt = 0, total_now = 0;
+    VXD_VIS_CK(cudaMemGetInfo(&free_now_rt, &total_now));
+    uint64_t free_now = static_cast<uint64_t>(free_now_rt);
+    {
+      vx::probe::Result pr;
+      vx::probe::Options po;
+      po.measure_memory = false;
+      po.measure_links = false;
+      po.devices = {cfg.device};
+      vx::probe::probe_gpus(pr, po);
+      for (const auto& g : pr.gpus) {
+        if (g.index == cfg.device) {
+          if (g.vram_free > 0 && g.vram_free < free_now) free_now = g.vram_free;
+          const uint64_t wddm_guard =
+              (cfg.vram_margin_bytes > 0)
+                  ? cfg.vram_margin_bytes
+                  : ((g.driver_model == "WDDM") ? (384ull * 1024 * 1024) : 0ull);
+          free_now = (free_now > wddm_guard) ? (free_now - wddm_guard) : 0ull;
+          break;
+        }
+      }
+    }
+
+    const size_t max_k_chunk = static_cast<size_t>(std::max({
+        3 * spec.n_embd,
+        is_gemma4 ? (2 * spec.n_ff) : spec.n_ff,
+        spec.out_hidden_size,
+        spec.text_hidden_size}));
+    chunk_cap = (free_now > (768ull * 1024 * 1024))
+                    ? 2048
+                    : ((free_now > (320ull * 1024 * 1024))
+                           ? 1024
+                           : ((free_now > (192ull * 1024 * 1024)) ? 512 : 256));
+    const size_t geglu_scratch_b = is_gemma4 ? (static_cast<size_t>(chunk_cap) * spec.n_ff * sizeof(float)) : 0ull;
+    const size_t f2_nb = (max_k_chunk + 15u) / 16u;
+    const size_t f2_scratch_b =
+        any_fitq2 ? (static_cast<size_t>(chunk_cap) * max_k_chunk * (sizeof(int8_t) + 2u * sizeof(float)) +
+                     static_cast<size_t>(chunk_cap) * f2_nb * (sizeof(float) + sizeof(int32_t)) +
+                     static_cast<size_t>(chunk_cap) * sizeof(float))
+                  : 0ull;
+    const size_t chunk_scratch_b =
+        static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(__half) +
+        static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float) +
+        geglu_scratch_b + f2_scratch_b;
+    const size_t max_patches = static_cast<size_t>(std::max(1, spec.max_image_tokens)) *
+                               static_cast<size_t>(std::max(1, spec.merge_size) * std::max(1, spec.merge_size));
+    const size_t peak_image_act_b =
+        max_patches * static_cast<size_t>(spec.n_embd) * (2u * sizeof(float) + 3u * sizeof(__half)) +
+        32ull * 1024 * 1024;
+    const size_t desired_act_b = std::min<size_t>(peak_image_act_b, 384ull * 1024 * 1024);
+    const size_t activation_reserve_b = (free_now > desired_act_b + (256ull * 1024 * 1024))
+                                            ? desired_act_b
+                                            : ((free_now > (384ull * 1024 * 1024)) ? (192ull * 1024 * 1024)
+                                                                                   : (96ull * 1024 * 1024));
+
+    const size_t overhead_min = chunk_scratch_b + activation_reserve_b;
+    const uint64_t avail_for_layers = (free_now > overhead_min) ? (free_now - overhead_min) : 0ull;
+
+    int vram_layers = 0;
+    if (cfg.explicit_vram_layers >= 0) {
+      vram_layers = std::clamp(cfg.explicit_vram_layers, 0, spec.n_layer);
+    } else if (cfg.offload_mode == VisionOffloadMode::Vram) {
+      if (avail_for_layers < all_layers_bytes) {
+        vx::fail("VisionEncoder: --vision-mode vram requested ({:.1f} MiB layers) but only {:.1f} MiB safe VRAM available (free={:.1f} MiB)",
+                 all_layers_bytes / 1048576.0, avail_for_layers / 1048576.0, free_now / 1048576.0);
+      }
+      vram_layers = spec.n_layer;
+    } else if (cfg.offload_mode == VisionOffloadMode::Stream) {
+      vram_layers = 0;
+    } else {
+      if (avail_for_layers >= all_layers_bytes) {
+        vram_layers = spec.n_layer;
+      } else {
+        const uint64_t pp_cost = 2ull * max_layer_slab_bytes;
+        if (avail_for_layers > pp_cost) {
+          uint64_t budget = avail_for_layers - pp_cost;
+          for (int l = 0; l < spec.n_layer - 1; ++l) {
+            if (budget >= layer_layouts[static_cast<size_t>(l)].slab_bytes) {
+              budget -= layer_layouts[static_cast<size_t>(l)].slab_bytes;
+              ++vram_layers;
+            } else {
+              break;
+            }
+          }
+        } else {
+          vram_layers = 0;
+        }
+      }
+    }
+
+    VXD_VIS_CK(cudaMalloc(&d_chunk_x_f16, static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(__half)));
+    VXD_VIS_CK(cudaMalloc(&d_chunk_y_f32, static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float)));
+    if (is_gemma4) {
+      VXD_VIS_CK(cudaMalloc(&d_chunk_geglu_f32, static_cast<size_t>(chunk_cap) * spec.n_ff * sizeof(float)));
+    }
+    if (any_fitq2) {
+      VXD_VIS_CK(cudaMalloc(&d_f2_i8, static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(int8_t)));
+      VXD_VIS_CK(cudaMalloc(&d_f2_scale, static_cast<size_t>(chunk_cap) * f2_nb * sizeof(float)));
+      VXD_VIS_CK(cudaMalloc(&d_f2_sum, static_cast<size_t>(chunk_cap) * f2_nb * sizeof(int32_t)));
+      VXD_VIS_CK(cudaMalloc(&d_f2_wsum, static_cast<size_t>(chunk_cap) * sizeof(float)));
+      VXD_VIS_CK(cudaMalloc(&d_f2_rot_tmp, static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float)));
+      VXD_VIS_CK(cudaMalloc(&d_f2_out_tmp, static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float)));
+    }
+    placement.scratch_vram_bytes = chunk_scratch_b;
+
+    d_layer_slab.assign(static_cast<size_t>(spec.n_layer), nullptr);
+    h_pinned_layer_slab.assign(static_cast<size_t>(spec.n_layer), nullptr);
+    h_slab_is_pinned.assign(static_cast<size_t>(spec.n_layer), false);
+
+    uint64_t vram_pool_bytes = 0;
+    for (int l = 0; l < vram_layers; ++l) vram_pool_bytes += layer_layouts[static_cast<size_t>(l)].slab_bytes;
+    if (vram_pool_bytes > 0) {
+      VXD_VIS_CK(cudaMalloc(&d_vram_layer_pool, vram_pool_bytes + 64));
+      VXD_VIS_CK(cudaMemset(d_vram_layer_pool + vram_pool_bytes, 0, 64));
+      uint64_t off = 0;
+      for (int l = 0; l < vram_layers; ++l) {
+        d_layer_slab[static_cast<size_t>(l)] = d_vram_layer_pool + off;
+        off += layer_layouts[static_cast<size_t>(l)].slab_bytes;
+      }
+      placement.vram_weight_bytes += vram_pool_bytes;
+    }
+
+    const int ram_layers = spec.n_layer - vram_layers;
+    if (ram_layers > 0) {
+      for (int pp = 0; pp < 2; ++pp) {
+        VXD_VIS_CK(cudaMalloc(&d_pingpong_slab[pp], max_layer_slab_bytes + 64));
+        VXD_VIS_CK(cudaMemset(d_pingpong_slab[pp] + max_layer_slab_bytes, 0, 64));
+      }
+      placement.pingpong_vram_bytes = 2ull * max_layer_slab_bytes;
+    }
+
+    std::vector<uint8_t> tmp_slab(max_layer_slab_bytes);
+    bool need_bounce = false;
+    for (int l = 0; l < spec.n_layer; ++l) {
+      const auto& ly = layer_layouts[static_cast<size_t>(l)];
+      const auto& rg = layer_recs[static_cast<size_t>(l)];
+      std::memset(tmp_slab.data(), 0, ly.slab_bytes);
+      pack_mat_into_slab(rg.qkv, ly.qkv_off, ly.qkv_f2, tmp_slab.data());
+      pack_mat_into_slab(rg.out, ly.out_off, ly.out_f2, tmp_slab.data());
+      pack_mat_into_slab(rg.up, ly.up_off, ly.up_f2, tmp_slab.data());
+      pack_mat_into_slab(rg.down, ly.down_off, ly.down_f2, tmp_slab.data());
+
+      if (l < vram_layers) {
+        VXD_VIS_CK(cudaMemcpy(d_layer_slab[static_cast<size_t>(l)], tmp_slab.data(), ly.slab_bytes, cudaMemcpyHostToDevice));
+      } else {
+        uint8_t* hptr = nullptr;
+        if (cudaHostAlloc(reinterpret_cast<void**>(&hptr), ly.slab_bytes, cudaHostAllocDefault) == cudaSuccess) {
+          std::memcpy(hptr, tmp_slab.data(), ly.slab_bytes);
+          h_pinned_layer_slab[static_cast<size_t>(l)] = hptr;
+          h_slab_is_pinned[static_cast<size_t>(l)] = true;
+        } else {
+          (void)cudaGetLastError();
+          hptr = static_cast<uint8_t*>(std::malloc(ly.slab_bytes));
+          if (!hptr) vx::fail("VisionEncoder: host OOM allocating {} bytes for layer {}", ly.slab_bytes, l);
+          std::memcpy(hptr, tmp_slab.data(), ly.slab_bytes);
+          h_pinned_layer_slab[static_cast<size_t>(l)] = hptr;
+          h_slab_is_pinned[static_cast<size_t>(l)] = false;
+          need_bounce = true;
+        }
+        placement.ram_weight_bytes += ly.slab_bytes;
+      }
+    }
+    if (need_bounce) {
+      for (int pp = 0; pp < 2; ++pp) {
+        VXD_VIS_CK(cudaHostAlloc(reinterpret_cast<void**>(&h_bounce_slab[pp]), max_layer_slab_bytes, cudaHostAllocDefault));
+      }
+    }
+
+    placement.vram_layers = vram_layers;
+    placement.ram_stream_layers = ram_layers;
+    if (vram_layers == spec.n_layer) {
+      placement.effective_mode = VisionOffloadMode::Vram;
+    } else if (vram_layers > 0) {
+      placement.effective_mode = VisionOffloadMode::Hybrid;
+    } else {
+      placement.effective_mode = VisionOffloadMode::Stream;
+    }
+    size_t free_after = 0, total_after = 0;
+    VXD_VIS_CK(cudaMemGetInfo(&free_after, &total_after));
+    placement.vram_free_after = free_after;
+  }
+
   void cleanup() noexcept {
     (void)cudaSetDevice(cfg.device);
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
@@ -1828,9 +2635,11 @@ struct VisionEncoder::Impl {
     dfree(d_ln_post_b);
     dfree(d_std_bias);
     dfree(d_std_scale);
-    dfree(w_adapter_fc1.d_ptr);
-    dfree(w_adapter_fc2.d_ptr);
-    dfree(w_projection.d_ptr);
+    dfree(w_adapter_fc1.d_ptr); dfree(w_adapter_fc1.d_f2_s_row); dfree(w_adapter_fc1.d_f2_out_signs);
+    dfree(w_adapter_fc2.d_ptr); dfree(w_adapter_fc2.d_f2_s_row); dfree(w_adapter_fc2.d_f2_out_signs);
+    dfree(w_projection.d_ptr);  dfree(w_projection.d_f2_s_row);  dfree(w_projection.d_f2_out_signs);
+    for (auto& kv : fitq2_sign_cache) dfree(kv.second);
+    fitq2_sign_cache.clear();
     dfree(d_all_layer_vecs);
     dfree(d_vram_layer_pool);
     dfree(d_pingpong_slab[0]);
@@ -1839,6 +2648,12 @@ struct VisionEncoder::Impl {
     dfree(d_chunk_x_f16);
     dfree(d_chunk_y_f32);
     dfree(d_chunk_geglu_f32);
+    dfree(d_f2_i8);
+    dfree(d_f2_scale);
+    dfree(d_f2_sum);
+    dfree(d_f2_wsum);
+    dfree(d_f2_rot_tmp);
+    dfree(d_f2_out_tmp);
 
     for (size_t l = 0; l < h_pinned_layer_slab.size(); ++l) {
       if (!h_pinned_layer_slab[l]) continue;
@@ -1864,8 +2679,45 @@ struct VisionEncoder::Impl {
 
   // Linear projection for a chunk of `m` rows (m <= chunk_cap): Y[m, N_out] = X[m, K] @ W[N_out, K]^T
   void run_linear_chunk(uint32_t type, const uint8_t* d_w, size_t rb, int N_out, int K, bool is_qp,
-                        const float* d_x_f32, int m, float* d_y_f32, float scale2 = 1.0f) {
+                        const float* d_x_f32, int m, float* d_y_f32, float scale2 = 1.0f,
+                        const Fitq2MatDesc* f2 = nullptr, const uint8_t* slab_base = nullptr,
+                        const float* mat_s_row = nullptr, const uint32_t* mat_out_signs = nullptr) {
     if (m <= 0) return;
+    if (f2 != nullptr && f2->is_fitq2) {
+      const float* d_sr = slab_base ? reinterpret_cast<const float*>(slab_base + f2->s_row_off) : mat_s_row;
+      const uint32_t* d_os =
+          (slab_base && f2->out_signs_off != std::numeric_limits<size_t>::max())
+              ? reinterpret_cast<const uint32_t*>(slab_base + f2->out_signs_off)
+              : mat_out_signs;
+      const bool use_a16 = (f2->rot_in <= 1);
+      const float* x_f32 = nullptr;
+      if (use_a16) {
+        if (f2->rot_in > 1 || f2->d_sign_in != nullptr) {
+          vx::dense_fitq2::launch_fitq2_rot_f32(
+              d_x_f32, f2->d_sign_in, m, K, f2->rot_in, d_f2_rot_tmp, compute_stream);
+          x_f32 = d_f2_rot_tmp;
+        } else {
+          x_f32 = d_x_f32;
+        }
+      } else {
+        vx::dense_fitq2::launch_fitq2_rot_a8(
+            d_x_f32, f2->d_sign_in, m, K, f2->rot_in, f2->a8_block_size,
+            d_f2_i8, d_f2_scale, d_f2_sum, d_f2_wsum, d_f2_rot_tmp, compute_stream);
+      }
+      if (f2->is_plain8) {
+        vx::dense_fitq2::launch_fitq2_plain8_linear(
+            d_w, d_sr, d_os, f2->rot_out, f2->a8_block_size,
+            d_f2_i8, d_f2_scale, x_f32, m, N_out, K, N_out,
+            /*add_to_y=*/false, use_a16, /*det_mode=*/false, d_y_f32, d_f2_out_tmp, compute_stream);
+      } else {
+        vx::dense_fitq2::launch_fitq2_packed_linear(
+            f2->code, reinterpret_cast<const uint32_t*>(d_w), d_sr, d_os, f2->unit,
+            f2->rot_out, f2->a8_block_size,
+            d_f2_i8, d_f2_scale, d_f2_sum, d_f2_wsum, x_f32, m, N_out, K, N_out,
+            /*add_to_y=*/false, use_a16, /*det_mode=*/false, d_y_f32, d_f2_out_tmp, compute_stream);
+      }
+      return;
+    }
     if (vx::quant::vtq::is_vtq(static_cast<int>(type))) {
       axd::kern::gpu::launch_quantize_fitq_act(
           compute_stream, d_x_f32, K, m, K,
@@ -2069,7 +2921,8 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.qkv_type, slab + ly.qkv_off, ly.qkv_rb, 3 * D, D, ly.qkv_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.qkv_scale2);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.qkv_scale2,
+                         &ly.qkv_f2, slab);
         if (spec.head_dim == 72) {
           const dim3 g_qr(static_cast<unsigned>((spec.n_head + 3) / 4), static_cast<unsigned>(m));
           k_gemma4_vision_qkv_norm_rope_d72_f16<<<g_qr, 128, 0, compute_stream>>>(
@@ -2099,7 +2952,8 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.out_type, slab + ly.out_off, ly.out_rb, D, D, ly.out_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.out_scale2);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.out_scale2,
+                         &ly.out_f2, slab);
         k_vision_rmsnorm_residual_add_f32<<<m, 256, 0, compute_stream>>>(
             b.d_hidden + static_cast<size_t>(t0) * D, d_chunk_y_f32, lv.post_attn_norm_w, m, D, spec.layer_norm_eps);
       }
@@ -2110,11 +2964,13 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.up_type, slab + ly.up_off, ly.up_rb, 2 * spec.n_ff, D, ly.up_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.up_scale2);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.up_scale2,
+                         &ly.up_f2, slab);
         const dim3 g_geglu(static_cast<unsigned>((spec.n_ff + 255) / 256), static_cast<unsigned>(m));
         k_vision_geglu_tanh_f32<<<g_geglu, 256, 0, compute_stream>>>(d_chunk_y_f32, d_chunk_geglu_f32, m, spec.n_ff);
         run_linear_chunk(ly.down_type, slab + ly.down_off, ly.down_rb, D, spec.n_ff, ly.down_qp,
-                         d_chunk_geglu_f32, m, b.d_work + static_cast<size_t>(t0) * D, ly.down_scale2);
+                         d_chunk_geglu_f32, m, b.d_work + static_cast<size_t>(t0) * D, ly.down_scale2,
+                         &ly.down_f2, slab);
         k_vision_rmsnorm_residual_add_f32<<<m, 256, 0, compute_stream>>>(
             b.d_hidden + static_cast<size_t>(t0) * D, b.d_work + static_cast<size_t>(t0) * D,
             lv.post_ffn_norm_w, m, D, spec.layer_norm_eps);
@@ -2150,7 +3006,8 @@ struct VisionEncoder::Impl {
       run_linear_chunk(w_projection.type, w_projection.d_ptr, w_projection.rb,
                        spec.text_hidden_size, D, w_projection.is_qp,
                        b.d_pooled + static_cast<size_t>(t0) * D, m,
-                       b.d_out_embeds + static_cast<size_t>(t0) * spec.text_hidden_size, w_projection.scale2);
+                       b.d_out_embeds + static_cast<size_t>(t0) * spec.text_hidden_size, w_projection.scale2,
+                       &w_projection.f2, nullptr, w_projection.d_f2_s_row, w_projection.d_f2_out_signs);
     }
 
     VisionEncodeResult res;
@@ -2347,7 +3204,8 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.qkv_type, slab + ly.qkv_off, ly.qkv_rb, 3 * D, D, ly.qkv_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.qkv_scale2);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.qkv_scale2,
+                         &ly.qkv_f2, slab);
         const int half_pairs = spec.n_head * (spec.head_dim / 2);
         const dim3 g_rope(static_cast<unsigned>((half_pairs + 255) / 256), static_cast<unsigned>(m));
         k_vision_qkv_bias_rope_f16<<<g_rope, 256, 0, compute_stream>>>(
@@ -2375,7 +3233,8 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.out_type, slab + ly.out_off, ly.out_rb, D, D, ly.out_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.out_scale2);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.out_scale2,
+                         &ly.out_f2, slab);
         const dim3 g_res(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(m));
         k_vision_add_bias_residual_f32<<<g_res, 256, 0, compute_stream>>>(
             b.d_hidden + static_cast<size_t>(t0) * D, d_chunk_y_f32, lv.b_out, m, D);
@@ -2387,12 +3246,14 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.up_type, slab + ly.up_off, ly.up_rb, spec.n_ff, D, ly.up_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.up_scale2);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.up_scale2,
+                         &ly.up_f2, slab);
         const dim3 g_gelu(static_cast<unsigned>((spec.n_ff + 255) / 256), static_cast<unsigned>(m));
         k_vision_bias_gelu_f32<<<g_gelu, 256, 0, compute_stream>>>(d_chunk_y_f32, lv.b_up, m, spec.n_ff);
         // Output of fc2 fits in b.d_work[t0 .. t0+m) safely since we've already consumed b.d_work[t0..t0+m)!
         run_linear_chunk(ly.down_type, slab + ly.down_off, ly.down_rb, D, spec.n_ff, ly.down_qp,
-                         d_chunk_y_f32, m, b.d_work + static_cast<size_t>(t0) * D, ly.down_scale2);
+                         d_chunk_y_f32, m, b.d_work + static_cast<size_t>(t0) * D, ly.down_scale2,
+                         &ly.down_f2, slab);
         const dim3 g_res(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(m));
         k_vision_add_bias_residual_f32<<<g_res, 256, 0, compute_stream>>>(
             b.d_hidden + static_cast<size_t>(t0) * D, b.d_work + static_cast<size_t>(t0) * D, lv.b_down, m, D);
@@ -2438,7 +3299,8 @@ struct VisionEncoder::Impl {
       run_linear_chunk(w_adapter_fc1.type, w_adapter_fc1.d_ptr, w_adapter_fc1.rb,
                        spec.projector_hidden_size, spec.out_hidden_size, w_adapter_fc1.is_qp,
                        b.d_merged + static_cast<size_t>(t0) * spec.out_hidden_size, m,
-                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, w_adapter_fc1.scale2);
+                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, w_adapter_fc1.scale2,
+                       &w_adapter_fc1.f2, nullptr, w_adapter_fc1.d_f2_s_row, w_adapter_fc1.d_f2_out_signs);
       const dim3 g_act(static_cast<unsigned>((spec.projector_hidden_size + 255) / 256), static_cast<unsigned>(m));
       k_vision_bias_gelu_f32<<<g_act, 256, 0, compute_stream>>>(
           b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, nullptr, m, spec.projector_hidden_size);
@@ -2446,13 +3308,15 @@ struct VisionEncoder::Impl {
       // fc2: [m, 4096] -> [m, 4096] (via d_chunk_y_f32, then exact GELU)
       run_linear_chunk(w_adapter_fc2.type, w_adapter_fc2.d_ptr, w_adapter_fc2.rb,
                        spec.projector_hidden_size, spec.projector_hidden_size, w_adapter_fc2.is_qp,
-                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, m, d_chunk_y_f32, w_adapter_fc2.scale2);
+                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, m, d_chunk_y_f32, w_adapter_fc2.scale2,
+                       &w_adapter_fc2.f2, nullptr, w_adapter_fc2.d_f2_s_row, w_adapter_fc2.d_f2_out_signs);
       k_vision_bias_gelu_f32<<<g_act, 256, 0, compute_stream>>>(d_chunk_y_f32, nullptr, m, spec.projector_hidden_size);
 
       // projection: [m, 4096] -> [m, 6656]
       run_linear_chunk(w_projection.type, w_projection.d_ptr, w_projection.rb,
                        spec.text_hidden_size, spec.projector_hidden_size, w_projection.is_qp,
-                       d_chunk_y_f32, m, b.d_out_embeds + static_cast<size_t>(t0) * spec.text_hidden_size, w_projection.scale2);
+                       d_chunk_y_f32, m, b.d_out_embeds + static_cast<size_t>(t0) * spec.text_hidden_size, w_projection.scale2,
+                       &w_projection.f2, nullptr, w_projection.d_f2_s_row, w_projection.d_f2_out_signs);
     }
 
     // perception_emb_norm: RMSNorm without scale (eps = text_rms_norm_eps = 1e-5)
@@ -2481,6 +3345,8 @@ struct VisionEncoder::Impl {
 
 VisionEncoder::VisionEncoder(const vx::gguf::ModelFiles& mf, const VisionEncoderConfig& cfg)
     : impl_(std::make_unique<Impl>(mf, cfg)) {}
+VisionEncoder::VisionEncoder(const std::filesystem::path& fitq2_path, const VisionEncoderConfig& cfg)
+    : impl_(std::make_unique<Impl>(fitq2_path, cfg)) {}
 VisionEncoder::~VisionEncoder() = default;
 
 const VisionSpec& VisionEncoder::spec() const { return impl_->spec; }
@@ -2497,9 +3363,11 @@ std::string VisionEncoder::format_summary() const {
   const char* mode_tag = (p.effective_mode == VisionOffloadMode::Vram)     ? "FULL-VRAM"
                          : (p.effective_mode == VisionOffloadMode::Hybrid) ? "HYBRID"
                                                                            : "RAM-STREAM";
+  const std::string_view wlabel =
+      !s.layer_weight_label.empty() ? std::string_view(s.layer_weight_label) : vx::ggml_type_name(s.layer_weight_type);
   return std::format(
       "[VISION] Ready '{}' ({}L, {}, {:.1f} MiB): mode={} ({}/{} VRAM={:.1f} MiB, {}/{} RAM-stream={:.1f} MiB, pingpong={:.1f} MiB, scratch={:.1f} MiB, free_after={:.1f} MiB)",
-      s.name, s.n_layer, vx::ggml_type_name(s.layer_weight_type),
+      s.name, s.n_layer, wlabel,
       p.total_weight_bytes / 1048576.0, mode_tag,
       p.vram_layers, p.total_layers, p.vram_weight_bytes / 1048576.0,
       p.ram_stream_layers, p.total_layers, p.ram_weight_bytes / 1048576.0,

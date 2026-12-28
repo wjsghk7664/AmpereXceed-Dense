@@ -30,6 +30,9 @@
 #include "multi/dcp_policy.h"
 #include "spec/paged_attn_policy.h"
 #include "spec/topk_lse_policy.h"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 
 namespace axd::kern::gpu {
 
@@ -78,42 +81,21 @@ struct AxdGpuDevInfo {
   int sms = 28;
   int max_smem = 49152;
   size_t l2_bytes = 6ull << 20;
+  bool acc_f32_halved = false;
 };
 
-inline AxdGpuDevInfo axd_current_gpu_info(int* out_dev = nullptr) {
-  static std::atomic<uint8_t> s_ready[kAxdMaxCudaDevices]{};
-  static AxdGpuDevInfo s_info[kAxdMaxCudaDevices]{};
-  static std::mutex s_mu;
+inline AxdGpuDevInfo axd_current_gpu_info(int* out_dev = nullptr, cudaStream_t stream = nullptr) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
   if (out_dev) *out_dev = dev;
-  if (dev < kAxdMaxCudaDevices && s_ready[dev].load(std::memory_order_acquire) != 0) {
-    return s_info[dev];
-  }
+  const auto d = vx::gpu::query_device_exec_info(dev, stream);
   AxdGpuDevInfo info{};
-  int maj = 7, min_v = 0, sms = 28, max_smem = 49152, l2_b = 6 << 20;
-  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
-  if (cudaDeviceGetAttribute(&min_v, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || min_v < 0) min_v = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 28;
-  if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || max_smem < 49152) {
-    max_smem = 49152;
-  }
-  if (cudaDeviceGetAttribute(&l2_b, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2_b < (2 << 20)) {
-    l2_b = 6 << 20;
-  }
-  info.cc_major = maj;
-  info.cc_minor = min_v;
-  info.sms = sms;
-  info.max_smem = max_smem;
-  info.l2_bytes = static_cast<size_t>(l2_b);
-  if (dev < kAxdMaxCudaDevices) {
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (s_ready[dev].load(std::memory_order_relaxed) == 0) {
-      s_info[dev] = info;
-      s_ready[dev].store(1, std::memory_order_release);
-    }
-    return s_info[dev];
-  }
+  info.cc_major = d.cc_major;
+  info.cc_minor = d.cc_minor;
+  info.sms = d.sm_count;
+  info.max_smem = (d.optin_smem_bytes >= 49152) ? d.optin_smem_bytes : 49152;
+  info.l2_bytes = (d.l2_bytes >= (2ull << 20)) ? d.l2_bytes : (6ull << 20);
+  info.acc_f32_halved = d.acc_f32_halved;
   return info;
 }
 
@@ -1127,7 +1109,7 @@ struct BatchSeqDesc {
 
 // Fast Specialized `head_dim == 128` Online-Softmax Multi-Warp FlashDecoding (`4.7 KiB` SMEM vs `18.5 KiB`,
 // `o_acc[4]` vs `o_acc[16]`, `__expf` Volta SFU, ZERO integer `%` inside KV loop -> 2-3x faster Decode/Tree Attention!):
-template <bool KV_INT8 = false, bool IS_BATCH = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool ORDERED_TREE = false, bool LINEAR_PREFIX = false>
 static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -1191,7 +1173,9 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   const int pos_m = positions ? positions[m] : (sd.prefix_len + m_local);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
-  const int hist_end = min(sd.prefix_len, pos_m + 1);
+  // For linear prefill the entire slice is already in KV. Assign prior
+  // positions to the same warps regardless of how much prefix was cached.
+  const int hist_end = LINEAR_PREFIX ? pos_m : min(sd.prefix_len, pos_m + 1);
 
   int32_t qp = 0;
   float q_reg[4];
@@ -1272,23 +1256,48 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     }
   }
 
-  const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
-  for (int j = warp; j < sd.tok_count; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
-    const int pj = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
-    if (visible && pj >= min_pos) {
-      int slot;
+  if constexpr (LINEAR_PREFIX) {
+    if (warp == 0) {
       if (kv_slots) {
-        slot = kv_slots[sd.tok_offset + j];
+        attend_slot(kv_slots[m]);
       } else if (bt_row) {
-        const int bid = bt_row[pj >> 4];
-        if (bid < 0) continue;
-        slot = (bid << 4) + (pj & 15);
+        const int bid = bt_row[pos_m >> 4];
+        if (bid >= 0) attend_slot((bid << 4) + (pos_m & 15));
       } else {
-        slot = IS_BATCH ? (sd.kv_base + (is_sliding ? (pj % ring_mod) : pj))
-                        : (is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j));
+        attend_slot(sd.kv_base + (is_sliding ? pos_m % ring_mod : pos_m));
       }
-      attend_slot(slot);
+    }
+  } else if constexpr (ORDERED_TREE) {
+    // Match M=1 online softmax: ancestors continue the history stripes, then warp 0
+    // handles self. Logical positions, not scratch slots, determine the SWA stripe.
+    // One lane per local node. Parents precede children, so low bits come first.
+    const int pos = lane < sd.tok_count ? positions[sd.tok_offset + lane] : -1;
+    const int owner = lane == m_local ? 0 : ((pos - hist_begin) & (kWarps - 1));
+    uint32_t pending = tree_mask[m] & __ballot_sync(0xffffffffu, pos >= min_pos && warp == owner);
+    while (pending) {
+      const int j = __ffs(pending) - 1;
+      pending &= pending - 1u;
+      attend_slot(kv_slots[sd.tok_offset + j]);
+    }
+  } else {
+    const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+    for (int j = warp; j < sd.tok_count; j += kWarps) {
+      const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
+      const int pj = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
+      if (visible && pj >= min_pos) {
+        int slot;
+        if (kv_slots) {
+          slot = kv_slots[sd.tok_offset + j];
+        } else if (bt_row) {
+          const int bid = bt_row[pj >> 4];
+          if (bid < 0) continue;
+          slot = (bid << 4) + (pj & 15);
+        } else {
+          slot = IS_BATCH ? (sd.kv_base + (is_sliding ? (pj % ring_mod) : pj))
+                          : (is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j));
+        }
+        attend_slot(slot);
+      }
     }
   }
 
@@ -1750,7 +1759,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (t < cta_t_end) {
         int slot = is_sliding ? (t % kv_ring_cap) : t;
-        if (!is_sliding && block_table != nullptr) {
+        if (block_table != nullptr) {
           const int bid = block_table[t >> 4];
           slot = (bid >= 0) ? ((bid << 4) + (t & 15)) : -1;
         }
@@ -1794,7 +1803,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (t < cta_t_end) {
         int slot = is_sliding ? (t % kv_ring_cap) : t;
-        if (!is_sliding && block_table != nullptr) {
+        if (block_table != nullptr) {
           const int bid = block_table[t >> 4];
           slot = (bid >= 0) ? ((bid << 4) + (t & 15)) : -1;
         }
@@ -2031,7 +2040,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_spec_m8n8k4_d128_sm70(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int eff_prefix_len = prefix_len_ptr ? prefix_len_ptr[0] : prefix_len;
-  const bool use_bt = (!is_sliding && block_table != nullptr);
+  const bool use_bt = (block_table != nullptr);
 
   if (tid < M) {
     const int pm = positions[tid];
@@ -2464,7 +2473,7 @@ __device__ __forceinline__ uint4 fp4x8_to_half8_scaled(uint32_t packed8, __half2
   return out.u4;
 }
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool KV_FP4 = false>
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool KV_FP4 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -2482,11 +2491,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
   static constexpr int kBK = 32;
   static constexpr int kD = 128;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   __shared__ FlashPrefillSm86D128Smem sm;
 
@@ -2914,7 +2919,7 @@ struct alignas(16) FlashPrefillSm86D256Smem {
 };
 static_assert(sizeof(FlashPrefillSm86D256Smem) == 49152, "FlashPrefillSm86D256Smem must be exact 48 KiB (2 CTAs/SM on sm_86)");
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false>
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -2935,11 +2940,7 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
   static constexpr int kBK = 32;
   static constexpr int kD = 256;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   extern __shared__ __align__(16) uint8_t raw_d256_smem[];
   auto& sm = *reinterpret_cast<FlashPrefillSm86D256Smem*>(raw_d256_smem);
@@ -3332,7 +3333,7 @@ struct alignas(16) FlashPrefillSm86D512Smem {
 };
 static_assert(sizeof(FlashPrefillSm86D512Smem) == 98304, "FlashPrefillSm86D512Smem must be exact 96 KiB (<= 99 KiB sm_86 opt-in)");
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false>
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -3352,11 +3353,7 @@ static __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_s
   static constexpr int kBK = 32;
   static constexpr int kD = 512;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   extern __shared__ __align__(16) uint8_t raw_d512_smem[];
   auto& sm = *reinterpret_cast<FlashPrefillSm86D512Smem*>(raw_d512_smem);
@@ -3749,7 +3746,7 @@ struct alignas(16) FlashPrefillSm75D512Smem {
 };
 static_assert(sizeof(FlashPrefillSm75D512Smem) == 49152, "FlashPrefillSm75D512Smem must be exact 48 KiB (<= 50 KiB sm_75)");
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false>
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(128, 1) k_flash_prefill_m16n8k16_d512_sm75(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -3769,11 +3766,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_prefill_m16n8k16_d512_s
   static constexpr int kBK = 16;
   static constexpr int kD = 512;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   extern __shared__ __align__(16) uint8_t raw_d512_smem[];
   auto& sm = *reinterpret_cast<FlashPrefillSm75D512Smem*>(raw_d512_smem);
@@ -4159,8 +4152,8 @@ static __global__ void __launch_bounds__(128, 1) k_flash_prefill_m16n8k16_d512_s
 // 100% CUDA-Graph safe (`d_prefix_len_ptr`, `d_positions`, `d_kv_slots`, `d_tree_mask`, SWA ring wrap, INT8 & FP16 KV)!
 struct FlashSpecScratch {
   static constexpr int kMaxQ = 1024;
-  static constexpr int kMaxSplits = 16;
-  size_t max_elems = 0;                  // Total float capacity in d_part_o (8 MiB / 16 MiB on >=20GB GPUs)
+  static constexpr int kMaxSplits = 64;
+  size_t max_elems = 0;                  // Total float capacity in d_part_o
   size_t max_ml = 0;                     // Total (q_row * split) entries in d_part_m / d_part_l
   float* d_part_o = nullptr;             // [total_q_rows * n_splits * head_dim]
   float* d_part_m = nullptr;             // [total_q_rows * n_splits]
@@ -4173,14 +4166,21 @@ inline void get_flash_spec_caps(size_t& out_elems, size_t& out_ml) {
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) dev = 0;
   if (cached_big[dev] == 0) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.totalGlobalMem >= (20ull << 30)) {
-      cached_big[dev] = 2;
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+      if (prop.totalGlobalMem >= (40ull << 30)) {
+        cached_big[dev] = 4;
+      } else if (prop.totalGlobalMem >= (20ull << 30)) {
+        cached_big[dev] = 2;
+      } else {
+        cached_big[dev] = 1;
+      }
     } else {
+      (void)cudaGetLastError();
       cached_big[dev] = 1;
     }
   }
-  const size_t mult = (cached_big[dev] == 2) ? 2ull : 1ull;
-  out_ml = static_cast<size_t>(FlashSpecScratch::kMaxQ) * FlashSpecScratch::kMaxSplits * mult;
+  const size_t mult = static_cast<size_t>(cached_big[dev]);
+  out_ml = static_cast<size_t>(FlashSpecScratch::kMaxQ) * 16ull * mult;
   out_elems = out_ml * 128ull;
 }
 
@@ -4188,7 +4188,8 @@ inline int flash_spec_cap_splits(int total_q_rows, int head_dim, size_t max_elem
   if (total_q_rows <= 0 || head_dim <= 0) return 1;
   const size_t by_ml = max_ml / static_cast<size_t>(total_q_rows);
   const size_t by_el = max_elems / (static_cast<size_t>(total_q_rows) * static_cast<size_t>(head_dim));
-  const size_t cap = std::min<size_t>({static_cast<size_t>(FlashSpecScratch::kMaxSplits), by_ml, by_el});
+  const size_t dev_cap = (max_ml >= static_cast<size_t>(FlashSpecScratch::kMaxQ) * 64ull) ? 64ull : 16ull;
+  const size_t cap = std::min<size_t>({dev_cap, by_ml, by_el});
   return static_cast<int>(std::max<size_t>(1ull, cap));
 }
 
@@ -4230,7 +4231,7 @@ static __global__ void __launch_bounds__(256) k_flash_spec_combine_d128(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int q_idx = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int q_idx = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + warp;
   if (q_idx >= total_q_rows) return;
 
   const size_t ml_base = static_cast<size_t>(q_idx) * n_splits;
@@ -4273,7 +4274,7 @@ static __global__ void __launch_bounds__(256) k_flash_spec_combine_wide(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int q_idx = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int q_idx = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + warp;
   if (q_idx >= total_q_rows) return;
 
   const size_t ml_base = static_cast<size_t>(q_idx) * n_splits;
@@ -4325,7 +4326,7 @@ struct alignas(16) FlashSpecSm86D256Smem {
 };
 static_assert(sizeof(FlashSpecSm86D256Smem) == 49536, "FlashSpecSm86D256Smem must be 49,536 B (2 CTAs/SM on sm_86)");
 
-template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -4354,11 +4355,7 @@ static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86
   static constexpr int kD = 256;
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   extern __shared__ __align__(16) uint8_t raw_sd256_smem[];
   auto& sm = *reinterpret_cast<FlashSpecSm86D256Smem*>(raw_sd256_smem);
@@ -4841,7 +4838,7 @@ using FlashSpecSm75D512Smem = FlashSpecSm86D512SmemT<16>;
 static_assert(sizeof(FlashSpecSm86D512Smem) == 65920, "FlashSpecSm86D512Smem must be 65,920 B (<= 99 KiB sm_86 opt-in)");
 static_assert(sizeof(FlashSpecSm75D512Smem) == 49536, "FlashSpecSm75D512Smem must be 49,536 B (<= 64 KiB sm_75 opt-in)");
 
-template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false, int kBK = 32>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false, int kBK = 32, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -4875,11 +4872,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
   static constexpr int kD = 512;
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   extern __shared__ __align__(16) uint8_t raw_sd512_smem[];
   auto& sm = *reinterpret_cast<FlashSpecSm86D512SmemT<kBK>*>(raw_sd512_smem);
@@ -5618,7 +5611,7 @@ struct alignas(16) FlashPrefillSm80D512Smem {
 };
 static_assert(sizeof(FlashPrefillSm80D512Smem) == 82432, "FlashPrefillSm80D512Smem must be exact 82,432 B");
 
-template <bool KV_INT8 = false>
+template <bool KV_INT8 = false, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_sm80(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -5636,11 +5629,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_sm80(
   static constexpr int kBK = 32;
   static constexpr int kD = 512;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ == 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   extern __shared__ __align__(16) uint8_t raw_d512_smem[];
   auto& sm = *reinterpret_cast<FlashPrefillSm80D512Smem*>(raw_d512_smem);
@@ -6081,7 +6070,7 @@ struct alignas(16) FlashSpecSm86D128Smem {
   uint32_t s_mask[32];  //    128 B
 };
 
-template <bool KV_INT8 = false>
+template <bool KV_INT8 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(128, 3) k_flash_spec_m16n8k16_d128_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -6174,11 +6163,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_spec_m16n8k16_d128_sm86
   // Stage Q[64][128] into 16B XOR-swizzled sm.q (8 uint4/thread).
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
   const bool no_softcap = (softcap <= 0.0f);
   const float q_pre = kFastF16Acc ? (no_softcap ? (attn_scale * kLog2e) : attn_scale) : 1.0f;
   for (int idx = tid; idx < kBQ * (kD / 8); idx += 128) {
@@ -6863,13 +6848,14 @@ inline void launch_flash_attention(
     FlashSpecDeferCombine* defer_combine = nullptr,
     const int32_t* d_block_table = nullptr,
     const int32_t* d_vision_block_id = nullptr) {
-  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info(nullptr, stream);
   const int cached_cc = ginfo.cc_major;
   const int cached_cc_min = ginfo.cc_minor;
   const int cached_cc_full = cached_cc * 10 + cached_cc_min;
   const int cached_sms = ginfo.sms;
   const int cached_max_smem = ginfo.max_smem;
   const size_t cached_l2_bytes = ginfo.l2_bytes;
+  const bool fast_f16 = ginfo.acc_f32_halved;
   const bool prefill_eligible =
       ((M >= 16) || (M >= 1 && d_vision_block_id != nullptr)) &&
       d_tree_mask == nullptr && d_kv_slots == nullptr && d_prefix_len_ptr == nullptr &&
@@ -6882,98 +6868,114 @@ inline void launch_flash_attention(
   // 0) Ada sm_89 9.74x Gemma-4 Global D=512 Tensor-Core FlashPrefill (80.5 KiB SMEM, 0 spills):
   if (prefill_eligible && cached_cc == 8 && cached_cc_min == 9 && head_dim == 512 && d_vision_block_id == nullptr) {
     constexpr size_t d512_smem = sizeof(FlashPrefillSm80D512Smem);
-    static AxdSmemAttrCache ada_d512_attr{};
-    if (cached_max_smem >= static_cast<int>(d512_smem) &&
-        axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm80<KV_INT8>,
-                                static_cast<int>(d512_smem), ada_d512_attr, stream)) {
-      const int gqa = n_head / n_head_kv;
-      const int total_q = M * gqa;
-      const dim3 d512_grid(static_cast<unsigned>(n_head_kv),
-                           static_cast<unsigned>((total_q + 31) / 32));
-      k_flash_prefill_m16n8k16_d512_sm80<KV_INT8><<<d512_grid, 256, d512_smem, stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table);
-      return;
-    }
+    auto run_ada_d512 = [&]<bool FAST_F16>() -> bool {
+      static AxdSmemAttrCache ada_d512_attr{};
+      if (cached_max_smem >= static_cast<int>(d512_smem) &&
+          axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm80<KV_INT8, FAST_F16>,
+                                  static_cast<int>(d512_smem), ada_d512_attr, stream)) {
+        const int gqa = n_head / n_head_kv;
+        const int total_q = M * gqa;
+        const dim3 d512_grid(static_cast<unsigned>(n_head_kv),
+                             static_cast<unsigned>((total_q + 31) / 32));
+        k_flash_prefill_m16n8k16_d512_sm80<KV_INT8, FAST_F16><<<d512_grid, 256, d512_smem, stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table);
+        return true;
+      }
+      return false;
+    };
+    if (fast_f16 ? run_ada_d512.template operator()<true>() : run_ada_d512.template operator()<false>()) return;
   }
   // 1) Ampere/Ada/Blackwell 2x Full-Rate `m16n8k16` FlashPrefill for Gemma 4 Global `D=512` (96 KiB XOR SMEM, Split-D)
   if (prefill_eligible && cached_cc >= 8 && head_dim == 512 && d_vision_block_id == nullptr &&
       cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
-    static AxdSmemAttrCache pf_d512_ng{}, pf_d512_hg{};
     const int gqa = n_head / n_head_kv;
     const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
-    if (use_head_grouped &&
-        axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, true, false>,
-                                static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), pf_d512_hg, stream)) {
-      const dim3 sm86_grid(n_qt, static_cast<unsigned>(n_head_kv));
-      k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, true, false><<<sm86_grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
-      return;
-    }
-    if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, false>,
-                                static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), pf_d512_ng, stream)) {
-      const dim3 sm86_grid(static_cast<unsigned>(n_head_kv), n_qt);
-      k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, false><<<sm86_grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
-      return;
-    }
+    auto run_d512_sm86 = [&]<bool FAST_F16>() -> bool {
+      static AxdSmemAttrCache pf_d512_ng{}, pf_d512_hg{};
+      if (use_head_grouped &&
+          axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, true, false, false, FAST_F16>,
+                                  static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), pf_d512_hg, stream)) {
+        const dim3 sm86_grid(n_qt, static_cast<unsigned>(n_head_kv));
+        k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, true, false, false, FAST_F16><<<sm86_grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
+        return true;
+      }
+      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, false, false, FAST_F16>,
+                                  static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), pf_d512_ng, stream)) {
+        const dim3 sm86_grid(static_cast<unsigned>(n_head_kv), n_qt);
+        k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, false, false, FAST_F16><<<sm86_grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
+        return true;
+      }
+      return false;
+    };
+    if (fast_f16 ? run_d512_sm86.template operator()<true>() : run_d512_sm86.template operator()<false>()) return;
   }
   // 1b) Turing sm_75 (<= 64 KiB SMEM) `m16n8k16` FlashPrefill for Gemma 4 Global `D=512` (48 KiB XOR SMEM, Split-D)
   if (prefill_eligible && cached_cc_full >= 75 && head_dim == 512 && d_vision_block_id == nullptr &&
       cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
-    static AxdSmemAttrCache pf_d512_sm75_ng{}, pf_d512_sm75_hg{};
     const int gqa = n_head / n_head_kv;
     const unsigned n_qt = static_cast<unsigned>((M * gqa + 31) / 32);
-    if (use_head_grouped &&
-        axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, true, false>,
-                                static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), pf_d512_sm75_hg, stream)) {
-      const dim3 sm75_grid(n_qt, static_cast<unsigned>(n_head_kv));
-      k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, true, false><<<sm75_grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
-      return;
-    }
-    if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, false>,
-                                static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), pf_d512_sm75_ng, stream)) {
-      const dim3 sm75_grid(static_cast<unsigned>(n_head_kv), n_qt);
-      k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, false><<<sm75_grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
-      return;
-    }
+    auto run_d512_sm75 = [&]<bool FAST_F16>() -> bool {
+      static AxdSmemAttrCache pf_d512_sm75_ng{}, pf_d512_sm75_hg{};
+      if (use_head_grouped &&
+          axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, true, false, false, FAST_F16>,
+                                  static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), pf_d512_sm75_hg, stream)) {
+        const dim3 sm75_grid(n_qt, static_cast<unsigned>(n_head_kv));
+        k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, true, false, false, FAST_F16><<<sm75_grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
+        return true;
+      }
+      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, false, false, FAST_F16>,
+                                  static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), pf_d512_sm75_ng, stream)) {
+        const dim3 sm75_grid(static_cast<unsigned>(n_head_kv), n_qt);
+        k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, false, false, FAST_F16><<<sm75_grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
+        return true;
+      }
+      return false;
+    };
+    if (fast_f16 ? run_d512_sm75.template operator()<true>() : run_d512_sm75.template operator()<false>()) return;
   }
   // 2) Turing/Ampere/Ada/Blackwell 2x Full-Rate `m16n8k16` FlashPrefill for Gemma 4 Local `D=256` (+ Bidirectional Vision Blocks!)
   if (prefill_eligible && cached_cc_full >= 75 && head_dim == 256 &&
       cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
-    static AxdSmemAttrCache pf_d256_ng{}, pf_d256_hg{};
     const int gqa = n_head / n_head_kv;
     const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
-    if (use_head_grouped && d_vision_block_id == nullptr &&
-        axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, true, false>,
-                                static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), pf_d256_hg, stream)) {
-      const dim3 sm86_grid(n_qt, static_cast<unsigned>(n_head_kv));
-      k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, true, false><<<sm86_grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, nullptr);
-      return;
-    }
-    if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, false>,
-                                static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), pf_d256_ng, stream)) {
-      const dim3 sm86_grid(static_cast<unsigned>(n_head_kv), n_qt);
-      k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, false><<<sm86_grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, d_vision_block_id);
-      return;
-    }
+    auto run_d256_sm86 = [&]<bool FAST_F16>() -> bool {
+      static AxdSmemAttrCache pf_d256_ng{}, pf_d256_hg{};
+      if (use_head_grouped && d_vision_block_id == nullptr &&
+          axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, true, false, false, FAST_F16>,
+                                  static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), pf_d256_hg, stream)) {
+        const dim3 sm86_grid(n_qt, static_cast<unsigned>(n_head_kv));
+        k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, true, false, false, FAST_F16><<<sm86_grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, nullptr);
+        return true;
+      }
+      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, false, false, FAST_F16>,
+                                  static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), pf_d256_ng, stream)) {
+        const dim3 sm86_grid(static_cast<unsigned>(n_head_kv), n_qt);
+        k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, false, false, FAST_F16><<<sm86_grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, d_vision_block_id);
+        return true;
+      }
+      return false;
+    };
+    if (fast_f16 ? run_d256_sm86.template operator()<true>() : run_d256_sm86.template operator()<false>()) return;
   }
   // 3) Standard `head_dim <= 256` Tensor-Core Prefill (`D=128` 2x Full-Rate Double-Buffered + L2-Adaptive HEAD_GROUPED)
   if (prefill_eligible && head_dim <= FlashPrefillWmmaSmem::kMaxD && d_vision_block_id == nullptr) {
@@ -6981,24 +6983,30 @@ inline void launch_flash_attention(
     const int total_q = M * gqa;
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
+    // Note: On Hopper sm_90a, 2-CTA/SM mma.m16n8k16 (with full-rate FP32-acc via fast_f16==false)
+    // stays faster than 3-WG FA3 at 16K prefill due to higher CTA occupancy and lower barrier overhead.
     if (cached_cc_full >= 75 && head_dim == 128) {
-      static AxdSmemAttrCache sm86_attr_ng{}, sm86_attr_hg{};
       const unsigned n_qt = static_cast<unsigned>((total_q + 127) / 128);
-      if (use_head_grouped) {
-        (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, true>, 0, sm86_attr_hg, stream);
-        const dim3 sm86_grid(n_qt, static_cast<unsigned>(n_head_kv));
-        k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, true><<<sm86_grid, 256, 0, stream>>>(
-            d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_attn_out, d_k_scale, d_v_scale, d_block_table);
-      } else {
-        (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, false>, 0, sm86_attr_ng, stream);
-        const dim3 sm86_grid(static_cast<unsigned>(n_head_kv), n_qt);
-        k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, false><<<sm86_grid, 256, 0, stream>>>(
-            d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_attn_out, d_k_scale, d_v_scale, d_block_table);
-      }
+      auto run_d128_sm86 = [&]<bool FAST_F16>() {
+        static AxdSmemAttrCache sm86_attr_ng{}, sm86_attr_hg{};
+        if (use_head_grouped) {
+          (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, true, false, FAST_F16>, 0, sm86_attr_hg, stream);
+          const dim3 sm86_grid(n_qt, static_cast<unsigned>(n_head_kv));
+          k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, true, false, FAST_F16><<<sm86_grid, 256, 0, stream>>>(
+              d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_scale, d_v_scale, d_block_table);
+        } else {
+          (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, false, false, FAST_F16>, 0, sm86_attr_ng, stream);
+          const dim3 sm86_grid(static_cast<unsigned>(n_head_kv), n_qt);
+          k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, false, false, FAST_F16><<<sm86_grid, 256, 0, stream>>>(
+              d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_scale, d_v_scale, d_block_table);
+        }
+      };
+      if (fast_f16) run_d128_sm86.template operator()<true>();
+      else          run_d128_sm86.template operator()<false>();
       return;
     }
     if (cached_cc == 7 && cached_cc_min == 0 && head_dim == 128) {
@@ -7136,14 +7144,18 @@ inline void launch_flash_attention(
                          static_cast<unsigned>(n_q_tiles),
                          static_cast<unsigned>(n_splits));
     if (head_dim == 128) {
-      static AxdSmemAttrCache spec_c100_set{};
-      (void)axd_configure_smem_attr(k_flash_spec_m16n8k16_d128_sm86<KV_INT8>, 0, spec_c100_set, stream);
-      k_flash_spec_m16n8k16_d128_sm86<KV_INT8><<<spec_grid, 128, 0, stream>>>(
-          d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_positions, d_kv_slots, d_tree_mask, d_attn_out,
-          d_k_scale, d_v_scale, d_prefix_len_ptr,
-          n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table);
+      auto run_spec_d128 = [&]<bool FAST_F16>() {
+        static AxdSmemAttrCache spec_c100_set{};
+        (void)axd_configure_smem_attr(k_flash_spec_m16n8k16_d128_sm86<KV_INT8, FAST_F16>, 0, spec_c100_set, stream);
+        k_flash_spec_m16n8k16_d128_sm86<KV_INT8, FAST_F16><<<spec_grid, 128, 0, stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_tree_mask, d_attn_out,
+            d_k_scale, d_v_scale, d_prefix_len_ptr,
+            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table);
+      };
+      if (fast_f16) run_spec_d128.template operator()<true>();
+      else          run_spec_d128.template operator()<false>();
       if (n_splits > 1) {
         if (defer_combine != nullptr) {
           defer_combine->part_o = sc.d_part_o;
@@ -7158,15 +7170,21 @@ inline void launch_flash_attention(
       return;
     }
     if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) {
-      static AxdSmemAttrCache spec_d256_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d256_sm86<KV_INT8, false>,
-                                  static_cast<int>(sizeof(FlashSpecSm86D256Smem)), spec_d256_attr, stream)) {
-        k_flash_tc_spec_batch_d256_sm86<KV_INT8, false><<<spec_grid, 128, sizeof(FlashSpecSm86D256Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_positions, d_kv_slots, d_tree_mask, d_attn_out,
-            d_k_scale, d_v_scale, d_prefix_len_ptr,
-            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+      auto run_spec_d256 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache spec_d256_attr{};
+        if (axd_configure_smem_attr(k_flash_tc_spec_batch_d256_sm86<KV_INT8, false, false, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashSpecSm86D256Smem)), spec_d256_attr, stream)) {
+          k_flash_tc_spec_batch_d256_sm86<KV_INT8, false, false, FAST_F16><<<spec_grid, 128, sizeof(FlashSpecSm86D256Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_positions, d_kv_slots, d_tree_mask, d_attn_out,
+              d_k_scale, d_v_scale, d_prefix_len_ptr,
+              n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_spec_d256.template operator()<true>() : run_spec_d256.template operator()<false>()) {
         if (n_splits > 1) {
           if (defer_combine != nullptr) {
             defer_combine->part_o = sc.d_part_o;
@@ -7182,15 +7200,21 @@ inline void launch_flash_attention(
       }
     }
     if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
-      static AxdSmemAttrCache spec_d512_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 32>,
-                                  static_cast<int>(sizeof(FlashSpecSm86D512Smem)), spec_d512_attr, stream)) {
-        k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 32><<<spec_grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_positions, d_kv_slots, d_tree_mask, d_attn_out,
-            d_k_scale, d_v_scale, d_prefix_len_ptr,
-            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+      auto run_spec_d512 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache spec_d512_attr{};
+        if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 32, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashSpecSm86D512Smem)), spec_d512_attr, stream)) {
+          k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 32, FAST_F16><<<spec_grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_positions, d_kv_slots, d_tree_mask, d_attn_out,
+              d_k_scale, d_v_scale, d_prefix_len_ptr,
+              n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_spec_d512.template operator()<true>() : run_spec_d512.template operator()<false>()) {
         if (n_splits > 1) {
           if (defer_combine != nullptr) {
             defer_combine->part_o = sc.d_part_o;
@@ -7206,15 +7230,21 @@ inline void launch_flash_attention(
       }
     }
     if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem))) {
-      static AxdSmemAttrCache spec_d512_sm75_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 16>,
-                                  static_cast<int>(sizeof(FlashSpecSm75D512Smem)), spec_d512_sm75_attr, stream)) {
-        k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 16><<<spec_grid, 128, sizeof(FlashSpecSm75D512Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
-            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_positions, d_kv_slots, d_tree_mask, d_attn_out,
-            d_k_scale, d_v_scale, d_prefix_len_ptr,
-            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+      auto run_spec_d512_sm75 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache spec_d512_sm75_attr{};
+        if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 16, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashSpecSm75D512Smem)), spec_d512_sm75_attr, stream)) {
+          k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 16, FAST_F16><<<spec_grid, 128, sizeof(FlashSpecSm75D512Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_positions, d_kv_slots, d_tree_mask, d_attn_out,
+              d_k_scale, d_v_scale, d_prefix_len_ptr,
+              n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_spec_d512_sm75.template operator()<true>() : run_spec_d512_sm75.template operator()<false>()) {
         if (n_splits > 1) {
           if (defer_combine != nullptr) {
             defer_combine->part_o = sc.d_part_o;
@@ -7233,6 +7263,13 @@ inline void launch_flash_attention(
 
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
   if (d_vision_block_id == nullptr && head_dim == 128) {
+    if (KV_INT8 && M > 1 && M <= 32 && d_tree_mask && d_positions && d_kv_slots) {
+      k_flash_tree_attention_d128<true, false, true><<<attn_grid, 256, 0, stream>>>(
+          d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+          d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr, d_block_table);
+      return;
+    }
     k_flash_tree_attention_d128<KV_INT8><<<attn_grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
@@ -7262,7 +7299,7 @@ inline void launch_flash_attention(
 
 // ---- 3c. Multi-Sequence Batched FlashAttention (Continuous Batching: Pure AR + Batched SpecDecode + Batched DFlash-2) ----
 
-template <bool KV_INT8 = false>
+template <bool KV_INT8 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(128, 3) k_flash_batch_m16n8k16_d128_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -7362,11 +7399,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_batch_m16n8k16_d128_sm8
 
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
   const bool no_softcap = (softcap <= 0.0f);
   const float q_pre = kFastF16Acc ? (no_softcap ? (attn_scale * kLog2e) : attn_scale) : 1.0f;
   for (int idx = tid; idx < kBQ * (kD / 8); idx += 128) {
@@ -7906,7 +7939,7 @@ static __global__ void __launch_bounds__(256) k_flash_batch_generic(
 // ---- 3f. Ampere sm_80/sm_86 Tensor-Core Batched Multi-Sequence Causal Prefill (`head_dim == 128`, ANY `max_seq_toks`!) ----
 // Packs multiple concurrent prefilling sequences into ONE single `mma.m16n8k16` FlashAttention launch with
 // 2-stage double-buffered K/V prefetch, full-rate `mma.f16` on `sm_86`, and Contiguous OR Dynamic Paged KV!
-template <bool KV_INT8 = false>
+template <bool KV_INT8 = false, bool FAST_F16_ACC = false>
 static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_d128_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -7926,11 +7959,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
   static constexpr int kBK = 32;
   static constexpr int kD = 128;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ == 890)
-  static constexpr bool kFastF16Acc = true;
-#else
-  static constexpr bool kFastF16Acc = false;
-#endif
+  static constexpr bool kFastF16Acc = FAST_F16_ACC;
 
   __shared__ FlashPrefillSm86D128Smem sm;
 
@@ -8398,63 +8427,80 @@ inline void launch_flash_attention_batch(
     const int32_t* d_block_tables = nullptr,
     int block_table_stride = 0) {
   if (defer_combine) *defer_combine = FlashSpecDeferCombine{};
-  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info(nullptr, stream);
   const int cached_cc = ginfo.cc_major;
   const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_max_smem = ginfo.max_smem;
+  const bool fast_f16 = ginfo.acc_f32_halved;
   // 1) Batched Multi-Sequence Causal Prefill fast paths (`max_seq_toks > 32`, `tree_mask == nullptr`, D=128/256/512)!
   if (cached_cc_full >= 75 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     if (head_dim == 128) {
-      static AxdSmemAttrCache batch_pf_c100_set{};
-      (void)axd_configure_smem_attr(k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8>, 0, batch_pf_c100_set, stream);
       const int tiles_per_seq = (max_seq_toks * gqa + 127) / 128;
       const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-      k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8><<<grid, 256, 0, stream>>>(
-          d_q, d_k_cache, d_v_cache, d_seqs, n_seqs, tiles_per_seq,
-          n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
+      auto run_bpf_d128 = [&]<bool FAST_F16>() {
+        static AxdSmemAttrCache batch_pf_c100_set{};
+        (void)axd_configure_smem_attr(k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8, FAST_F16>, 0, batch_pf_c100_set, stream);
+        k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8, FAST_F16><<<grid, 256, 0, stream>>>(
+            d_q, d_k_cache, d_v_cache, d_seqs, n_seqs, tiles_per_seq,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
+      };
+      if (fast_f16) run_bpf_d128.template operator()<true>();
+      else          run_bpf_d128.template operator()<false>();
       return;
     }
     if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
-      static AxdSmemAttrCache batch_pf_d256_attr{};
-      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, true>,
-                                  static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), batch_pf_d256_attr, stream)) {
-        const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
-        const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-        k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
-            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride, nullptr);
-        return;
-      }
+      auto run_bpf_d256 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache batch_pf_d256_attr{};
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, true, false, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), batch_pf_d256_attr, stream)) {
+          const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
+          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+          k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, true, false, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride, nullptr);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_bpf_d256.template operator()<true>() : run_bpf_d256.template operator()<false>()) return;
     }
     if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
-      static AxdSmemAttrCache batch_pf_d512_attr{};
-      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, true>,
-                                  static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), batch_pf_d512_attr, stream)) {
-        const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
-        const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-        k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
-            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
-        return;
-      }
+      auto run_bpf_d512 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache batch_pf_d512_attr{};
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, true, false, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), batch_pf_d512_attr, stream)) {
+          const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
+          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+          k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, true, false, FAST_F16><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_bpf_d512.template operator()<true>() : run_bpf_d512.template operator()<false>()) return;
     }
     if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
-      static AxdSmemAttrCache batch_pf_d512_sm75_attr{};
-      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, true>,
-                                  static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), batch_pf_d512_sm75_attr, stream)) {
-        const int tiles_per_seq = (max_seq_toks * gqa + 31) / 32;
-        const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-        k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
-            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
-        return;
-      }
+      auto run_bpf_d512_sm75 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache batch_pf_d512_sm75_attr{};
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, true, false, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), batch_pf_d512_sm75_attr, stream)) {
+          const int tiles_per_seq = (max_seq_toks * gqa + 31) / 32;
+          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+          k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, true, false, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_bpf_d512_sm75.template operator()<true>() : run_bpf_d512_sm75.template operator()<false>()) return;
     }
   }
   // 2) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
@@ -8477,14 +8523,18 @@ inline void launch_flash_attention_batch(
                     static_cast<unsigned>(n_seqs * tiles_per_seq),
                     static_cast<unsigned>(n_splits));
     if (head_dim == 128) {
-      static AxdSmemAttrCache batch_c100_set{};
-      (void)axd_configure_smem_attr(k_flash_batch_m16n8k16_d128_sm86<KV_INT8>, 0, batch_c100_set, stream);
-      k_flash_batch_m16n8k16_d128_sm86<KV_INT8><<<grid, 128, 0, stream>>>(
-          d_q, d_k_cache, d_v_cache, d_seqs, n_seqs, tiles_per_seq,
-          n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-          d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale,
-          n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
-          d_block_tables, block_table_stride);
+      auto run_batch_d128 = [&]<bool FAST_F16>() {
+        static AxdSmemAttrCache batch_c100_set{};
+        (void)axd_configure_smem_attr(k_flash_batch_m16n8k16_d128_sm86<KV_INT8, FAST_F16>, 0, batch_c100_set, stream);
+        k_flash_batch_m16n8k16_d128_sm86<KV_INT8, FAST_F16><<<grid, 128, 0, stream>>>(
+            d_q, d_k_cache, d_v_cache, d_seqs, n_seqs, tiles_per_seq,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale,
+            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
+            d_block_tables, block_table_stride);
+      };
+      if (fast_f16) run_batch_d128.template operator()<true>();
+      else          run_batch_d128.template operator()<false>();
       if (n_splits > 1) {
         if (defer_combine != nullptr) {
           defer_combine->part_o = sc.d_part_o;
@@ -8499,15 +8549,21 @@ inline void launch_flash_attention_batch(
       return;
     }
     if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) {
-      static AxdSmemAttrCache batch_d256_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d256_sm86<KV_INT8, true>,
-                                  static_cast<int>(sizeof(FlashSpecSm86D256Smem)), batch_d256_attr, stream)) {
-        k_flash_tc_spec_batch_d256_sm86<KV_INT8, true><<<grid, 128, sizeof(FlashSpecSm86D256Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
-            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
-            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
-            d_block_tables, block_table_stride);
+      auto run_batch_d256 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache batch_d256_attr{};
+        if (axd_configure_smem_attr(k_flash_tc_spec_batch_d256_sm86<KV_INT8, true, false, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashSpecSm86D256Smem)), batch_d256_attr, stream)) {
+          k_flash_tc_spec_batch_d256_sm86<KV_INT8, true, false, FAST_F16><<<grid, 128, sizeof(FlashSpecSm86D256Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+              n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
+              d_block_tables, block_table_stride);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_batch_d256.template operator()<true>() : run_batch_d256.template operator()<false>()) {
         if (n_splits > 1) {
           if (defer_combine != nullptr) {
             defer_combine->part_o = sc.d_part_o;
@@ -8523,15 +8579,21 @@ inline void launch_flash_attention_batch(
       }
     }
     if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
-      static AxdSmemAttrCache batch_d512_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 32>,
-                                  static_cast<int>(sizeof(FlashSpecSm86D512Smem)), batch_d512_attr, stream)) {
-        k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 32><<<grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
-            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
-            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
-            d_block_tables, block_table_stride);
+      auto run_batch_d512 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache batch_d512_attr{};
+        if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 32, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashSpecSm86D512Smem)), batch_d512_attr, stream)) {
+          k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 32, FAST_F16><<<grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+              n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
+              d_block_tables, block_table_stride);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_batch_d512.template operator()<true>() : run_batch_d512.template operator()<false>()) {
         if (n_splits > 1) {
           if (defer_combine != nullptr) {
             defer_combine->part_o = sc.d_part_o;
@@ -8547,15 +8609,21 @@ inline void launch_flash_attention_batch(
       }
     }
     if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem))) {
-      static AxdSmemAttrCache batch_d512_sm75_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 16>,
-                                  static_cast<int>(sizeof(FlashSpecSm75D512Smem)), batch_d512_sm75_attr, stream)) {
-        k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 16><<<grid, 128, sizeof(FlashSpecSm75D512Smem), stream>>>(
-            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
-            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-            d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
-            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
-            d_block_tables, block_table_stride);
+      auto run_batch_d512_sm75 = [&]<bool FAST_F16>() -> bool {
+        static AxdSmemAttrCache batch_d512_sm75_attr{};
+        if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 16, FAST_F16>,
+                                    static_cast<int>(sizeof(FlashSpecSm75D512Smem)), batch_d512_sm75_attr, stream)) {
+          k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 16, FAST_F16><<<grid, 128, sizeof(FlashSpecSm75D512Smem), stream>>>(
+              d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+              n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
+              d_block_tables, block_table_stride);
+          return true;
+        }
+        return false;
+      };
+      if (fast_f16 ? run_batch_d512_sm75.template operator()<true>() : run_batch_d512_sm75.template operator()<false>()) {
         if (n_splits > 1) {
           if (defer_combine != nullptr) {
             defer_combine->part_o = sc.d_part_o;
@@ -8573,6 +8641,14 @@ inline void launch_flash_attention_batch(
   }
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(total_M));
   if (head_dim == 128) {
+    if (KV_INT8 && max_seq_toks > 1 && max_seq_toks <= 32 && d_tree_mask && d_positions && d_kv_slots) {
+      k_flash_tree_attention_d128<true, true, true><<<attn_grid, 256, 0, stream>>>(
+          d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
+          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+          d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+          d_block_tables, nullptr, d_seqs, d_tok_seq_id, block_table_stride);
+      return;
+    }
     k_flash_tree_attention_d128<KV_INT8, true><<<attn_grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
@@ -11476,11 +11552,12 @@ inline void launch_flash_attention_fp4(
     const int32_t* d_block_tables = nullptr, int block_table_stride = 0,
     const int32_t* d_prefix_len_ptr = nullptr,
     const int32_t* d_vision_block_id = nullptr) {
-  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info(nullptr, stream);
   const int cached_cc = ginfo.cc_major;
   const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_max_smem = ginfo.max_smem;
   const size_t cached_l2_bytes = ginfo.l2_bytes;
+  const bool fast_f16 = ginfo.acc_f32_halved;
   auto finish_fwht32 = [&]() {
     const int total_heads = M * n_head;
     if (total_heads > 0) {
@@ -11495,43 +11572,61 @@ inline void launch_flash_attention_fp4(
         n_head_kv > 0 && (n_head % n_head_kv == 0)) {
       const int gqa = n_head / n_head_kv;
       if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
-        static AxdSmemAttrCache fp4_bpf_d256{};
-        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, false, true, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_bpf_d256, stream)) {
-          const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
-          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-          k_flash_prefill_m16n8k16_d256_sm86<false, false, true, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
-              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride, nullptr);
+        auto run_fp4_bpf_d256 = [&]<bool FAST_F16>() -> bool {
+          static AxdSmemAttrCache fp4_bpf_d256{};
+          if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, false, true, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_bpf_d256, stream)) {
+            const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
+            const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+            k_flash_prefill_m16n8k16_d256_sm86<false, false, true, true, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
+                n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride, nullptr);
+            return true;
+          }
+          return false;
+        };
+        if (fast_f16 ? run_fp4_bpf_d256.template operator()<true>() : run_fp4_bpf_d256.template operator()<false>()) {
           finish_fwht32();
           return;
         }
       }
       if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
-        static AxdSmemAttrCache fp4_bpf_d512{};
-        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_bpf_d512, stream)) {
-          const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
-          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-          k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
-              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride);
+        auto run_fp4_bpf_d512 = [&]<bool FAST_F16>() -> bool {
+          static AxdSmemAttrCache fp4_bpf_d512{};
+          if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_bpf_d512, stream)) {
+            const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
+            const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+            k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true, FAST_F16><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
+                n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride);
+            return true;
+          }
+          return false;
+        };
+        if (fast_f16 ? run_fp4_bpf_d512.template operator()<true>() : run_fp4_bpf_d512.template operator()<false>()) {
           finish_fwht32();
           return;
         }
       }
       if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
-        static AxdSmemAttrCache fp4_bpf_d512_sm75{};
-        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, false, true, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_bpf_d512_sm75, stream)) {
-          const int tiles_per_seq = (max_seq_toks * gqa + 31) / 32;
-          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
-          k_flash_prefill_m16n8k16_d512_sm75<false, false, true, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
-              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride);
+        auto run_fp4_bpf_d512_sm75 = [&]<bool FAST_F16>() -> bool {
+          static AxdSmemAttrCache fp4_bpf_d512_sm75{};
+          if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, false, true, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_bpf_d512_sm75, stream)) {
+            const int tiles_per_seq = (max_seq_toks * gqa + 31) / 32;
+            const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+            k_flash_prefill_m16n8k16_d512_sm75<false, false, true, true, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
+                n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride);
+            return true;
+          }
+          return false;
+        };
+        if (fast_f16 ? run_fp4_bpf_d512_sm75.template operator()<true>() : run_fp4_bpf_d512_sm75.template operator()<false>()) {
           finish_fwht32();
           return;
         }
@@ -11551,99 +11646,118 @@ inline void launch_flash_attention_fp4(
       const bool use_head_grouped = (!is_sliding) && (n_head_kv > 1) && (layer_kv_bytes > cached_l2_bytes);
       if (head_dim == 512 && d_vision_block_id == nullptr && cached_cc >= 8 &&
           cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
-        static AxdSmemAttrCache fp4_pf_d512_ng{}, fp4_pf_d512_hg{};
         const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
-        if (use_head_grouped &&
-            axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, true, false, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_hg, stream)) {
-          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
-          k_flash_prefill_m16n8k16_d512_sm86<false, true, false, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
-          finish_fwht32();
-          return;
-        }
-        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_ng, stream)) {
-          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
-          k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+        auto run_fp4_pf_d512 = [&]<bool FAST_F16>() -> bool {
+          static AxdSmemAttrCache fp4_pf_d512_ng{}, fp4_pf_d512_hg{};
+          if (use_head_grouped &&
+              axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, true, false, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_hg, stream)) {
+            const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+            k_flash_prefill_m16n8k16_d512_sm86<false, true, false, true, FAST_F16><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+            return true;
+          }
+          if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_ng, stream)) {
+            const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+            k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true, FAST_F16><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+            return true;
+          }
+          return false;
+        };
+        if (fast_f16 ? run_fp4_pf_d512.template operator()<true>() : run_fp4_pf_d512.template operator()<false>()) {
           finish_fwht32();
           return;
         }
       }
       if (head_dim == 512 && d_vision_block_id == nullptr &&
           cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
-        static AxdSmemAttrCache fp4_pf_d512_sm75_ng{}, fp4_pf_d512_sm75_hg{};
         const unsigned n_qt = static_cast<unsigned>((M * gqa + 31) / 32);
-        if (use_head_grouped &&
-            axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, true, false, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_pf_d512_sm75_hg, stream)) {
-          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
-          k_flash_prefill_m16n8k16_d512_sm75<false, true, false, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
-          finish_fwht32();
-          return;
-        }
-        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, false, false, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_pf_d512_sm75_ng, stream)) {
-          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
-          k_flash_prefill_m16n8k16_d512_sm75<false, false, false, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+        auto run_fp4_pf_d512_sm75 = [&]<bool FAST_F16>() -> bool {
+          static AxdSmemAttrCache fp4_pf_d512_sm75_ng{}, fp4_pf_d512_sm75_hg{};
+          if (use_head_grouped &&
+              axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, true, false, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_pf_d512_sm75_hg, stream)) {
+            const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+            k_flash_prefill_m16n8k16_d512_sm75<false, true, false, true, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+            return true;
+          }
+          if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, false, false, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_pf_d512_sm75_ng, stream)) {
+            const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+            k_flash_prefill_m16n8k16_d512_sm75<false, false, false, true, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+            return true;
+          }
+          return false;
+        };
+        if (fast_f16 ? run_fp4_pf_d512_sm75.template operator()<true>() : run_fp4_pf_d512_sm75.template operator()<false>()) {
           finish_fwht32();
           return;
         }
       }
       if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
-        static AxdSmemAttrCache fp4_pf_d256_ng{}, fp4_pf_d256_hg{};
         const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
-        if (use_head_grouped && d_vision_block_id == nullptr &&
-            axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, true, false, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_pf_d256_hg, stream)) {
-          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
-          k_flash_prefill_m16n8k16_d256_sm86<false, true, false, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0, nullptr);
-          finish_fwht32();
-          return;
-        }
-        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, false, false, true>,
-                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_pf_d256_ng, stream)) {
-          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
-          k_flash_prefill_m16n8k16_d256_sm86<false, false, false, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0, d_vision_block_id);
+        auto run_fp4_pf_d256 = [&]<bool FAST_F16>() -> bool {
+          static AxdSmemAttrCache fp4_pf_d256_ng{}, fp4_pf_d256_hg{};
+          if (use_head_grouped && d_vision_block_id == nullptr &&
+              axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, true, false, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_pf_d256_hg, stream)) {
+            const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+            k_flash_prefill_m16n8k16_d256_sm86<false, true, false, true, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0, nullptr);
+            return true;
+          }
+          if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, false, false, true, FAST_F16>,
+                                      static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_pf_d256_ng, stream)) {
+            const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+            k_flash_prefill_m16n8k16_d256_sm86<false, false, false, true, FAST_F16><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0, d_vision_block_id);
+            return true;
+          }
+          return false;
+        };
+        if (fast_f16 ? run_fp4_pf_d256.template operator()<true>() : run_fp4_pf_d256.template operator()<false>()) {
           finish_fwht32();
           return;
         }
       }
       if (head_dim == 128 && d_vision_block_id == nullptr) {
-        static AxdSmemAttrCache fp4_pf_d128_ng{}, fp4_pf_d128_hg{};
         const unsigned n_qt = static_cast<unsigned>((M * gqa + 127) / 128);
-        if (use_head_grouped) {
-          (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<false, true, true>, 0, fp4_pf_d128_hg, stream);
-          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
-          k_flash_prefill_m16n8k16_d128_sm86<false, true, true><<<grid, 256, 0, stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables);
-        } else {
-          (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<false, false, true>, 0, fp4_pf_d128_ng, stream);
-          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
-          k_flash_prefill_m16n8k16_d128_sm86<false, false, true><<<grid, 256, 0, stream>>>(
-              d_q, d_k_fp4, d_v_fp4, M, prefix_len, n_head, n_head_kv,
-              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-              d_attn_out, d_k_sc, d_v_sc, d_block_tables);
-        }
+        auto run_fp4_pf_d128 = [&]<bool FAST_F16>() {
+          static AxdSmemAttrCache fp4_pf_d128_ng{}, fp4_pf_d128_hg{};
+          if (use_head_grouped) {
+            (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<false, true, true, FAST_F16>, 0, fp4_pf_d128_hg, stream);
+            const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+            k_flash_prefill_m16n8k16_d128_sm86<false, true, true, FAST_F16><<<grid, 256, 0, stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables);
+          } else {
+            (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<false, false, true, FAST_F16>, 0, fp4_pf_d128_ng, stream);
+            const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+            k_flash_prefill_m16n8k16_d128_sm86<false, false, true, FAST_F16><<<grid, 256, 0, stream>>>(
+                d_q, d_k_fp4, d_v_fp4, M, prefix_len, n_head, n_head_kv,
+                attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+                d_attn_out, d_k_sc, d_v_sc, d_block_tables);
+          }
+        };
+        if (fast_f16) run_fp4_pf_d128.template operator()<true>();
+        else          run_fp4_pf_d128.template operator()<false>();
         finish_fwht32();
         return;
       }
