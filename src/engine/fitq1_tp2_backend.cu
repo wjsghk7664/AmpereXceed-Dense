@@ -2586,6 +2586,9 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (cfg_.exact_fp32_fitq) tp_exact_wire_f32_ = true;
     if (const char* e = std::getenv("AXD_TP2_WIRE_I8"); e && e[0] == '1' && !tp_exact_wire_f32_) tp_wire_i8_ = true;
 
+    if (cfg_.kv_xq_bits != 0) {
+      vx::fail("Fitq1Tp2Backend: --kv-mode xq{} is currently supported on GGUF single-GPU / PP models only", cfg_.kv_xq_bits);
+    }
     if (cfg_.kv_fp4) {
       for (int l = 0; l < spec_.n_layer; ++l) {
         if ((spec_.layers[static_cast<size_t>(l)].head_dim % 32) != 0) {

@@ -106,7 +106,7 @@ __device__ __forceinline__ void bw_stmatrix_m8n8_x4_trans(
 // Fast base-2 exponential (`MUFU.EX2`: 31.92 ops/c/SM on B300 Ultra sm_103a = 2.00x B200/Hopper).
 __device__ __forceinline__ float bw_ex2_approx_f32(float x) {
   float y;
-  asm volatile("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+  asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
   return y;
 }
 

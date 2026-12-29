@@ -4944,7 +4944,10 @@ void OpenAIServer::serve_forever() {
       std::printf("[SERVER] CUDAXceed Dense HTTP/1.1 + SSE Server listening on http://%s:%u (max_slots=%d%s%s)\n",
                   cfg_.host.c_str(), static_cast<unsigned>(cfg_.port), t.max_slots(),
                   t.uses_paged_kv() ? ", Paged+RadixKV" : "",
-                  t.uses_fp4_kv() ? ", FP4-KV" : (t.uses_int8_kv() ? ", INT8-KV" : ", FP16-KV"));
+                  t.kv_xq_bits() == 2 ? ", XQ-KV2"
+                      : (t.kv_xq_bits() == 3 ? ", XQ-KV3"
+                          : (t.kv_xq_bits() == 4 ? ", XQ-KV4"
+                              : (t.uses_fp4_kv() ? ", FP4-KV" : (t.uses_int8_kv() ? ", INT8-KV" : ", FP16-KV")))));
     } else {
       std::printf("[SERVER] CUDAXceed Dense HTTP/1.1 + SSE Server listening on http://%s:%u (%s)\n",
                   cfg_.host.c_str(), static_cast<unsigned>(cfg_.port),
@@ -5246,7 +5249,11 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
             jw.key("active_slots").value(m.active_slots);
             jw.key("queued_requests").value(m.queued_requests);
             jw.key("paged_kv").value(m.uses_paged_kv);
-            jw.key("kv_mode").value(m.uses_fp4_kv ? "fp4" : (m.uses_int8_kv ? "int8" : "fp16"));
+            jw.key("kv_mode").value(
+                m.kv_xq_bits == 2 ? "xq2"
+                    : (m.kv_xq_bits == 3 ? "xq3"
+                        : (m.kv_xq_bits == 4 ? "xq4"
+                            : (m.uses_fp4_kv ? "fp4" : (m.uses_int8_kv ? "int8" : "fp16")))));
             jw.key("spec_window").value(active_rt_->owned->default_spec_window > 0
                                             ? active_rt_->owned->default_spec_window
                                             : cfg_.default_spec_window);

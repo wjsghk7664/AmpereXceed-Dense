@@ -5,7 +5,7 @@
 #include <string>
 
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "1.1.0"
+#define VX_VERSION_STR "1.1.1"
 #endif
 
 #ifndef CX_VERSION_STR

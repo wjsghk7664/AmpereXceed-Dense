@@ -105,6 +105,7 @@ class PipelineEngineBackend final : public EngineBackend {
   int device() const override { return stages_.front()->device(); }
   bool uses_int8_kv() const override { return stages_.front()->uses_int8_kv(); }
   bool uses_fp4_kv() const override { return stages_.front()->uses_fp4_kv(); }
+  int kv_xq_bits() const override { return stages_.front()->kv_xq_bits(); }
   bool uses_paged_kv() const override { return stages_.front()->uses_paged_kv(); }
   PagedKvStats paged_kv_stats() const override { return stages_.front()->paged_kv_stats(); }
   int prepare_slot_prefix(int sid, std::span<const int32_t> toks, bool allow_share) override {

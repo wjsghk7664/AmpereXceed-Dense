@@ -155,6 +155,40 @@ template <> struct Dec<T_Q8_0> {
   }
 };
 
+// Q8S: Q8_0 split into 272-byte super-blocks of 256 (256 x int8, then 8 x fp16 d), every load naturally aligned.
+template <> struct Dec<T_Q8S> {
+  static constexpr int E = 8, SC = 256, STEP_BYTES = 272, G = 2;
+  struct Lane {
+    int q_off, d_off, d_src;
+    bool d_load, d_hi;
+    int col[G];
+  };
+  struct Raw { uint2 q; uint32_t d_raw; };
+  struct Sc { float d; };
+  static __device__ __forceinline__ Lane lane_init(int lane) {
+    const int c = lane * 8;
+    return {lane * 8,
+            256 + (lane & 3) * 4,
+            lane >> 3,
+            lane < 4,
+            (lane & 4) != 0,
+            {c, c + 4}};
+  }
+  static __device__ __forceinline__ void load(const uint8_t* p, const Lane& L, Raw& r) {
+    r.q = wld(reinterpret_cast<const uint2*>(p + L.q_off));
+    r.d_raw = L.d_load ? wld(reinterpret_cast<const uint32_t*>(p + L.d_off)) : 0u;
+  }
+  static __device__ __forceinline__ void scales(const Raw& r, const Lane& L, Sc& s) {
+    const uint32_t pair = __shfl_sync(0xffffffffu, r.d_raw, L.d_src);
+    s.d = f16f(L.d_hi ? (pair >> 16) : (pair & 0xffffu));
+  }
+  static __device__ __forceinline__ void dec4(const Raw& r, const Sc& s, const Lane&, int g, float (&w)[4]) {
+    const uint32_t v = (g ? r.q.y : r.q.x) ^ 0x80808080u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = __fmul_rn(u8f_minus<128>(v, k), s.d);
+  }
+};
+
 // Q4_K / Q5_K scale + min of sub-block j (0..7) from the 12 packed bytes (ggml get_scale_min_k4), branch-free;
 // sel = 0x4440 | (j & 3) picks byte j & 3 of a word.
 __device__ __forceinline__ void k4_scale_min(uint32_t sel, bool hi, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t& sc, uint32_t& mn) {
@@ -720,7 +754,7 @@ template <> struct Dec<T_IQ3_S> {
 
 template <int F> struct WideOk { static constexpr bool value = false; };
 #define VX_DENSE_WIDE(F) template <> struct WideOk<F> { static constexpr bool value = true; };
-VX_DENSE_WIDE(T_BF16) VX_DENSE_WIDE(T_F16) VX_DENSE_WIDE(T_F32) VX_DENSE_WIDE(T_Q8_0) VX_DENSE_WIDE(T_Q4_K) VX_DENSE_WIDE(T_Q5_K) VX_DENSE_WIDE(T_Q6_K)
+VX_DENSE_WIDE(T_BF16) VX_DENSE_WIDE(T_F16) VX_DENSE_WIDE(T_F32) VX_DENSE_WIDE(T_Q8_0) VX_DENSE_WIDE(T_Q8S) VX_DENSE_WIDE(T_Q4_K) VX_DENSE_WIDE(T_Q5_K) VX_DENSE_WIDE(T_Q6_K)
 VX_DENSE_WIDE(T_IQ4_XS) VX_DENSE_WIDE(T_IQ3_XXS) VX_DENSE_WIDE(T_IQ3_S) VX_DENSE_WIDE(T_MXFP4) VX_DENSE_WIDE(T_NVFP4) VX_DENSE_WIDE(T_NVFP3)
 #undef VX_DENSE_WIDE
 
@@ -1238,18 +1272,26 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
     if (ncols % Dec<F>::SC == 0) {
       const int steps = ncols / Dec<F>::SC;
 #if defined(CX_ARCH_PACK_AMPERE)
-      // Ampere 108-SM GA100 occupancy & MLP targeting:
-      // For Q8_0 with M>=2048 at R<=2, RW=2 doubles per-warp memory-level parallelism and reuses float4 x across 2 rows
-      // (raising Q8_0 effective HBM BW from ~500-630 GB/s toward ~1200+ GB/s on A100, controlled by VX_GEMV_R1_RW2).
-      static const bool q8_r1_rw2 = [] {
-        const char* e = std::getenv("VX_GEMV_R1_RW2");
-        return !(e && e[0] == '0');
-      }();
-      s.rw = T >= 4 ? 2 : (total_rows >= 12288 ? 2 : ((F == T_Q8_0 && q8_r1_rw2 && total_rows >= 2048) ? 2 : 1));
-      const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
-      const int max_ks = (total_rows >= 1024 && steps >= 4) ? (steps / 2) : steps;
-      s.ks = 1;
-      while (s.ks < 8 && s.ks * 2 <= max_ks && warps1 * s.ks < 6144) s.ks *= 2;
+      if constexpr (F != T_Q8S) {
+        // Ampere 108-SM GA100 occupancy & MLP targeting:
+        // For Q8_0 with M>=2048 at R<=2, RW=2 doubles per-warp memory-level parallelism and reuses float4 x across 2 rows
+        // (raising Q8_0 effective HBM BW from ~500-630 GB/s toward ~1200+ GB/s on A100, controlled by VX_GEMV_R1_RW2).
+        static const bool q8_r1_rw2 = [] {
+          const char* e = std::getenv("VX_GEMV_R1_RW2");
+          return !(e && e[0] == '0');
+        }();
+        s.rw = T >= 4 ? 2 : (total_rows >= 12288 ? 2 : ((F == T_Q8_0 && q8_r1_rw2 && total_rows >= 2048) ? 2 : 1));
+        const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
+        const int max_ks = (total_rows >= 1024 && steps >= 4) ? (steps / 2) : steps;
+        s.ks = 1;
+        while (s.ks < 8 && s.ks * 2 <= max_ks && warps1 * s.ks < 6144) s.ks *= 2;
+      } else {
+        s.rw = T >= 8 ? 2 : (T >= 4 ? 2 : (total_rows >= 4096 ? 2 : 1));
+        // enough warps to fill 80 SMs x ~24 resident warps: split the steps when the matrix has few rows
+        const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
+        s.ks = 1;
+        while (s.ks < 8 && s.ks * 2 <= steps && warps1 * s.ks < 2048) s.ks *= 2;
+      }
 #else
       s.rw = T >= 8 ? 2 : (T >= 4 ? 2 : (total_rows >= 4096 ? 2 : 1));
       // enough warps to fill 80 SMs x ~24 resident warps: split the steps when the matrix has few rows
@@ -1266,6 +1308,9 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
     }
   }
   s.wide = false;
+  if constexpr (F == T_Q8S) {  // wide only (gemv2_supported: K % 256 == 0)
+    return s;
+  } else {
   constexpr int uc = Unit<F>::UC;
   const int units = ncols / uc;
   s.lpr = 1;  // lanes per row
@@ -1281,6 +1326,7 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
   const int rows_per_block = 8 * (32 / s.lpr);
   s.blocks = (total_rows + rows_per_block - 1) / rows_per_block;
   return s;
+  }
 }
 
 int& gemv2_disable_sm61_dp4a_tls();
@@ -1511,6 +1557,7 @@ inline bool gemv2_supported(int type, int ncols) {
   switch (type) {
     case T_F16: case T_BF16: case T_F32: return ncols % 8 == 0;
     case T_Q8_0: return ncols % 32 == 0 && (ncols / 32 * 34) % 4 == 0;  // rows start 4-aligned (the wide loads)
+    case T_Q8S: return ncols % 256 == 0;
     case T_Q2_0: return ncols % 64 == 0 && (ncols / 64 * 18) % 4 == 0;
     case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q8_1:
     case T_IQ4_NL: case T_MXFP4: return ncols % 32 == 0;
@@ -1534,7 +1581,7 @@ inline bool gemv2_supported(int type, int ncols) {
 
 inline bool gemv2_t16_supported(int type, int ncols) {
   switch (type) {
-    case T_F16: case T_BF16: case T_F32: case T_Q8_0: return ncols > 0 && (ncols % 256) == 0;
+    case T_F16: case T_BF16: case T_F32: case T_Q8_0: case T_Q8S: return ncols > 0 && (ncols % 256) == 0;
     case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ4_XS: return ncols > 0 && (ncols % 512) == 0;
     default: return false;
   }

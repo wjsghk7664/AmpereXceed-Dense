@@ -47,29 +47,37 @@ inline constexpr float kInvSqrt128 = 0.08838834764831844f;
 
 // Fixed non-periodic balanced 128-bit sign vector (64 ones, 64 zeros; 16 ones per u32 word).
 // Bit i == 1 flips coordinate i by -1; bit i == 0 keeps +1.
+// Branchless ternary selection guarantees 0 B local stack frame (`STL=0, LDL=0`) on NVCC/ptxas.
 VX_FITQ_HD VX_FITQ_FI uint32_t sign128_word(int w) {
-  constexpr uint32_t S[4] = {
-      0xD4B26E19u,
-      0x71E8A34Du,
-      0x2B95C6E4u,
-      0x8F4359B2u,
-  };
-  return S[w & 3];
+  const int idx = w & 3;
+  return (idx == 0) ? 0xD4B26E19u
+       : (idx == 1) ? 0x71E8A34Du
+       : (idx == 2) ? 0x2B95C6E4u
+                    : 0x8F4359B2u;
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_syav(int phase) {
-  constexpr uint32_t K[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-  return K[phase & 3];
+  const int idx = phase & 3;
+  return (idx == 0) ? 0x229C08B7u
+       : (idx == 1) ? 0x1721C301u
+       : (idx == 2) ? 0x1CBE79B1u
+                    : 0xEF93FDEDu;
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_fitq0(int phase) {
-  constexpr uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-  return K0[phase & 3];
+  const int idx = phase & 3;
+  return (idx == 0) ? 0xA4B0A0D3u
+       : (idx == 1) ? 0x56A38BFBu
+       : (idx == 2) ? 0x67BC822Du
+                    : 0xED744423u;
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_fitq1(int phase) {
-  constexpr uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-  return K1[phase & 3];
+  const int idx = phase & 3;
+  return (idx == 0) ? 0xCA260199u
+       : (idx == 1) ? 0xE0A3BAE7u
+       : (idx == 2) ? 0x30541CA5u
+                    : 0x6764AA37u;
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t shl_pair(uint32_t lo, uint32_t hi, int sh) {

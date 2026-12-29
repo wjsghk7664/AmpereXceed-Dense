@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <format>
+#include <mutex>
 #include <numeric>
 #include <unordered_set>
 
@@ -77,6 +78,67 @@ uint64_t query_nvml_physical_free_vram(std::string_view pci_bus_id, int fallback
   (void)fallback_gpu_idx;
   return 0;
 #endif
+}
+
+struct ProbedSmEntry {
+  int device = -1;
+  std::string gpu_name;
+  int cc_major = 0;
+  int cc_minor = 0;
+  uint64_t vram_total_bytes = 0;
+  int sm_count = 0;
+};
+
+std::mutex& probed_sm_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::vector<ProbedSmEntry>& probed_sm_entries() {
+  static std::vector<ProbedSmEntry> entries;
+  return entries;
+}
+
+void record_probed_sm_count(int device, const std::string& gpu_name,
+                            int cc_major, int cc_minor, uint64_t vram_total_bytes,
+                            int sm_count) {
+  if (sm_count <= 0) return;
+  std::lock_guard<std::mutex> lk(probed_sm_mutex());
+  auto& vec = probed_sm_entries();
+  for (auto& e : vec) {
+    if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.gpu_name == gpu_name) {
+      e.vram_total_bytes = vram_total_bytes;
+      e.sm_count = sm_count;
+      return;
+    }
+  }
+  vec.push_back({device, gpu_name, cc_major, cc_minor, vram_total_bytes, sm_count});
+}
+
+int lookup_probed_sm_count(int device, const std::string& gpu_name,
+                           int cc_major, int cc_minor, uint64_t vram_total_bytes) {
+  std::lock_guard<std::mutex> lk(probed_sm_mutex());
+  const auto& vec = probed_sm_entries();
+  for (const auto& e : vec) {
+    if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.gpu_name == gpu_name) {
+      return e.sm_count;
+    }
+  }
+  for (const auto& e : vec) {
+    if (e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.vram_total_bytes == vram_total_bytes && e.gpu_name == gpu_name) {
+      return e.sm_count;
+    }
+  }
+  for (const auto& e : vec) {
+    if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.vram_total_bytes == vram_total_bytes) {
+      return e.sm_count;
+    }
+  }
+  return 0;
 }
 
 }  // namespace
@@ -195,6 +257,8 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.is_unified = g.integrated || (g.cc_major == 12 && g.cc_minor == 1);
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
+    record_probed_sm_count(resolved_gpu_idx, env.gpu_name, env.cc_major, env.cc_minor,
+                           env.vram_total_bytes, g.sm_count);
     const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index);
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
@@ -439,7 +503,40 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
   return e;
 }
 
+void validate_xq_kv_options(const model::DenseModelSpec& m,
+                            const PlanOptions& opts,
+                            bool /*is_tp*/,
+                            std::string_view context_label) {
+  if (opts.kv_xq_bits == 0) return;
+  if (opts.kv_xq_bits != 2 && opts.kv_xq_bits != 3 && opts.kv_xq_bits != 4) {
+    vx::fail("{}: --kv-mode xq{} unsupported (expected xq2, xq3, or xq4)",
+             context_label, opts.kv_xq_bits);
+  }
+  if (m.is_fitq_container()) {
+    vx::fail("{}: --kv-mode xq{} is currently supported on GGUF models only",
+             context_label, opts.kv_xq_bits);
+  }
+  for (int l = 0; l < m.n_layer; ++l) {
+    const int hd = m.layers[static_cast<size_t>(l)].head_dim;
+    if (hd != 128 && hd != 256 && hd != 512) {
+      vx::fail("{}: --kv-mode xq{} requires head_dim in {{128, 256, 512}} across all layers (layer {} has {})",
+               context_label, opts.kv_xq_bits, l, hd);
+    }
+  }
+}
+
+uint64_t effective_head_and_norms_bytes(const model::DenseModelSpec& m,
+                                        int active_tp,
+                                        bool tp_keep_full_head_on_rank0) {
+  const uint64_t eff_head =
+      (active_tp > 1 && !tp_keep_full_head_on_rank0)
+          ? ((m.bytes_head + static_cast<uint64_t>(active_tp) - 1ull) / static_cast<uint64_t>(active_tp))
+          : m.bytes_head;
+  return eff_head + m.bytes_norms;
+}
+
 SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelope& hw, const PlanOptions& opts) {
+  validate_xq_kv_options(m, opts, /*is_tp=*/false, "dense_planner");
   SplitPlan p;
   p.hw = hw;
   p.opts = opts;
@@ -477,7 +574,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const int ctx = std::max(64, opts.max_context);
   const int slots = std::clamp(opts.max_slots, 1, 32);
   const int spec_pad = std::max(32, opts.spec_window_m) + 8;  // matches kMaxSpecWindow (32) + 8
-  const double elem_bytes = (opts.kv_fp4 || opts.kv_q4_fwht) ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
+  const double elem_bytes =
+      (opts.kv_xq_bits == 2) ? (86.0 / 256.0)
+      : (opts.kv_xq_bits == 3) ? (118.0 / 256.0)
+      : (opts.kv_xq_bits == 4) ? (150.0 / 256.0)
+      : ((opts.kv_fp4 || opts.kv_q4_fwht) ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0));
   const uint64_t eff_drafter_reserve = (opts.spec_window_m > 1 || opts.drafter_loaded) ? opts.drafter_vram_bytes : 0ull;
 
   int active_tp = explicit_tp ? req_tp_world : 1;
@@ -525,6 +626,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   p.tp_world = active_tp;
+  if (opts.kv_xq_bits != 0 && active_tp > 1) {
+    validate_xq_kv_options(m, opts, /*is_tp=*/true, "dense_planner");
+  }
   if (active_tp > 1) {
     if (opts.tp_link_mode == TpLinkMode::Host) {
       p.tp_nvlink = false;
@@ -614,6 +718,19 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     devs[0].vram_total_bytes = hw.vram_total_bytes;
     devs[0].vram_free_bytes = hw.vram_free_bytes;
     devs[0].gddr_bw_gbs = std::max(10.0, hw.gddr_bw_gbs);
+    for (const auto& h : opts.device_hints) {
+      if (h.device == devs[0].device && h.sm_count > 0) {
+        devs[0].sm_count = h.sm_count;
+        break;
+      }
+    }
+    if (devs[0].sm_count <= 0 && !opts.device_hints.empty() && opts.device_hints[0].sm_count > 0) {
+      devs[0].sm_count = opts.device_hints[0].sm_count;
+    }
+    if (devs[0].sm_count <= 0) {
+      devs[0].sm_count = lookup_probed_sm_count(
+          devs[0].device, devs[0].name, devs[0].cc_major, devs[0].cc_minor, devs[0].vram_total_bytes);
+    }
     rank_routes.push_back(vx::arch::resolve_rank_route(
         vx::arch::ModelFamily::Dense, 0, devs[0].device, devs[0].cc_major, devs[0].cc_minor,
         devs[0].sm_count, 0, devs[0].vram_total_bytes, devs[0].gddr_bw_gbs, devs[0].name));
@@ -791,11 +908,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   // Per-stage independent VRAM budgets (eliminates lumped-pool silent OOM on smaller heterogeneous GPUs!).
-  const uint64_t eff_head_bytes =
-      (active_tp > 1 && !opts.tp_keep_full_head_on_rank0)
-          ? ((m.bytes_head + static_cast<uint64_t>(active_tp) - 1ull) / static_cast<uint64_t>(active_tp))
-          : m.bytes_head;
-  const uint64_t head_and_norms = eff_head_bytes + m.bytes_norms;
+  const uint64_t head_and_norms =
+      effective_head_and_norms_bytes(m, active_tp, opts.tp_keep_full_head_on_rank0);
   auto layer_attn_eff = [&](int l) -> uint64_t {
     return (active_tp > 1) ? ((m.layer_attn_bytes[l] + static_cast<uint64_t>(active_tp) - 1ull) / static_cast<uint64_t>(active_tp))
                            : m.layer_attn_bytes[l];
@@ -1411,7 +1525,11 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format("--------------------------------------------------------------------------------\n");
   out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
                      gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
-  const char* kv_lbl = p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16");
+  const char* kv_lbl =
+      (p.opts.kv_xq_bits == 2) ? "XQ-KV2"
+      : (p.opts.kv_xq_bits == 3) ? "XQ-KV3"
+      : (p.opts.kv_xq_bits == 4) ? "XQ-KV4"
+      : (p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16"));
   const int disp_slots = std::clamp(p.opts.max_slots, 1, 32);
   if (p.paged_kv_global_blocks > 0) {
     out += std::format("   - {} Paged KV ({}x, pool={} tok) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
@@ -1488,6 +1606,7 @@ AutoContextRecommendation recommend_auto_context_length(
     const PlanOptions& base_opts,
     const std::function<bool(int)>& extra_fit_check,
     const std::function<void(int, PlanOptions&)>& customize_opts) {
+  validate_xq_kv_options(model, base_opts, /*is_tp=*/false, "dense_planner");
   AutoContextRecommendation rec;
   const int model_cap = (model.ctx_train > 0) ? model.ctx_train : 131072;
   rec.max_model_context = model_cap;
@@ -1516,7 +1635,8 @@ AutoContextRecommendation recommend_auto_context_length(
 
   auto mandatory_vram_ok = [&](const SplitPlan& sp) -> bool {
     if (sp.attn_layers_in_vram != model.n_layer) return false;
-    const uint64_t required_head_and_norms = model.bytes_head + model.bytes_norms;
+    const uint64_t required_head_and_norms =
+        effective_head_and_norms_bytes(model, sp.tp_world, sp.opts.tp_keep_full_head_on_rank0);
     if (sp.pinned_head_vram_bytes < required_head_and_norms) return false;
     return per_gpu_vram_ok(sp);
   };

@@ -272,9 +272,13 @@ struct HopperEnvConfig {
   HopperTriState enable_wgmma = HopperTriState::Auto;
   HopperTriState enable_l2_persist = HopperTriState::Auto;
   HopperTriState enable_fa3_mla = HopperTriState::Auto;
+  HopperTriState enable_fa3_dense = HopperTriState::Auto;
   HopperTriState enable_moe_grouped = HopperTriState::Auto;
   HopperTriState enable_w4a8_fp8 = HopperTriState::Auto;
   HopperTriState enable_fp8_kv = HopperTriState::Auto;
+  HopperTriState enable_persistent_gemm = HopperTriState::Auto;
+  HopperTriState enable_cluster_multicast = HopperTriState::Auto;
+  int fa3_splitkv_override = -1;
   double l2_persist_frac_override = -1.0;
 };
 
@@ -294,9 +298,16 @@ inline HopperEnvConfig read_hopper_env_config() {
   cfg.enable_wgmma = parse_hopper_tri_env("VX_HOPPER_WGMMA");
   cfg.enable_l2_persist = parse_hopper_tri_env("VX_HOPPER_L2_PERSIST");
   cfg.enable_fa3_mla = parse_hopper_tri_env("VX_HOPPER_FA3_MLA");
+  cfg.enable_fa3_dense = parse_hopper_tri_env("VX_HOPPER_FA3");
   cfg.enable_moe_grouped = parse_hopper_tri_env("VX_HOPPER_MOE_GROUPED");
   cfg.enable_w4a8_fp8 = parse_hopper_tri_env("VX_HOPPER_W4A8_FP8");
   cfg.enable_fp8_kv = parse_hopper_tri_env("VX_HOPPER_FP8_KV");
+  cfg.enable_persistent_gemm = parse_hopper_tri_env("VX_HOPPER_PERSISTENT");
+  cfg.enable_cluster_multicast = parse_hopper_tri_env("VX_HOPPER_CLUSTER");
+  if (const char* sp = std::getenv("VX_HOPPER_FA3_SPLITKV"); sp && *sp) {
+    const int sv = std::atoi(sp);
+    if (sv >= 0 && sv <= 16) cfg.fa3_splitkv_override = sv;
+  }
   if (const char* lf = std::getenv("VX_HOPPER_L2_FRAC"); lf && *lf) {
     const double f = std::atof(lf);
     if (std::isfinite(f) && f >= 0.0 && f <= 0.85) cfg.l2_persist_frac_override = f;
@@ -848,6 +859,140 @@ inline HopperFa3MlaTilePlan plan_hopper_fa3_mla_fp8kv_tile(
     p.smem_bytes = calc_smem(2);
   }
   p.fits_228k_smem = (p.smem_bytes <= cap);
+  return p;
+}
+
+// =================================================================================================
+// 7. Cycle 6+ Persistent 132-CTA / 2x1 Cluster TMA Multicast GEMM & Split-KV FA3 (D=128) Planners
+// =================================================================================================
+struct HopperPersistentGemmPlan {
+  int m_tiles = 0;
+  int n_tiles = 0;
+  int total_tiles = 0;
+  int group_m = 8;
+  int launch_ctas = 0;
+  bool use_persistent = false;
+  bool use_cluster_2x1 = false;
+};
+
+// Pure host+device tile coordinate swizzle matching BOTH 1-CTA persistent and 2x1 cluster modes.
+// For `use_cluster_2x1 == true`, `m_tiles` and `group_m` are guaranteed even, and every cluster pair
+// `(2*pair_idx, 2*pair_idx + 1)` maps to identical `nt` and adjacent `mt = 2*pair_m + rank`.
+VX_HOPPER_HD VX_HOPPER_FI void hopper_swizzle_tile_128x128(
+    int lin_id, int m_tiles, int n_tiles, int group_m, int& out_mt, int& out_nt) {
+  const int gm = (group_m > 0) ? group_m : 1;
+  const int tiles_per_grp = gm * n_tiles;
+  const int grp_id = lin_id / tiles_per_grp;
+  const int first_m = grp_id * gm;
+  const int grp_m = (m_tiles - first_m < gm) ? (m_tiles - first_m) : gm;
+  const int in_grp = lin_id - grp_id * tiles_per_grp;
+  out_mt = first_m + (in_grp % grp_m);
+  out_nt = in_grp / grp_m;
+}
+
+VX_HOPPER_HD VX_HOPPER_FI void hopper_swizzle_cluster_pair_128x128(
+    int pair_idx, int cluster_rank, int m_tiles, int n_tiles, int group_m, int& out_mt, int& out_nt) {
+  const int m_pairs = m_tiles >> 1;
+  const int grp_pairs = (group_m >= 2) ? (group_m >> 1) : 1;
+  const int pairs_per_grp = grp_pairs * n_tiles;
+  const int grp_id = pair_idx / pairs_per_grp;
+  const int first_mp = grp_id * grp_pairs;
+  const int gm_p = (m_pairs - first_mp < grp_pairs) ? (m_pairs - first_mp) : grp_pairs;
+  const int in_grp = pair_idx - grp_id * pairs_per_grp;
+  const int mp = first_mp + (in_grp % gm_p);
+  out_mt = (mp << 1) + cluster_rank;
+  out_nt = in_grp / gm_p;
+}
+
+inline HopperPersistentGemmPlan plan_hopper_persistent_gemm(
+    int M, int N, int K, int sm_count, const HopperEnvConfig& env) {
+  HopperPersistentGemmPlan p{};
+  if (M <= 0 || N <= 0 || K <= 0) return p;
+  p.m_tiles = (M + 127) >> 7;
+  p.n_tiles = (N + 127) >> 7;
+  p.total_tiles = p.m_tiles * p.n_tiles;
+  const int sms = std::max(1, sm_count);
+
+  // Adaptive GROUP_M: 16 on large prefill chunks (halves HBM3 B re-reads while keeping A+B in H100 half-L2),
+  // 8 on medium chunks, or m_tiles on small chunks.
+  if (p.m_tiles >= 16) {
+    p.group_m = 16;
+  } else if (p.m_tiles >= 8) {
+    p.group_m = 8;
+  } else {
+    p.group_m = std::max(1, p.m_tiles);
+  }
+
+  p.use_persistent = (env.enable_persistent_gemm != HopperTriState::Off);
+  if (!p.use_persistent) {
+    p.launch_ctas = p.total_tiles;
+    p.use_cluster_2x1 = false;
+    return p;
+  }
+
+  // 2x1 Cluster TMA Multicast (2 CTAs share identical B[128x128] tile -> -50% B L2 reads):
+  // Requires even m_tiles >= 4, even group_m >= 2, and enough pairs to keep clusters busy.
+  const bool hw_cluster_ok = (p.m_tiles >= 4) && ((p.m_tiles & 1) == 0) &&
+                             (p.total_tiles >= 64) && (sms >= 2);
+  const bool forced_cluster = (env.enable_cluster_multicast == HopperTriState::On) &&
+                              (p.m_tiles >= 2) && ((p.m_tiles & 1) == 0) && (sms >= 2);
+  p.use_cluster_2x1 = (env.enable_cluster_multicast != HopperTriState::Off) &&
+                      (hw_cluster_ok || forced_cluster);
+  if (p.use_cluster_2x1) {
+    if ((p.group_m & 1) != 0) p.group_m = std::max(2, p.group_m & ~1);
+    const int total_pairs = (p.m_tiles >> 1) * p.n_tiles;
+    const int max_clusters = sms >> 1;
+    const int launch_clusters = std::max(1, std::min(total_pairs, max_clusters));
+    p.launch_ctas = launch_clusters << 1;
+  } else {
+    p.launch_ctas = std::max(1, std::min(p.total_tiles, sms));
+  }
+  return p;
+}
+
+struct HopperFa3SplitKvPlan {
+  int n_qt = 0;
+  int base_ctas = 0;
+  int n_splits = 1;
+  int total_ctas = 0;
+  int eff_kv_span = 0;
+};
+
+inline HopperFa3SplitKvPlan plan_hopper_fa3_d128_splitkv(
+    int M, int prefix_len, int n_head, int n_head_kv,
+    bool is_sliding, int sliding_window,
+    int sm_count, int max_splits_cap, int split_override = -1) {
+  HopperFa3SplitKvPlan p{};
+  if (M <= 0 || n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0) return p;
+  const int gqa = n_head / n_head_kv;
+  const int total_q = M * gqa;
+  p.n_qt = (total_q + 127) / 128;
+  p.base_ctas = n_head_kv * p.n_qt;
+  p.eff_kv_span = (is_sliding && sliding_window > 0)
+                      ? std::min(prefix_len + M, sliding_window + M)
+                      : (prefix_len + M);
+  const int kv_tiles = (p.eff_kv_span + 63) / 64;
+  const int cap = std::clamp(max_splits_cap, 1, 16);
+
+  if (split_override == 0 || split_override == 1) {
+    p.n_splits = 1;
+  } else if (split_override > 1) {
+    const int max_by_kv = std::max(1, kv_tiles / 2);
+    p.n_splits = std::clamp(split_override, 1, std::min(cap, max_by_kv));
+  } else if (cap > 1 && p.base_ctas > 0 && kv_tiles >= 8) {
+    const int sms = std::max(1, sm_count);
+    const int max_by_kv = std::max(1, kv_tiles / 4);  // >= 4 KV tiles (256 toks) per split
+    int want = 1;
+    if (p.base_ctas < sms) {
+      // Saturate all H100 SMs (e.g. GQA=8 n_head_kv=2 M=256/512 -> 32/64 CTAs -> 5x/3x splits >= 132 CTAs!).
+      want = (sms + p.base_ctas - 1) / p.base_ctas;
+    } else if (p.base_ctas < (sms * 3) / 2 && kv_tiles >= 32) {
+      // Smooth causal/wave imbalance on long KV spans when base_ctas barely exceeds 1 wave.
+      want = 2;
+    }
+    p.n_splits = std::clamp(want, 1, std::min(cap, max_by_kv));
+  }
+  p.total_ctas = p.base_ctas * p.n_splits;
   return p;
 }
 

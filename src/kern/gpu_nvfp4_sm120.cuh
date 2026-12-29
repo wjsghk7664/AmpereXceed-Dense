@@ -448,9 +448,9 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(NP == 1 || NP == 2 || NP == 4, "NP must be 1 (M<=8), 2 (M<=16), or 4 (M<=32)");
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
-  // On Ada sm_89, halving NP=2 SMEM (16.6 -> 8.4 KiB) unlocks 6+ CTAs/SM (+8.5% DFlash);
-  // on Blackwell sm_120a (170 SMs), full 8-block chunks avoid 2x barrier overhead (+4-8% at M=16!).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900)
+  // On Ada sm_89 / Ampere sm_86, halving NP=2 SMEM (16.6 -> 8.4 KiB) unlocks 6+ CTAs/SM (+8.5% DFlash);
+  // on Hopper sm_90a (228 KiB SMEM!) & Blackwell sm_120a (170 SMs), full 8-block chunks avoid 2x barrier overhead!
   static constexpr bool kHalfChunk = (NP >= 2);
 #else
   static constexpr bool kHalfChunk = (NP == 4);

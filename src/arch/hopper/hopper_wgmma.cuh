@@ -81,6 +81,67 @@ __device__ __forceinline__ void warpgroup_fence_s32(int32_t& reg) {
 #endif
 }
 
+// Anchors all 64 accumulator registers of an m64n128k32 tile across a scheduling barrier so
+// `ptxas` never hoists promotion math above `WARPGROUP.DEPBAR` or `BAR.ARV`.
+__device__ __forceinline__ void warpgroup_fence_f32x64(float (&acc)[64]) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(""
+               : "+f"(acc[0]),  "+f"(acc[1]),  "+f"(acc[2]),  "+f"(acc[3]),
+                 "+f"(acc[4]),  "+f"(acc[5]),  "+f"(acc[6]),  "+f"(acc[7]),
+                 "+f"(acc[8]),  "+f"(acc[9]),  "+f"(acc[10]), "+f"(acc[11]),
+                 "+f"(acc[12]), "+f"(acc[13]), "+f"(acc[14]), "+f"(acc[15]),
+                 "+f"(acc[16]), "+f"(acc[17]), "+f"(acc[18]), "+f"(acc[19]),
+                 "+f"(acc[20]), "+f"(acc[21]), "+f"(acc[22]), "+f"(acc[23]),
+                 "+f"(acc[24]), "+f"(acc[25]), "+f"(acc[26]), "+f"(acc[27]),
+                 "+f"(acc[28]), "+f"(acc[29]), "+f"(acc[30]), "+f"(acc[31]),
+                 "+f"(acc[32]), "+f"(acc[33]), "+f"(acc[34]), "+f"(acc[35]),
+                 "+f"(acc[36]), "+f"(acc[37]), "+f"(acc[38]), "+f"(acc[39]),
+                 "+f"(acc[40]), "+f"(acc[41]), "+f"(acc[42]), "+f"(acc[43]),
+                 "+f"(acc[44]), "+f"(acc[45]), "+f"(acc[46]), "+f"(acc[47]),
+                 "+f"(acc[48]), "+f"(acc[49]), "+f"(acc[50]), "+f"(acc[51]),
+                 "+f"(acc[52]), "+f"(acc[53]), "+f"(acc[54]), "+f"(acc[55]),
+                 "+f"(acc[56]), "+f"(acc[57]), "+f"(acc[58]), "+f"(acc[59]),
+                 "+f"(acc[60]), "+f"(acc[61]), "+f"(acc[62]), "+f"(acc[63])
+               :: "memory");
+#else
+  (void)acc;
+#endif
+}
+
+__device__ __forceinline__ void warpgroup_fence_s32x64(int32_t (&acc)[64]) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(""
+               : "+r"(acc[0]),  "+r"(acc[1]),  "+r"(acc[2]),  "+r"(acc[3]),
+                 "+r"(acc[4]),  "+r"(acc[5]),  "+r"(acc[6]),  "+r"(acc[7]),
+                 "+r"(acc[8]),  "+r"(acc[9]),  "+r"(acc[10]), "+r"(acc[11]),
+                 "+r"(acc[12]), "+r"(acc[13]), "+r"(acc[14]), "+r"(acc[15]),
+                 "+r"(acc[16]), "+r"(acc[17]), "+r"(acc[18]), "+r"(acc[19]),
+                 "+r"(acc[20]), "+r"(acc[21]), "+r"(acc[22]), "+r"(acc[23]),
+                 "+r"(acc[24]), "+r"(acc[25]), "+r"(acc[26]), "+r"(acc[27]),
+                 "+r"(acc[28]), "+r"(acc[29]), "+r"(acc[30]), "+r"(acc[31]),
+                 "+r"(acc[32]), "+r"(acc[33]), "+r"(acc[34]), "+r"(acc[35]),
+                 "+r"(acc[36]), "+r"(acc[37]), "+r"(acc[38]), "+r"(acc[39]),
+                 "+r"(acc[40]), "+r"(acc[41]), "+r"(acc[42]), "+r"(acc[43]),
+                 "+r"(acc[44]), "+r"(acc[45]), "+r"(acc[46]), "+r"(acc[47]),
+                 "+r"(acc[48]), "+r"(acc[49]), "+r"(acc[50]), "+r"(acc[51]),
+                 "+r"(acc[52]), "+r"(acc[53]), "+r"(acc[54]), "+r"(acc[55]),
+                 "+r"(acc[56]), "+r"(acc[57]), "+r"(acc[58]), "+r"(acc[59]),
+                 "+r"(acc[60]), "+r"(acc[61]), "+r"(acc[62]), "+r"(acc[63])
+               :: "memory");
+#else
+  (void)acc;
+#endif
+}
+
+// Bit-exact IEEE-754 signed int32 -> float conversion for all x in [-4,194,304, +4,194,303].
+// Covers every K=128 INT8 dot product (max |sum| = 128*128*128 = 2,097,152) with 2x headroom,
+// executing on Hopper's full-rate INT32 + 32-wide FP32 pipes (`IADD3` + `FADD`) instead of the
+// narrow XU/conversion pipe (`I2FP.F32.S32`), eliminating the Cycle 7 W1 promote bottleneck.
+__device__ __forceinline__ float hop_s32_to_f32_exact22(int32_t x) {
+  const uint32_t bits = static_cast<uint32_t>(x) + 0x4B400000u;  // 12,582,912.0f + x (exact int)
+  return __fsub_rn(__uint_as_float(bits), 12582912.0f);
+}
+
 // Builds a 128B-swizzled WGMMA SMEM descriptor (`8 rows x 128 B = 1024 B` atom, `SBO = 1024`, `LBO = 16`).
 __device__ __forceinline__ uint64_t make_gmma_desc_sw128(
     const void* smem_ptr, uint32_t sbo_bytes = 1024u, uint32_t lbo_bytes = 16u) {

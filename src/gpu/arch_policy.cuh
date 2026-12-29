@@ -953,20 +953,20 @@ __device__ __forceinline__ uint8_t cvt_f32x2_to_e2m1x2_u8(float lo, float hi) {
       : "f"(lo), "f"(hi));
   return static_cast<uint8_t>(out16 & 0xFFu);
 #else
+  // Branch-free IEEE-754 tie-to-even FP32 -> FP4 E2M1 nibble (0-ULP bit-identical to Blackwell HW cvt.rn.satfinite.e2m1x2).
   auto q1 = [](float v) -> uint8_t {
-    if (isnan(v)) return 0u;
-    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t sign = (v < 0.0f) ? 8u : 0u;
     const float a = fabsf(v);
-    uint8_t mag = 0u;
-    if (a <= 0.25f) mag = 0u;
-    else if (a < 0.75f) mag = 1u;
-    else if (a <= 1.25f) mag = 2u;
-    else if (a < 1.75f) mag = 3u;
-    else if (a <= 2.50f) mag = 4u;
-    else if (a < 3.50f) mag = 5u;
-    else if (a <= 5.00f) mag = 6u;
-    else mag = 7u;
-    return sign | mag;
+    const uint32_t mag =
+        static_cast<uint32_t>(a > 0.25f) +
+        static_cast<uint32_t>(a >= 0.75f) +
+        static_cast<uint32_t>(a > 1.25f) +
+        static_cast<uint32_t>(a >= 1.75f) +
+        static_cast<uint32_t>(a > 2.50f) +
+        static_cast<uint32_t>(a >= 3.50f) +
+        static_cast<uint32_t>(a > 5.00f);
+    return static_cast<uint8_t>(((bits & 0x7FFFFFFFu) > 0x7F800000u) ? 0u : (sign | mag));
   };
   return static_cast<uint8_t>(q1(lo) | (q1(hi) << 4));
 #endif

@@ -1,6 +1,6 @@
-# Auto-generated from CUDAXceed v1.1.0 SSOT via scripts/export_fork.py (amperexceed-dense)
+# Auto-generated from CUDAXceed v1.1.1 SSOT via scripts/export_fork.py (amperexceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(AmpereXceedDense VERSION 1.1.0 LANGUAGES CXX)
+project(AmpereXceedDense VERSION 1.1.1 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)

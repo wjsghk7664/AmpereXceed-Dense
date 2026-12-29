@@ -158,6 +158,7 @@ struct SchedulerMetrics {
   bool uses_paged_kv = false;
   bool uses_fp4_kv = false;
   bool uses_int8_kv = false;
+  int kv_xq_bits = 0;
   bool has_dflash = false;
   engine::PagedKvStats paged_kv{};
   uint64_t requests_total = 0;

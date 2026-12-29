@@ -1,4 +1,4 @@
-name: CI (AmpereXceed-Dense v1.1.0)
+name: CI (AmpereXceed-Dense v1.1.1)
 
 on:
   pull_request:
@@ -45,5 +45,5 @@ jobs:
           set -euo pipefail
           cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DAXD_CUDA=ON -DAXD_CUDA_ARCH=86-real -DAXD_WERROR=ON
-          cmake --build build-cuda --target axd axd-host-tests dense_hyper_w3_fixture fitq_encoder vtq_encoder -j
+          cmake --build build-cuda -j 2
           ctest --test-dir build-cuda --output-on-failure

@@ -363,9 +363,10 @@ from version 2.0.0 onward.
 - **Token Recycling** (`src/spec/token_recycling.h`):
   - Clean-room C++20 implementation of adjacency/trigram draft cache techniques.
   - Inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024.
-- **VTQ 1.0 Codec & Kernels** (`src/quant/vtq.h`, `src/dense/quant/vtq_encoder_sm70.cu`, `src/arch/blackwell/gpu_vtq_sm120.cuh`, `tools/hy4/convert_hf_hy4_flash_vtq.py`, `tools/ds41/convert_hf_ds41_vtq.py`):
-  - Upstream: https://github.com/wjsghk7664/VTQ (`Copyright 2026 VTQ Contributors`, Apache License, Version 2.0, `NOTICE`).
-  - Native converters emit canonical VTQ 1.0 GGUF v3 weights (`VTQ_T2..VTQ_T5`, type band 64..69) using either the built-in CUDA encoder library (`libvtq_encoder.so` / `vtq_encoder.dll`) or an optional external CPU reference `vtq_codec.py` (Apache License 2.0).
+- **VTQ 1.0 & XQ v4.0 Codec Suite & Kernels** (`src/quant/vtq.h`, `src/quant/xq/*.h`, `src/dense/quant/vtq_encoder_sm70.cu`, `src/dense/kern/gpu_xq_v22.cuh`, `src/arch/blackwell/gpu_vtq_sm120.cuh`, `src/arch/blackwell/bxq_xq_mxfp8_sm120.cuh`, `src/arch/ada/ada_xq_fp8_sm89.cuh`, `src/arch/hopper/hxq_wgmma_sm90.cuh`, `tools/hy4/convert_hf_hy4_flash_vtq.py`, `tools/ds41/convert_hf_ds41_vtq.py`):
+  - Upstream: https://github.com/wjsghk7664/XQ (formerly `VTQ`; `Copyright 2026 XQ / VTQ Contributors`, Apache License, Version 2.0, `NOTICE`).
+  - Clean-room multi-architecture quantization headers (`VXQ` IDs `80..92`, `ATXQ` IDs `96..108`, `TXQ` IDs `112..117`, `BXQ-MXFP4`/`NVFP4`/`MXFP6`/`MXFP8`, `XQ-KV v2`) and native CUDA/AVX2 kernels. Zero GPL/LGPL/non-commercial external source code is included; `XQ/NOTICE` (including OCP Microscaling Formats v1.0 `OWF CLA 1.0` wire-format interoperability and clean-room academic references for GPTQ/LDLQ, QuIP#, QTIP, SmoothQuant, AWQ, DuQuant, GPTAQ, QEP, PV-Tuning, Four Over Six, TurboQuant/QJL, and G2PTQ) is retained per Apache-2.0 Section 4(d).
+  - Native converters emit canonical VTQ 1.0 / XQ GGUF v3 weights using either the built-in CUDA encoder library (`libxq_enc.so` / `libvtq_encoder.so`) or the reference Python codec (`Apache License 2.0`).
 - **Blackwell `sm_120a` Apache-2.0 Kernels & Converters** (`src/arch/blackwell/gpu_mxfp8_gemm_sm120.cuh`, `src/arch/blackwell/gpu_nvfp4*_sm120.cuh`, `src/quant/nvfp4_bxd.h`, `tools/blackwell/*.py`):
   - Copyright 2026 BlackwellXceed-Dense Contributors, distributed under the Apache License, Version 2.0 (see full license text below).
 - **TurboQuant 1-bit QJL KV Residual Correction** (`src/kern/kv_q4.cuh`):

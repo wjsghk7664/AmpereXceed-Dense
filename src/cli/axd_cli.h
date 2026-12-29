@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace vx::gguf {
 class ModelFiles;
@@ -46,7 +48,12 @@ int print_dense_plan(const std::filesystem::path& path,
                      int max_ctx,
                      int max_slots,
                      bool kv_int8,
-                     bool kv_fp4);
+                     bool kv_fp4,
+                     int kv_xq_bits = 0,
+                     std::string_view mode_str = "",
+                     std::string_view kv_raw = "",
+                     std::string_view parallel_str = "",
+                     const std::vector<int>& devices = {});
 
 // Executes the full Xceed-Dense CLI (`probe`, `plan`, `kcheck`, `vision-check`, `speedbench`,
 // `quantize`, `run`, `bench`, `bench-serve`, `chat`, `serve`).

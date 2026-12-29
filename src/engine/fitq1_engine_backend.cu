@@ -1039,6 +1039,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     fitq1_a16_ = cfg_.exact_fp32_fitq || spec_.fitq1_force_a16;
+    if (cfg_.kv_xq_bits != 0) {
+      vx::fail("Fitq1EngineBackend: --kv-mode xq{} is currently supported on GGUF models only", cfg_.kv_xq_bits);
+    }
     if (cfg_.kv_fp4) {
       for (int l = stage_.l_begin; l < stage_.l_end; ++l) {
         if ((spec_.layers[static_cast<size_t>(l)].head_dim % 32) != 0) {

@@ -442,6 +442,7 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   metrics_.uses_paged_kv = target_.uses_paged_kv();
   metrics_.uses_fp4_kv = target_.uses_fp4_kv();
   metrics_.uses_int8_kv = target_.uses_int8_kv();
+  metrics_.kv_xq_bits = target_.kv_xq_bits();
   metrics_.has_dflash = (dflash_drafter_ != nullptr);
 
   const bool is_offload_init =
@@ -2623,8 +2624,9 @@ void ContinuousBatchScheduler::worker_loop() {
     }
 
     bool did_prefill = step_batched_prefill();
-    if (did_prefill && !had_decoders && target_.supports_batched_prefill()) {
-      for (int burst_it = 1; burst_it < 16; ++burst_it) {
+    if (did_prefill && !had_decoders) {
+      const int max_burst_iters = std::max(16, max_slots_);
+      for (int burst_it = 1; burst_it < max_burst_iters; ++burst_it) {
         {
           std::lock_guard<std::mutex> lk(q_mu_);
           emb_waiting = !pending_embeddings_.empty();

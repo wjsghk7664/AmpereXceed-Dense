@@ -182,13 +182,17 @@ __global__ void __launch_bounds__(288, 1) k_bxq_tcgen05_mxfp8_2cta_sm100(
       *reinterpret_cast<uint4*>(smem + dst_off) = va;
       *reinterpret_cast<uint4*>(smem + kABytes + dst_off) = vb;
       if (tid < 128) {
+        // Exact PTX ISA 8.8 UTCCP 32x128b.warpx4 SF layout: row r -> lane (r & 31) * 16 + (r >> 5) * 4 + byte 0.
+        const int sf_off = ((tid & 31) << 4) + ((tid >> 5) << 2);
         const uint8_t sa_b = (m0 + tid < M) ? __ldg(a_scales + static_cast<size_t>(m0 + tid) * nb32 + k32) : 0u;
         const uint8_t sb_b = (n0 + tid < N) ? __ldg(b_scales + static_cast<size_t>(n0 + tid) * nb32 + k32) : 0u;
-        smem[kABytes + kBBytes + tid * 4] = (sa_b == 0xFFu) ? 0u : sa_b;
-        smem[kABytes + kBBytes + kSFBytes + tid * 4] = (sb_b == 0xFFu) ? 0u : sb_b;
+        *reinterpret_cast<uint32_t*>(smem + kABytes + kBBytes + sf_off) = (sa_b == 0xFFu) ? 0u : static_cast<uint32_t>(sa_b);
+        *reinterpret_cast<uint32_t*>(smem + kABytes + kBBytes + kSFBytes + sf_off) = (sb_b == 0xFFu) ? 0u : static_cast<uint32_t>(sb_b);
       }
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
 
     if (wid == 8 && rank == 0 && tc5_elect_sync()) {
       asm volatile("tcgen05.cp.cta_group::2.32x128b.warpx4 [%0], %1;\n" :: "r"(sfa), "l"(desc_sfa) : "memory");
@@ -206,37 +210,47 @@ __global__ void __launch_bounds__(288, 1) k_bxq_tcgen05_mxfp8_2cta_sm100(
     mbar_phase ^= 1;
   }
 
-  // 2-WG (256t) Pipelined 2x `LDTM.16x256b.x4` Epilogue (255.2 / 256 B/c = 99.7% TMEM ceiling!)
+  asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+  // 2-WG (256t) Pipelined 2x `LDTM.16x256b.x4` Epilogue (exact match with verified bw_tcgen05_sm100.cu!)
+  // Each CTA owns 128 M-rows (w_in_wg * 32 + {0,8,16,24} + g); 2 WGs split 256 N-cols (wg * 128, 4 x 32-col blocks).
   if (wid < 8) {
     const int wg = wid >> 2;          // 0 or 1
     const int w_in_wg = wid & 3;      // 0..3
-    const int g = lane >> 2;          // 0..7
-    const int q = lane & 3;           // 0..3
-    const int row_base = m0 + w_in_wg * 32 + (wg * 16) + g;
+    const uint32_t row_base_tmem = static_cast<uint32_t>(w_in_wg * 32);
+    const int sub_r0 = m0 + static_cast<int>(row_base_tmem) + (lane >> 2);
     const int col_start = wg * 128;
 #pragma unroll
     for (int c_blk = 0; c_blk < 128; c_blk += 32) {
-      float r0[16], r1[16];
-      const uint32_t t_col0 = td + static_cast<uint32_t>(col_start + c_blk);
-      const uint32_t t_col1 = td + static_cast<uint32_t>(col_start + c_blk + 16);
-      tc5_ldtm_16x256b_x4_pair(t_col0, t_col1, r0, r1);
+      float r_lo[16], r_hi[16];
+      const uint32_t col0 = static_cast<uint32_t>(col_start + c_blk);
+      const uint32_t ta0 = (row_base_tmem << 16) + td + col0;
+      const uint32_t ta1 = ((row_base_tmem + 16u) << 16) + td + col0;
+      tc5_ldtm_16x256b_x4_pair(ta0, ta1, r_lo, r_hi);
+      const int sub_n = pair_n * 256 + static_cast<int>(col0) + ((lane & 3) << 1);
 #pragma unroll
-      for (int p = 0; p < 2; ++p) {
-        const float* rv = (p == 0) ? r0 : r1;
-        const int n_base = pair_n * 256 + col_start + c_blk + p * 16;
+      for (int i = 0; i < 4; ++i) {
+        const int gn0 = sub_n + i * 8;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-          const int gn = n_base + (k >> 1) * 4 + (q & 1) * 2 + (k & 1);
+        for (int c2 = 0; c2 < 2; ++c2) {
+          const int gn = gn0 + c2;
           if (gn < N) {
             const int gr = row_offset + gn;
             const float sg = out_segs.scale_at(gr);
-            if (row_base < M) {
-              float* dst = out_segs.ptr(m_offset + row_base, gr);
-              *dst = accumulate ? (*dst + rv[k] * sg) : (rv[k] * sg);
+            if (sub_r0 < M) {
+              float* dst = out_segs.ptr(m_offset + sub_r0, gr);
+              *dst = accumulate ? (*dst + r_lo[i * 4 + c2] * sg) : (r_lo[i * 4 + c2] * sg);
             }
-            if (row_base + 8 < M) {
-              float* dst = out_segs.ptr(m_offset + row_base + 8, gr);
-              *dst = accumulate ? (*dst + rv[8 + k] * sg) : (rv[8 + k] * sg);
+            if (sub_r0 + 8 < M) {
+              float* dst = out_segs.ptr(m_offset + sub_r0 + 8, gr);
+              *dst = accumulate ? (*dst + r_lo[i * 4 + 2 + c2] * sg) : (r_lo[i * 4 + 2 + c2] * sg);
+            }
+            if (sub_r0 + 16 < M) {
+              float* dst = out_segs.ptr(m_offset + sub_r0 + 16, gr);
+              *dst = accumulate ? (*dst + r_hi[i * 4 + c2] * sg) : (r_hi[i * 4 + c2] * sg);
+            }
+            if (sub_r0 + 24 < M) {
+              float* dst = out_segs.ptr(m_offset + sub_r0 + 24, gr);
+              *dst = accumulate ? (*dst + r_hi[i * 4 + 2 + c2] * sg) : (r_hi[i * 4 + 2 + c2] * sg);
             }
           }
         }

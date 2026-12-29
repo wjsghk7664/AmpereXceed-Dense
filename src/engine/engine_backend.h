@@ -36,6 +36,7 @@ class EngineBackend {
   virtual int device() const = 0;
   virtual bool uses_int8_kv() const = 0;
   virtual bool uses_fp4_kv() const { return false; }
+  virtual int kv_xq_bits() const { return 0; }
   virtual bool uses_paged_kv() const { return false; }
   virtual PagedKvStats paged_kv_stats() const { return {}; }
   virtual int prepare_slot_prefix(int /*slot_id*/, std::span<const int32_t> /*prompt_tokens*/, bool /*allow_prefix_share*/) { return 0; }

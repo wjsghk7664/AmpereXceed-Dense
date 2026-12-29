@@ -1,4 +1,4 @@
-# Auto-generated from CUDAXceed v1.1.0 SSOT via scripts/export_fork.py (amperexceed-dense)
+# Auto-generated from CUDAXceed v1.1.1 SSOT via scripts/export_fork.py (amperexceed-dense)
 name: Release (AmpereXceed-Dense)
 
 on:

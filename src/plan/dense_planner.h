@@ -139,6 +139,7 @@ struct PlanOptions {
   bool kv_fp8_or_q8 = true;              // Default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
   bool kv_fp4 = false;                   // NVFP4-E2M1 + FWHT-32 4-bit KV cache (-44.6% VRAM vs INT8, -72% vs FP16!)
   bool kv_q4_fwht = false;               // 4-bit FWHT-128 KV (`--kv-q4`)
+  int kv_xq_bits = 0;                    // XQ-KV v2 online mean-centered spherical Lloyd-Max + QJL (`0`=off, `2|3|4`)
   bool unified_global_kv = true;
   std::vector<int> devices;              // Multi-GPU CUDA ordinals (empty/1 = single GPU, 2/4 = TP or PP, >2 = PP)
   std::vector<uint64_t> device_vram_free_bytes; // Optional per-device usable VRAM for multi-GPU planning
@@ -389,6 +390,10 @@ struct AutoContextAndPoolResult {
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
+void validate_xq_kv_options(const model::DenseModelSpec& model,
+                            const PlanOptions& opts,
+                            bool is_tp = false,
+                            std::string_view context_label = "dense_planner");
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 AutoContextRecommendation recommend_auto_context_length(
     const model::DenseModelSpec& model,

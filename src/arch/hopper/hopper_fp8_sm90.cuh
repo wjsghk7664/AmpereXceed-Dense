@@ -338,6 +338,27 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
 #endif
 }
 
+// Fast PDL-aware scale transpose + 1.0f tail pad: `sfb[N, nb128]` -> `sfb_t[nb128, sfb_stride]`
+// so native Block-128 FP8 GEMMs feed `k_hopper_fp8_wgmma_128x256_v2_sm90` via 1D TMA bulk loads.
+template <int = 0>
+__global__ void __launch_bounds__(256, 4) k_hopper_transpose_sfb_pad_sm90(
+    const float* CX_PDL_RESTRICT sfb_nk,
+    float* CX_PDL_RESTRICT sfb_t,
+    int N,
+    int nb128,
+    int sfb_stride) {
+  pdl_wait();
+  const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  const int total = nb128 * sfb_stride;
+  for (int idx = tid; idx < total; idx += static_cast<int>(gridDim.x) * 256) {
+    const int blk = idx / sfb_stride;
+    const int n = idx - blk * sfb_stride;
+    sfb_t[static_cast<size_t>(blk) * static_cast<size_t>(sfb_stride) + static_cast<size_t>(n)] =
+        (n < N) ? __ldg(sfb_nk + static_cast<size_t>(n) * static_cast<size_t>(nb128) + blk) : 1.0f;
+  }
+  pdl_launch_dependents();
+}
+
 // =================================================================================================
 // 3. Warp-Specialized Hopper FlashAttention-3 (`D_QK=128, D_V=128`) & MLA (`D_QK=192, D_V=128`)
 //    - 256 threads: WG0 Consumer (WGMMA f16 SS + RS online softmax) + WG1 TMA 2D Producer
