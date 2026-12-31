@@ -1,6 +1,6 @@
-# Auto-generated from CUDAXceed v1.1.1 SSOT via scripts/export_fork.py (amperexceed-dense)
+# Auto-generated from CUDAXceed v1.2.1 SSOT via scripts/export_fork.py (amperexceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(AmpereXceedDense VERSION 1.1.1 LANGUAGES CXX)
+project(AmpereXceedDense VERSION 1.2.1 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -331,7 +331,7 @@ add_library(axdhost STATIC
 )
 target_include_directories(axdhost PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(axdhost SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-target_compile_definitions(axdhost PUBLIC CX_ARCH_PACK_NAME="ampere,portable" CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
+target_compile_definitions(axdhost PUBLIC CX_ARCH_PACK_NAME="ampere,portable" CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1 CX_ARCH_HAS_SM80_PLUS=1)
 if(WIN32)
   target_link_libraries(axdhost PUBLIC synchronization ws2_32 shell32 secur32 crypt32)
 else()
@@ -359,7 +359,7 @@ if(AXD_CUDA)
     src/spec/batch_scheduler.cpp
     src/cli/axd_kcheck.cu
   )
-  target_compile_definitions(axdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="ampere,portable" CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
+  target_compile_definitions(axdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="ampere,portable" CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1 CX_ARCH_HAS_SM80_PLUS=1)
   if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
     target_compile_definitions(axdcuda PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\"${CUDAToolkit_LIBRARY_DIR}\"")
   endif()
