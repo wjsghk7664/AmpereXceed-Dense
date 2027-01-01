@@ -1,7 +1,7 @@
 # AmpereXceed-Dense
 
 <!-- XCEED-HUB-BANNER-V1 -->
-> 🚀 **통합 본진 `CUDAXceed v1.2.3` 출시:** 이 세대 특화 포크는 6개 네이티브 아키텍처(`sm_70..sm_121a` + `sm_61`) 통합 엔진 **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**에서 빌드됩니다. **[본진 Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · [인터랙티브 셋업 허브](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [후원하기](https://github.com/sponsors/wjsghk7664)
+> 🚀 **통합 본진 `CUDAXceed v1.2.4` 출시:** 이 세대 특화 포크는 6개 네이티브 아키텍처(`sm_70..sm_121a` + `sm_61`) 통합 엔진 **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**에서 빌드됩니다. **[본진 Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · [인터랙티브 셋업 허브](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [후원하기](https://github.com/sponsors/wjsghk7664)
 
 
 <p align="center">
@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.1.0-10B981.svg" alt="Version: v1.1.0" />
+  <img src="https://img.shields.io/badge/Version-v1.2.4-10B981.svg" alt="Version: v1.2.4" />
   <img src="https://img.shields.io/badge/Arch-Ampere%20(sm_86%20%2F%20sm_80)-76B900.svg" alt="Ampere sm_86 / sm_80" />
   <img src="https://img.shields.io/badge/Scope-Lean%20Dense%2FVLM-0D9488.svg" alt="Scope" />
-  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.1.0-2563EB.svg" alt="Upstream CUDAXceed v1.1.0" />
+  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.2.4-2563EB.svg" alt="Upstream CUDAXceed v1.2.4" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
-업스트림 **[CUDAXceed v1.1.0](https://github.com/wjsghk7664/CUDAXceed)**에서 결정론적으로 추출된 아키텍처 특화 파생 저장소입니다(`CX_ARCH_PACKS=ampere;portable`, `CX_MODEL_SCOPE=dense`).
+업스트림 **[CUDAXceed v1.2.4](https://github.com/wjsghk7664/CUDAXceed)**에서 결정론적으로 추출된 아키텍처 특화 파생 저장소입니다(`CX_ARCH_PACKS=ampere;portable`, `CX_MODEL_SCOPE=dense`).
 
 > [!NOTE]
 > **`v1.1.0` + `XQ v2.2` 정식 반영**: 네이티브 **`FITQ 2.0`**(`Container v2`, 15-code trellis, Plain8, Block-128 A8, 8-way AVX2 CPU 오프로드) 및 **`XQ v2.2`**(`VXQ v2.1`/`ATXQ v2`/`TXQ v1`), **40-GPU Silicon Atlas Wave 1–4**, **Hopper `sm_90a`** 12-포크 생태계, 커뮤니티 PR(`#16`, `#17`, `#18`, `#19`, `VoltaXceed#76`)이 `CUDAXceed` 및 12개 아키텍처 포크 전체에 반영되었습니다.
@@ -35,14 +35,14 @@
 
 | 항목 | 사양 |
 | :--- | :--- |
-| **릴리즈 버전** | **`v1.1.0`** (`CUDAXceed` main `FITQ 2.0` · `XQ v2.2` · PR #18/#19 동기화) |
+| **릴리즈 버전** | **`v1.2.4`** (`CUDAXceed` main `FITQ 2.0` · `XQ v2.2` · PR #18/#19 동기화) |
 | **타깃 아키텍처** | **Ampere (`sm_86 / sm_80`)** — RTX 3090/3080/3060, A100 SXM4/PCIe, RTX A6000 |
 | **모델 범위** | **경량 독립형 범용 Dense/VLM 전용** (MoE 컴파일 유닛 없음; `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, Vision VLM) |
 | **CMake 축** | `CX_ARCH_PACKS=ampere;portable` · `CX_MODEL_SCOPE=dense` |
 | **출력 바이너리** | `axd` + `vx` alias |
 | **CUDA 툴킷** | CUDA 12.8 / 12.9 / 13.x |
 | **자매 포크 저장소** | **AmpereXceed** |
-| **양자화 코덱 (`v1.1.0`)** | Official FITQ 1.0 (`IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF + **`FITQ 2.0`**, **`XQ v2.2`** |
+| **양자화 코덱 (`v1.2.4`)** | Official FITQ 1.0 (`IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF + **`FITQ 2.0`**, **`XQ v2.2`** |
 
 ---
 
