@@ -1,4 +1,4 @@
-name: CI (AmpereXceed-Dense v1.2.2)
+name: CI (AmpereXceed-Dense v1.2.3)
 
 on:
   pull_request:
